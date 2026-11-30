@@ -260,6 +260,50 @@ impl MoeConfig {
             }
         }
     }
+    /// Роутер Inkling-2 (ADR-ИНК-1): sigmoid-вероятности, смещение
+    /// `exp_probs_b` участвует ТОЛЬКО в выборе top-k, веса берутся из
+    /// НЕсмещённых вероятностей и нормируются суммой выбранных
+    /// (делитель +1e-20), затем × `expert_weights_scale` (route_scale=8).
+    /// inkling2.cpp / inkling_ref `_moe`. Ничьи — меньший индекс первым.
+    pub fn route_row_with_bias(
+        &self,
+        logits: &[f32],
+        bias: Option<&[f32]>,
+        ids: &mut Vec<u32>,
+        weights: &mut Vec<f32>,
+    ) {
+        let e = self.n_expert;
+        debug_assert_eq!(logits.len(), e);
+        let k = self.n_expert_used.clamp(1, e);
+        let mut probs = vec![0f32; e];
+        for (o, x) in probs.iter_mut().zip(&logits[..e]) {
+            *o = 1.0 / (1.0 + (-*x).exp()); // sigmoid
+        }
+        let mut sel_scores = probs.clone();
+        if let Some(b) = bias {
+            for (v, bv) in sel_scores.iter_mut().zip(&b[..e]) {
+                *v += *bv;
+            }
+        }
+        ids.clear();
+        ids.extend(0..e as u32);
+        ids.sort_by(|&a, &b| {
+            sel_scores[b as usize]
+                .total_cmp(&sel_scores[a as usize])
+                .then(a.cmp(&b))
+        });
+        ids.truncate(k);
+        let mut wsum = 0f32;
+        weights.clear();
+        for &i in ids.iter() {
+            wsum += probs[i as usize];
+            weights.push(probs[i as usize]);
+        }
+        let inv = 1.0 / (wsum + 1e-20);
+        for w in weights.iter_mut() {
+            *w = *w * inv * self.expert_weights_scale;
+        }
+    }
 }
 
 /// softmax с вычитанием максимума (как `ggml_soft_max`).
@@ -318,6 +362,91 @@ impl ExpertTensor {
             let rb = wt.format.block_row_bytes(cols);
             debug_assert!(rb.is_some(), "{name}: квант без блочной раскладки?");
             rb
+        } else {
+            None
+        };
+        Ok(Self {
+            w,
+            rows,
+            cols,
+            row_bytes,
+        })
+    }
+
+    /// Загрузить ПОДМНОЖЕСТВО экспертов `[lo, hi)` (ревью О6): шарды EP и
+    /// узлы с урезанной памятью держат только свои эксперты. Локальные id
+    /// в возвращённом тензоре — 0..(hi−lo); глобальный id g мапится в
+    /// g − lo. Квантованный тензор режется по сырым байтам (без декванта
+    /// всех 128 экспертов): эксперт занимает rows·block_row_bytes(cols)
+    /// байт, а внутри блока строки — по cols весов.
+    pub fn load_range(
+        backend: &dyn Backend,
+        wm: &WeightsMap<'_>,
+        name: &str,
+        n_expert: usize,
+        rows: usize,
+        cols: usize,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Self, BackendError> {
+        if lo >= hi || hi > n_expert {
+            return Err(BackendError::Shape(format!(
+                "{name}: срез экспертов [{lo}, {hi}) вне [0, {n_expert})"
+            )));
+        }
+        let wt = wm
+            .get(name)
+            .ok_or_else(|| BackendError::Shape(format!("missing tensor {name}")))?;
+        let expect = [n_expert as u64, rows as u64, cols as u64];
+        if wt.shape.as_slice() != expect {
+            return Err(BackendError::Shape(format!(
+                "{name}: ожидался 3-Д [{n_expert}, {rows}, {cols}], в файле {:?}",
+                wt.shape
+            )));
+        }
+        // Эксперт целиком лежит подряд: квантованный — rows·block_row_bytes,
+        // f32/f16 — rows·cols·elem. Срез — по сырым байтам, БЕЗ декванта
+        // остальных экспертов.
+        let per_expert = match wt.format.block_row_bytes(cols) {
+            Some(rb) => rows * rb,
+            None => {
+                let elem = match wt.format {
+                    crate::dtype::WeightFormat::Plain(crate::dtype::Dtype::F32) => 4,
+                    _ => 2,
+                };
+                rows * cols * elem
+            }
+        };
+        let raw = wt.raw();
+        let (start_b, end_b) = (lo * per_expert, hi * per_expert);
+        if end_b > raw.len() {
+            return Err(BackendError::Shape(format!(
+                "{name}: сырой буфер {} Б меньше среза [{lo}, {hi}) = {end_b} Б",
+                raw.len()
+            )));
+        }
+        let count = hi - lo;
+        let shape = vec![count * rows, cols];
+        let sub = crate::weights_map::WeightTensor::from_parts(
+            name.to_string(),
+            vec![count as u64, rows as u64, cols as u64],
+            wt.format,
+            &raw[start_b..end_b],
+        );
+        // Те же форматы, что `Qwen3Model::upload_q` держит нативно.
+        use crate::dtype::WeightFormat as F;
+        let packed = matches!(
+            sub.format,
+            F::Q4_0 | F::Q8_0 | F::Q4_K | F::Q6_K | F::Q5_K | F::Q5_0 | F::Iq4Xs
+        );
+        let w = if packed {
+            backend.from_quantized(sub.raw(), shape, sub.format)?
+        } else {
+            let f = crate::weights_map::dequant_f32(&sub);
+            backend.from_cpu_f32(&f, shape)?
+        };
+        let row_bytes = if w.is_block_quantized() {
+            wt.format.block_row_bytes(cols)
         } else {
             None
         };
@@ -583,7 +712,7 @@ impl MoeLayer {
         let mut routed: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(t);
         let mut ids = Vec::with_capacity(self.cfg.n_expert_used);
         let mut ws = Vec::with_capacity(self.cfg.n_expert_used);
-        let dbg = std::env::var("MOE_DEBUG").is_ok();
+        let dbg = crate::flags::moe_debug();
         for ti in 0..t {
             self.cfg
                 .route_row(&host[ti * e..(ti + 1) * e], &mut ids, &mut ws);
@@ -652,7 +781,7 @@ impl MoeLayer {
         // Прежний скалярный порядок mv_id (ломал паритет на OLMoE) устранён.
         // INFER_MOE_NO_ID=1 — по-слотовый путь (A/B и бэкенды без mul_mat_id;
         // на UnsupportedFormat откат происходит сам).
-        let id_path = std::env::var("INFER_MOE_NO_ID").is_err();
+        let id_path = !crate::flags::moe_no_id();
         let routed_out = if !id_path {
             self.ffn_per_slot(backend, &x2, &routed, t, d, ffn)?
         } else {
@@ -751,7 +880,7 @@ impl MoeLayer {
         // (ggml_metal_op_mul_mat_id_use_mm), у которого свой порядок
         // суммирования — без него префилл MoE не битуется. Пакетный путь на
         // весь чанк; UnsupportedFormat (чужой квант/бэкенд) → по-слотовый цикл.
-        if t >= 32 && std::env::var("INFER_MOE_NO_MM").is_err() {
+        if t >= 32 && !crate::flags::moe_no_mm() {
             match self.ffn_id_mm(
                 backend,
                 x2,
@@ -1311,5 +1440,87 @@ mod tests {
         c.route_row(&[0.0, 1.0, -1.0, 0.5], &mut ids, &mut w);
         assert_eq!(ids, vec![1, 3]);
         assert!((w[0] - 1.0 / (1.0 + (-1f32).exp())).abs() < 1e-6, "{w:?}");
+    }
+
+    /// Inkling-роутер: bias решает выбор, веса — из несмещённых sigmoid,
+    /// нормировка суммой top-k, затем route_scale (ADR-ИНК-1).
+    #[test]
+    fn router_bias_selects_but_weights_unbiased() {
+        let cfg = MoeConfig {
+            n_expert: 4,
+            n_expert_used: 2,
+            ffn_dim: 8,
+            gating: Gating::Sigmoid,
+            norm_topk_prob: false,
+            // route_scale=8 как у Inkling (recompute: веса ×8)
+            expert_weights_scale: 8.0,
+            n_expert_groups: 0,
+            n_group_used: 0,
+            n_expert_shared: 0,
+            shared_ffn: 0,
+        };
+        // логиты: p = sigmoid → [0.5, 0.881, 0.269, 0.731]
+        let logits = [0.0f32, 2.0, -1.0, 1.0];
+        let mut ids = Vec::new();
+        let mut w = Vec::new();
+        // без bias: top-2 = эксперты 1 и 3
+        cfg.route_row_with_bias(&logits, None, &mut ids, &mut w);
+        assert_eq!(ids, vec![1, 3]);
+        let p1 = 1.0 / (1.0 + (-2.0f32).exp());
+        let p3 = 1.0 / (1.0 + (-1.0f32).exp());
+        let s = p1 + p3;
+        assert!((w[0] - p1 / (s + 1e-20) * 8.0).abs() < 1e-6, "{:?}", w);
+        // bias эксперта 0 = +5 → он входит в топ, но вес — его НЕсмещённая p
+        let bias = [5.0f32, 0.0, 0.0, 0.0];
+        cfg.route_row_with_bias(&logits, Some(&bias), &mut ids, &mut w);
+        assert!(ids.contains(&0), "{ids:?}");
+        let p0 = 0.5f32;
+        let i0 = ids.iter().position(|&x| x == 0).unwrap();
+        let s2 = p0 + p1;
+        assert!(
+            (w[i0] - p0 / (s2 + 1e-20) * 8.0).abs() < 1e-6,
+            "вес с bias: {:?}",
+            w
+        );
+    }
+
+    /// `load_range` == срезу полной загрузки: локальные id 0..count
+    /// соответствуют глобальным [lo, hi), значения и форма совпадают.
+    /// Работает на реальном GGUF (фикстура Inkling: эксперты [8, 64, 64]
+    /// F32; квантованный путь режет те же байты по block_row_bytes).
+    #[test]
+    fn load_range_matches_full_tensor_slice() {
+        use crate::backend::Backend;
+        use crate::cpu::CpuBackend;
+        use crate::weights_map::WeightsMap;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("mini-inkling.gguf");
+        let f = std::fs::File::open(&path).unwrap();
+        let buf = unsafe { memmap2::Mmap::map(&f).unwrap() };
+        let file = crate::gguf::parse(&buf).unwrap();
+        let wm = WeightsMap::from_gguf(&file).unwrap();
+        let b = CpuBackend;
+        let name = "blk.0.ffn_gate_up_exps.weight";
+        let (n, rows, cols) = (8usize, 64usize, 64usize);
+        let full = ExpertTensor::load(&b, &wm, name, n, rows, cols).unwrap();
+        let part = ExpertTensor::load_range(&b, &wm, name, n, rows, cols, 2, 5).unwrap();
+        assert_eq!(part.w.shape(), &[3 * rows, cols]);
+        let fv = b.to_cpu_f32(&full.w).unwrap();
+        let pv = b.to_cpu_f32(&part.w).unwrap();
+        for e in 0..3usize {
+            for i in 0..rows * cols {
+                let a = pv[e * rows * cols + i];
+                let g = fv[(2 + e) * rows * cols + i];
+                assert!(
+                    (a - g).abs() < 1e-6,
+                    "эксперт {e} локальный vs глобальный {}: {a} vs {g}",
+                    2 + e
+                );
+            }
+        }
+        // вне диапазона — громкая ошибка, а не молчаливый срез
+        assert!(ExpertTensor::load_range(&b, &wm, name, n, rows, cols, 5, 9).is_err());
+        assert!(ExpertTensor::load_range(&b, &wm, name, n, rows, cols, 3, 3).is_err());
     }
 }

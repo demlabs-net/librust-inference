@@ -17,22 +17,21 @@ fn backend() -> Option<std::sync::Arc<dyn Backend>> {
 /// f16-кэш НАСТОЯЩИМ half (to_cpu_f32 такой тензор отвергает — читаем
 /// to_cpu_f16 и расширяем). Формат — по типу тензора, не по запрошенному:
 /// CPU-бэкенд, например, приводил бы f16-запрос к f32-хранилищу.
-fn read_kv_f32(b: &dyn Backend, t: &Tensor) -> Vec<f32> {
+/// `None` для q8_0-хранилища (Dtype::I8): его пер-32-блочные scale не лежат
+/// в тензоре, читателя нет by design (см. `download_in_dtype` в backend.rs),
+/// поэтому «переезд значений» на q8 сверяется только через внимание ниже.
+fn read_kv_f32(b: &dyn Backend, t: &Tensor) -> Option<Vec<f32>> {
     match t.dtype() {
-        rust_inference::dtype::Dtype::F16 => b
-            .to_cpu_f16(t)
-            .unwrap()
-            .iter()
-            .map(|&h| f32::from(h))
-            .collect(),
-        other => {
-            assert_eq!(
-                other,
-                rust_inference::dtype::Dtype::F32,
-                "KV dtype {other:?}"
-            );
-            b.to_cpu_f32(t).unwrap()
-        }
+        rust_inference::dtype::Dtype::F16 => Some(
+            b.to_cpu_f16(t)
+                .unwrap()
+                .iter()
+                .map(|&h| f32::from(h))
+                .collect(),
+        ),
+        rust_inference::dtype::Dtype::F32 => Some(b.to_cpu_f32(t).unwrap()),
+        rust_inference::dtype::Dtype::I8 => None,
+        other => panic!("неожиданный KV dtype {other:?}"),
     }
 }
 
@@ -225,10 +224,14 @@ fn compact_rolls_quantized_formats() {
         }
         assert_eq!(a.pos, 8, "{name}: window pos after the roll");
         let av = read_kv_f32(b.as_ref(), &a.view_v());
+        if av.is_none() {
+            eprintln!("{name}: чтение KV обратно не поддерживается — сверяется только внимание");
+        }
         for j in 0..8 {
             // The values are a pure move: slot j == slot j+4 of the ORIGINAL
             // sequence — the exactness holds across the storage formats (the
             // shift copies the quantized blocks verbatim).
+            let Some(av) = &av else { break };
             let expect = tok(b.as_ref(), j + 4, d, 10.0);
             let got = &av[j * d..(j + 1) * d];
             let e = b.to_cpu_f32(&expect).unwrap();

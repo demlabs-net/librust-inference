@@ -204,8 +204,83 @@ impl WeightFormat {
     }
 
     /// Байт в строке из `cols` элементов для блочного формата; None — не блочный.
+    /// Шаг строки в байтах для ЛЮБОГО формата: квантованный — по блокам,
+    /// `Plain` — по ширине элемента. Одна формула на загрузчик, экспертный
+    /// gemv и обобщённый GEMM.
+    pub fn row_bytes(self, cols: usize) -> usize {
+        self.block_row_bytes(cols)
+            .unwrap_or_else(|| cols * self.dtype_bytes())
+    }
+
+    /// Ширина элемента для `Plain`-форматов (для квантованных — размер блока).
+    pub fn dtype_bytes(self) -> usize {
+        match self {
+            WeightFormat::Plain(d) => d.bytes(),
+            _ => 1,
+        }
+    }
+
     pub fn block_row_bytes(self, cols: usize) -> Option<usize> {
         self.block().map(|(be, bb)| cols.div_ceil(be) * bb)
+    }
+
+    /// Код формата для CUDA-ядра `deq_elem` (0 = f32). `None` — формата нет
+    /// в универсальном пути (деквант в f32 остаётся).
+    ///
+    /// Таблица кодов — ОДНА на Rust и ядро: 1 Q8_0, 2 IQ4_NL, 3 IQ3_S,
+    /// 4 Q4_0, 5 Q4_1, 6 Q4_K, 7 Q5_K, 8 Q6_K, 9 Q3_K, 10 IQ4_XS,
+    /// 11 MXFP4, 12 NVFP4, 13 IQ3_XXS. Паритет держит тест
+    /// `quant_fmt_codes_match_kernel` (парсит kernels.cu).
+    pub fn quant_fmt_code(self) -> Option<u32> {
+        Some(match self {
+            WeightFormat::Plain(Dtype::F32) => 0,
+            // f16/bf16 — только для экспертных ядер (у не-экспертов свой
+            // cuBLAS-путь, поэтому from_quantized их сюда не отправляет)
+            WeightFormat::Plain(Dtype::F16) => 16,
+            WeightFormat::Plain(Dtype::BF16) => 17,
+            WeightFormat::Q8_0 => 1,
+            WeightFormat::Iq4Nl => 2,
+            WeightFormat::Iq3S => 3,
+            WeightFormat::Q4_0 => 4,
+            WeightFormat::Q4_1 => 5,
+            WeightFormat::Q4_K => 6,
+            WeightFormat::Q5_K => 7,
+            WeightFormat::Q6_K => 8,
+            WeightFormat::Q3_K => 9,
+            WeightFormat::Iq4Xs => 10,
+            WeightFormat::Mxfp4 => 11,
+            WeightFormat::Nvfp4 => 12,
+            WeightFormat::Iq3Xxs => 13,
+            WeightFormat::Q5_0 => 14,
+            WeightFormat::Q5_1 => 15,
+            _ => return None,
+        })
+    }
+
+    /// Обратная к [`Self::quant_fmt_code`] таблица (для тестов и
+    /// диагностики: код из фикстуры → формат).
+    pub fn from_quant_fmt_code(code: u32) -> Option<WeightFormat> {
+        Some(match code {
+            0 => WeightFormat::Plain(Dtype::F32),
+            1 => WeightFormat::Q8_0,
+            2 => WeightFormat::Iq4Nl,
+            3 => WeightFormat::Iq3S,
+            4 => WeightFormat::Q4_0,
+            5 => WeightFormat::Q4_1,
+            6 => WeightFormat::Q4_K,
+            7 => WeightFormat::Q5_K,
+            8 => WeightFormat::Q6_K,
+            9 => WeightFormat::Q3_K,
+            10 => WeightFormat::Iq4Xs,
+            11 => WeightFormat::Mxfp4,
+            12 => WeightFormat::Nvfp4,
+            13 => WeightFormat::Iq3Xxs,
+            14 => WeightFormat::Q5_0,
+            15 => WeightFormat::Q5_1,
+            16 => WeightFormat::Plain(Dtype::F16),
+            17 => WeightFormat::Plain(Dtype::BF16),
+            _ => return None,
+        })
     }
 
     pub fn name(self) -> String {

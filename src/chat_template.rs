@@ -102,6 +102,50 @@ impl std::fmt::Debug for Template {
 const NAME: &str = "chat";
 
 /// Пресет GLM-4/ChatGLM-4 (см. `preset_template`).
+/// `{% generation %}`/`{% endgeneration %}` → `{% if true %}`/`{% endif %}`.
+/// Теги llama.cpp/transformers; для рендера это пустой блок, и такая замена
+/// сохраняет trim_blocks/lstrip_blocks как у обычного блока.
+fn strip_generation_tags(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(i) = rest.find("{%") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let trimmed = after.trim_start_matches('-').trim_start();
+        let is_gen = trimmed.starts_with("generation") && !trimmed.starts_with("generation_prompt");
+        let is_end = trimmed.starts_with("endgeneration");
+        if !is_gen && !is_end {
+            out.push_str("{%");
+            rest = after;
+            continue;
+        }
+        // найти `%}` и заменить тег
+        match rest[i..].find("%}") {
+            Some(j) => {
+                let tag = &rest[i..i + j + 2];
+                let keep_dash = tag.contains("{%-") && tag.contains("-%}");
+                let replacement = if is_end { "endif" } else { "if true" };
+                if keep_dash {
+                    out.push_str(&format!("{{%- {replacement} -%}}"));
+                } else if tag.contains("{%-") {
+                    out.push_str(&format!("{{%- {replacement} %}}"));
+                } else if tag.contains("-%}") {
+                    out.push_str(&format!("{{% {replacement} -%}}"));
+                } else {
+                    out.push_str(&format!("{{% {replacement} %}}"));
+                }
+                rest = &rest[i + j + 2..];
+            }
+            None => {
+                out.push_str("{%");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 const GLM4_PRESET: &str = "[gMASK]<sop>{% for message in messages %}<|{{ message['role'] }}|>\n{{ message['content'] }}{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}";
 /// Пресет ChatGLM-3.
 const GLM3_PRESET: &str = "[gMASK]sop{% for message in messages %}<|{{ message['role'] }}|>\n {{ message['content'] }}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}";
@@ -153,11 +197,18 @@ impl Template {
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
         env.add_filter("tojson", tojson);
-        env.add_template_owned(NAME, resolved.to_string())
+        // `{% generation %}`/`{% endgeneration %}` — расширение llama.cpp и
+        // transformers (разметка области генерации для маски обучения), для
+        // РЕНДЕРА это пустой блок. minijinja таких тегов не знает, поэтому
+        // переводим их в `{% if true %}…{% endif %}`: семантика вывода и
+        // trim_blocks сохраняются ровно как у обычного блока.
+        // Найдено на chat_template Inkling-2 (строка 129 шаблона).
+        let resolved_src = strip_generation_tags(resolved);
+        env.add_template_owned(NAME, resolved_src.clone())
             .map_err(|e| TemplateError::Compile(error_chain(&e)))?;
         Ok(Self {
             env,
-            source: resolved.to_string(),
+            source: resolved_src,
             special_tokens,
         })
     }

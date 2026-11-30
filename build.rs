@@ -22,13 +22,28 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
 
     let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "nvcc".into());
-    let ptx_ok = Command::new(&nvcc)
+    // Вывод nvcc не выбрасываем: молчаливый откат на committed PTX иначе
+    // маскирует сломанные ядра (тесты идут на СТАРОМ PTX и «зеленеют»).
+    let out = Command::new(&nvcc)
         .args(["-arch=compute_86", "-ptx", "-o"])
         .arg(&target_ptx)
         .arg(&kernels_cu)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .output();
+    let ptx_ok = match &out {
+        Ok(o) => {
+            if !o.status.success() {
+                let err = String::from_utf8_lossy(&o.stderr);
+                for line in err.lines().filter(|l| l.contains("error")).take(10) {
+                    println!("cargo:warning=nvcc: {line}");
+                }
+            }
+            o.status.success()
+        }
+        Err(e) => {
+            println!("cargo:warning=nvcc не запускается: {e}");
+            false
+        }
+    };
     if !ptx_ok {
         // Fallback: the committed PTX is the source of truth.
         println!("cargo:warning=nvcc unavailable — using committed kernels.ptx");

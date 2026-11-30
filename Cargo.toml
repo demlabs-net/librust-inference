@@ -42,6 +42,8 @@ cuda = ["dep:cudarc", "cudarc/std", "cudarc/driver", "cudarc/nvrtc", "cudarc/dyn
 vulkan = []
 wasm-webgpu = []
 cpu = []
+# OpenCL: Mali/Adreno через dlopen вендорского libOpenCL (bionic-сборка).
+opencl = []
 
 # K30: the LLM demo examples need a real backend (metal/cuda) — with
 # `cpu` now in default, plain `cargo test` must not try to build them

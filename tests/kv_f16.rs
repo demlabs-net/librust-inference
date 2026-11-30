@@ -109,10 +109,13 @@ fn attn_ar_f16_matches_f32() {
     println!("attn_ar f16 vs f32: ok ({} elems, tol {tol:.4})", g.len());
 }
 
+/// Хранилище K/V на GPU: из f32-данных и формы — тензор.
+type Store<'a> = &'a dyn Fn(&CudaBackend, &[f32], Vec<usize>) -> rust_inference::Tensor;
+
 /// One attn_ar run for arbitrary K/V storage pairs; returns (gpu_out, cpu_out).
 fn attn_ar_pair(
-    k_store: &dyn Fn(&CudaBackend, &[f32], Vec<usize>) -> rust_inference::Tensor,
-    v_store: &dyn Fn(&CudaBackend, &[f32], Vec<usize>) -> rust_inference::Tensor,
+    k_store: Store<'_>,
+    v_store: Store<'_>,
     k_cpu: &[f32],
     v_cpu: &[f32],
 ) -> (Vec<f32>, Vec<f32>) {

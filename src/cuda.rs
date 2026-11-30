@@ -172,6 +172,10 @@ pub struct CudaBackend {
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
     functions: Mutex<HashMap<&'static str, CudaFunction>>,
+    /// Счётчик запусков кернелов (норма плана: ≤8 ядер на посещение слоя).
+    /// Считается в [`CudaBackend::launcher`] — единственной точке создания
+    /// launcher'а; сбрасывается [`CudaBackend::reset_launch_count`].
+    launches: std::sync::atomic::AtomicU64,
     /// Size-keyed buffer pool (elements) — see [`CudaBuffer`].
     pool: Arc<Mutex<HashMap<usize, Vec<CudaSlice<f32>>>>>,
     /// cuBLAS handle, lazily created on the first GEMM (Phase 3.5). If cuBLAS
@@ -217,6 +221,7 @@ impl CudaBackend {
             attn_f32: Mutex::new(None),
             attn_f16: Mutex::new(None),
             activation: std::sync::atomic::AtomicU8::new(0),
+            launches: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -260,7 +265,7 @@ impl CudaBackend {
         let mut y = self.take_pooled_bf16(n)?;
         let f = self.function("cast_f32_bf16")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(&mut y);
         let n32 = n as i32;
@@ -275,7 +280,7 @@ impl CudaBackend {
         let mut y = self.take_pooled_f16(n)?;
         let f = self.function("cast_f32_f16")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(&mut y);
         let n32 = n as i32;
@@ -363,7 +368,7 @@ impl CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(&cpart);
         la.arg(c);
         la.arg(&n32);
@@ -433,7 +438,7 @@ impl CudaBackend {
             };
             let f = self.function(fname)?;
             let cfg = LaunchConfig::for_num_elems((m * n) as u32);
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(a.as_cuda());
             la.arg(b);
             la.arg(c.as_cuda_mut());
@@ -493,7 +498,7 @@ impl CudaBackend {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             match &a_arg {
                 KernA::F32(t) => la.arg(t.as_cuda()),
                 KernA::F16(sl) => la.arg(sl),
@@ -525,7 +530,7 @@ impl CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         match &a_arg {
             KernA::F32(t) => la.arg(t.as_cuda()),
             KernA::F16(sl) => la.arg(sl),
@@ -558,7 +563,7 @@ impl CudaBackend {
         y: &Tensor,
         c: &Tensor,
     ) -> Result<bool, BackendError> {
-        if std::env::var_os("CUDA_NO_CUBLAS").is_some() {
+        if crate::flags::cuda_no_cublas() {
             return Ok(false);
         }
         // Reject aliased operands BEFORE creating the &mut below: C = A·B with
@@ -618,12 +623,9 @@ impl CudaBackend {
         kv_heads: usize,
         hd: usize,
     ) -> Result<bool, BackendError> {
-        if std::env::var_os("CUDA_NO_CUBLAS").is_some()
-            || std::env::var_os("CUDA_NO_ATTN_BLAS").is_some()
-        {
+        if crate::flags::cuda_no_cublas() || crate::flags::cuda_no_attn_blas() {
             return Ok(false);
         }
-        let rows = tq * tkv;
         // Ведущие размерности cuBLAS для 16/32-бит должны быть кратны 8/4 —
         // выравниваем tkv (значимых столбцов остаётся tkv, k-размерность не
         // меняется, поэтому математика та же).
@@ -659,7 +661,7 @@ impl CudaBackend {
         {
             let f = self.function("cast_f32_f16")?;
             let cfg = LaunchConfig::for_num_elems(q16_len as u32);
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(q.as_cuda());
             la.arg(&mut *f16buf);
             let n32 = q16_len as i32;
@@ -735,7 +737,7 @@ impl CudaBackend {
                 // (q16 занимает q16_len элементов).
                 let p_off = q16_len as i64;
                 let stride32 = tkvpad32;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(&*f32buf);
                 la.arg(mslice);
                 la.arg(&mut *f16buf);
@@ -803,7 +805,7 @@ impl CudaBackend {
             shared_mem_bytes: 0,
         };
         let (c32, k32) = (c as i32, k as i32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(state.as_cuda());
@@ -851,7 +853,7 @@ impl CudaBackend {
         let (qo, ko, vo) = (q_off as i32, k_off as i32, v_off as i32);
         let (is, os) = (in_stride as i32, out_stride as i32);
         let (t32, hk32, hv32) = (t as i32, hk as i32, hv as i32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(qkv.as_cuda());
         la.arg(&qo);
         la.arg(&ko);
@@ -894,7 +896,7 @@ impl CudaBackend {
             shared_mem_bytes: 0,
         };
         let (c32, k32) = (c as i32, k as i32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(states);
@@ -931,7 +933,7 @@ impl CudaBackend {
             shared_mem_bytes: (block * 4) as u32,
         };
         let (hd32, sg32, st32) = (hd as i32, segs as i32, stride as i32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda_mut());
         la.arg(&hd32);
@@ -1010,7 +1012,7 @@ impl CudaBackend {
         k: usize,
         n: usize,
     ) -> Result<bool, BackendError> {
-        if std::env::var_os("CUDA_NO_CUBLAS").is_some() {
+        if crate::flags::cuda_no_cublas() {
             return Ok(false);
         }
         let mut guard = lock_poison_resilient(&self.cublas);
@@ -1047,7 +1049,7 @@ impl CudaBackend {
             let f = self.function(fname)?;
             let cfg = LaunchConfig::for_num_elems((n * k) as u32);
             let (n32, k32) = (n as i32, k as i32);
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             match &src {
                 PackedBf16Src::K { bpack, .. } => la.arg(*bpack),
                 PackedBf16Src::I8 { data, .. } => la.arg(*data),
@@ -1125,6 +1127,25 @@ impl CudaBackend {
         self.stream.alloc_zeros::<f32>(n).map_err(map_err)
     }
 
+    /// Единственная точка создания launcher'а: считает запуски кернелов
+    /// (норма ≤8 на посещение из ревью О5) и отдаёт builder стрима.
+    fn launcher<'a>(&'a self, f: &'a CudaFunction) -> cudarc::driver::LaunchArgs<'a> {
+        self.launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stream.launch_builder(f)
+    }
+
+    /// Сколько кернелов запущено с последнего сброса (все опы бэкенда).
+    pub fn launch_count(&self) -> u64 {
+        self.launches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Сбросить счётчик — замер «ядер на посещение»: reset → один вызов
+    /// forward-опа/посещения → launch_count.
+    pub fn reset_launch_count(&self) {
+        self.launches.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn function(&self, name: &'static str) -> Result<CudaFunction, BackendError> {
         let mut cache = lock_poison_resilient(&self.functions);
         if let Some(f) = cache.get(name) {
@@ -1171,7 +1192,7 @@ impl CudaBackend {
         let opc = op as i32;
         let f = self.function("elementwise_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(xd);
         la.arg(yd);
         la.arg(od);
@@ -1228,6 +1249,53 @@ impl Backend for CudaBackend {
         format: crate::dtype::WeightFormat,
     ) -> Result<Tensor, BackendError> {
         let blk_bytes = match format {
+            // IQ-форматы: экспертный gemv Inkling читает байты напрямую
+            // (деквант в ядре), в f32 не разворачиваются.
+            crate::dtype::WeightFormat::Iq3S | crate::dtype::WeightFormat::Iq4Nl => {
+                let bytes: Vec<u8> = data.to_vec();
+                let slice = self
+                    .stream
+                    .clone_htod(&bytes)
+                    .map_err(|e| BackendError::Kernel(format!("from_quantized IQ: {e}")))?;
+                return Ok(if matches!(format, crate::dtype::WeightFormat::Iq3S) {
+                    Tensor::from_cuda_iq3s(slice, shape)
+                } else {
+                    Tensor::from_cuda_iq4nl(slice, shape)
+                });
+            }
+            // Универсальный упакованный путь: любой 3/4/5/6-битный формат с
+            // кодом `deq_elem` грузится БАЙТАМИ (не в f32: 32 бита/вес вместо
+            // 3–4). Специализированные ниже (Q4_K/Q6_K/Q8_0/IQ3_S/IQ4_NL)
+            // остаются на своих быстрых ядрах.
+            f if f.quant_fmt_code().is_some()
+                && !matches!(
+                    f,
+                    crate::dtype::WeightFormat::Plain(_)
+                        | crate::dtype::WeightFormat::Q8_0
+                        | crate::dtype::WeightFormat::Iq3S
+                        | crate::dtype::WeightFormat::Iq4Nl
+                        | crate::dtype::WeightFormat::Q4_K
+                        | crate::dtype::WeightFormat::Q6_K
+                ) =>
+            {
+                let fmt = f.quant_fmt_code().expect("checked above");
+                let cols: usize = shape[1..].iter().product();
+                let row_bytes = f.row_bytes(cols);
+                let rows = shape[0];
+                if data.len() != rows * row_bytes {
+                    return Err(BackendError::Shape(format!(
+                        "from_quantized {f:?}: {} байт для {rows}×{cols} (ждали {})",
+                        data.len(),
+                        rows * row_bytes
+                    )));
+                }
+                let bytes: Vec<u8> = data.to_vec();
+                let slice = self
+                    .stream
+                    .clone_htod(&bytes)
+                    .map_err(|e| BackendError::Kernel(format!("from_quantized packed: {e}")))?;
+                return Ok(Tensor::from_cuda_packed(slice, fmt, row_bytes, shape));
+            }
             crate::dtype::WeightFormat::Q6_K => 210usize,
             crate::dtype::WeightFormat::Q4_K => 144usize,
             // GGUF Q8_0: 34 Б/32 (f16 scale + коды) → int8-ядро (коды + f32
@@ -1391,6 +1459,35 @@ impl Backend for CudaBackend {
         Ok(Tensor::from_cuda_bf16(s, shape))
     }
 
+    fn from_cpu_packed(
+        &self,
+        data: &[u8],
+        fmt: u32,
+        row_bytes: usize,
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let rows = shape[0];
+        let cols: usize = shape[1..].iter().product();
+        if row_bytes == 0 || cols == 0 {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_packed: shape {shape:?}, row_bytes {row_bytes}"
+            )));
+        }
+        let expect = rows * row_bytes;
+        if data.len() != expect {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_packed: {} байт для {rows} строк по {row_bytes} (ждали {expect})",
+                data.len()
+            )));
+        }
+        let bytes: Vec<u8> = data.to_vec();
+        let slice = self
+            .stream
+            .clone_htod(&bytes)
+            .map_err(|e| BackendError::Kernel(format!("from_cpu_packed: {e}")))?;
+        Ok(Tensor::from_cuda_packed(slice, fmt, row_bytes, shape))
+    }
+
     fn from_cpu_i8(
         &self,
         data: &[i8],
@@ -1525,6 +1622,28 @@ impl Backend for CudaBackend {
         // standard row-major layout here. q8_0 (CudaI8) dequantizes with
         // its per-32-block scales.
         match &t.inner {
+            // Универсальные упакованные веса лежат СТРОКАМИ (row-major) —
+            // ровно как в GGUF, поэтому деквант делаем host-функцией.
+            crate::backend::TensorInner::CudaPacked(w) => {
+                let raw: Vec<u8> = self.stream.clone_dtoh(&w.data).map_err(map_err)?;
+                let fmt =
+                    crate::dtype::WeightFormat::from_quant_fmt_code(w.fmt).ok_or_else(|| {
+                        BackendError::UnsupportedFormat(format!(
+                            "to_cpu_f32: неизвестный код формата {}",
+                            w.fmt
+                        ))
+                    })?;
+                let rows = t.shape()[0];
+                let cols = t.shape()[1..].iter().product::<usize>();
+                let wt = crate::weights_map::WeightTensor {
+                    name: "packed".into(),
+                    shape: vec![rows as u64, cols as u64],
+                    format: fmt,
+                    offset: 0,
+                    data: &raw,
+                };
+                Ok(crate::weights_map::dequant_f32(&wt))
+            }
             crate::backend::TensorInner::CudaF16(b) => {
                 let raw: Vec<half::f16> = self.stream.clone_dtoh(b).map_err(map_err)?;
                 let shape = t.shape();
@@ -1790,7 +1909,7 @@ impl Backend for CudaBackend {
         let (m32, k32, n32) = (m as i32, k as i32, n as i32);
         let f = self.function("gemm_naive_f32")?;
         let cfg = LaunchConfig::for_num_elems((m * n) as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(a.as_cuda());
         la.arg(b.as_cuda());
         la.arg(c.as_cuda());
@@ -1807,6 +1926,19 @@ impl Backend for CudaBackend {
         // m≤64 (TTS decode/fill) uses split-k, k/S > 2048 falls back to the
         // no-shared kernel (the slow-AR w2 has k=9728), m>64 (STT one-shot)
         // uses the row-chunk kernel — the same policy as the int8 path.
+        // Универсальный упакованный путь (3/4-битные форматы без
+        // специализированного ядра): один поток на выходной элемент.
+        if let Some(w) = b.as_cuda_generic_packed() {
+            return self.gemm_rows_q(a, &w.data, w.fmt, w.row_bytes, c, m, k, n);
+        }
+        // IQ3_S / IQ4_NL как НЕ-экспертные веса (чистый IQ4_NL-файл, attn
+        // IQ3_S): раньше у них не было gemm-пути вообще — паника в as_cuda().
+        if let crate::backend::TensorInner::CudaIq3S(bp) = &b.inner {
+            return self.gemm_rows_q(a, bp, 3, k.div_ceil(256) * 110, c, m, k, n);
+        }
+        if let crate::backend::TensorInner::CudaIq4Nl(bp) = &b.inner {
+            return self.gemm_rows_q(a, bp, 2, k.div_ceil(32) * 18, c, m, k, n);
+        }
         if let crate::backend::TensorInner::CudaQ6K(bpack) = &b.inner {
             return self.gemm_packed_nt(a, bpack, c, m, k, n, 8, 210, 32, "gemm_q6k");
         }
@@ -1886,7 +2018,7 @@ impl Backend for CudaBackend {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 match &a_arg {
                     KernA::F32(t) => la.arg(t.as_cuda()),
                     KernA::F16(sl) => la.arg(sl),
@@ -1913,7 +2045,7 @@ impl Backend for CudaBackend {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             match &a_arg {
                 KernA::F32(t) => la.arg(t.as_cuda()),
                 KernA::F16(sl) => la.arg(sl),
@@ -1965,7 +2097,7 @@ impl Backend for CudaBackend {
         let (m32, k32, n32) = (m as i32, k as i32, n as i32);
         let f = self.function("gemm_nt_naive_f32")?;
         let cfg = LaunchConfig::for_num_elems((m * n) as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(a.as_cuda());
         la.arg(b.as_cuda());
         la.arg(c.as_cuda());
@@ -2008,7 +2140,7 @@ impl Backend for CudaBackend {
         let n32 = n as i32;
         let f = self.function("add_bias_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(bias.as_cuda());
         la.arg(y.as_cuda());
@@ -2046,7 +2178,7 @@ impl Backend for CudaBackend {
         let mut s = self.take_pooled(x.numel())?;
         let f = self.function("elementwise_f32")?;
         let cfg = LaunchConfig::for_num_elems(x.numel() as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(x.as_cuda());
         la.arg(&mut s);
@@ -2063,7 +2195,7 @@ impl Backend for CudaBackend {
         let mut s = self.take_pooled(x.numel())?;
         let f = self.function("elementwise_f32")?;
         let cfg = LaunchConfig::for_num_elems(x.numel() as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(x.as_cuda());
         la.arg(&mut s);
@@ -2101,7 +2233,7 @@ impl Backend for CudaBackend {
             block_dim: (n as u32, 1, 1),
             shared_mem_bytes: (n * 4) as u32,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(h.as_cuda());
         la.arg(c.as_cuda());
@@ -2146,7 +2278,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(bias.as_cuda());
         la.arg(&log_scale);
@@ -2173,7 +2305,7 @@ impl Backend for CudaBackend {
         let od = y.as_cuda();
         let f = self.function("silu_mul_fused_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(xd);
         la.arg(od);
         la.arg(&n);
@@ -2204,7 +2336,7 @@ impl Backend for CudaBackend {
             block_dim: (32, 8, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(base.as_cuda());
         la.arg(dynamic.as_cuda());
@@ -2247,7 +2379,7 @@ impl Backend for CudaBackend {
         let n = (x.numel() / c as usize) as i32;
         let f = self.function("snake_f32")?;
         let cfg = LaunchConfig::for_num_elems((n * c) as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(a.as_cuda());
         la.arg(y.as_cuda());
@@ -2268,7 +2400,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(y.as_cuda());
@@ -2296,7 +2428,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(b.as_cuda());
@@ -2378,7 +2510,7 @@ impl Backend for CudaBackend {
         let n = b * tout * cout;
         let f = self.function("conv1d_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         if let Some(bi) = bias {
@@ -2461,7 +2593,7 @@ impl Backend for CudaBackend {
         };
         let f = self.function("conv2d_nchw_f32")?;
         let cfg = LaunchConfig::for_num_elems(n_elems as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         if let Some(bi) = bias {
@@ -2509,7 +2641,7 @@ impl Backend for CudaBackend {
         let n_elems = n * c * oh * ow;
         let f = self.function("maxpool2d_f32")?;
         let cfg = LaunchConfig::for_num_elems(n_elems as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let __a24 = n as i32;
@@ -2547,7 +2679,7 @@ impl Backend for CudaBackend {
         let n = b * tout * cout;
         let f = self.function("conv_transpose1d_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         let hb = bias.is_some() as i32;
@@ -2590,7 +2722,7 @@ impl Backend for CudaBackend {
         let n = b * tout * cin * k;
         let f = self.function("im2col1d_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(xc.as_cuda());
         let __a = b as i32;
@@ -2624,7 +2756,7 @@ impl Backend for CudaBackend {
         let n = b * tout * cin * k;
         let f = self.function("im2col_t1d_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(xc.as_cuda());
         let __a = b as i32;
@@ -2661,7 +2793,7 @@ impl Backend for CudaBackend {
         let n = rows * d0;
         let f = self.function("slice_last_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let __a41 = rows as i32;
@@ -2692,7 +2824,7 @@ impl Backend for CudaBackend {
         let n = b * keep * c;
         let f = self.function("slice_time_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let __a45 = b as i32;
@@ -2716,7 +2848,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let __a49 = rows as i32;
@@ -2743,7 +2875,7 @@ impl Backend for CudaBackend {
         macro_rules! launch_embedding {
             ($fname:literal, $table:expr) => {{
                 let f = self.function($fname)?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(&idx_dev);
                 la.arg($table);
                 la.arg(y.as_cuda());
@@ -2783,7 +2915,7 @@ impl Backend for CudaBackend {
         }
         let f = self.function("rope_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(cos.as_cuda());
         la.arg(sin.as_cuda());
@@ -2820,7 +2952,7 @@ impl Backend for CudaBackend {
         }
         let f = self.function("rope_interleaved_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(cos.as_cuda());
         la.arg(sin.as_cuda());
@@ -2860,7 +2992,7 @@ impl Backend for CudaBackend {
         }
         let f = self.function("rope_head_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(cos.as_cuda());
         la.arg(sin.as_cuda());
@@ -2907,7 +3039,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(y.as_cuda());
@@ -2937,13 +3069,12 @@ impl Backend for CudaBackend {
         yarn: Option<&crate::rope::RopeYarn>,
     ) -> Result<Tensor, BackendError> {
         // YaRN в CUDA-кернеле — Ф9; честная ошибка вместо молчаливого игнора
-        if let Some(y) = yarn {
-            if !y.is_identity() {
-                return Err(BackendError::Shape(
-                    "rope_standard: YaRN/линейное скалирование в CUDA ещё не реализовано (Ф9)"
-                        .into(),
-                ));
-            }
+        if let Some(y) = yarn
+            && !y.is_identity()
+        {
+            return Err(BackendError::Shape(
+                "rope_standard: YaRN/линейное скалирование в CUDA ещё не реализовано (Ф9)".into(),
+            ));
         }
         let (tq, d) = (x.shape()[1], x.shape()[2]);
         if d % hd != 0 || !hd.is_multiple_of(2) || hd == 0 {
@@ -2955,7 +3086,7 @@ impl Backend for CudaBackend {
         let n = tq * (d / hd) * (hd / 2);
         let f = self.function("rope_std_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let (tq, d, hd, pos) = (tq as i32, d as i32, hd as i32, pos as i32);
@@ -2980,13 +3111,13 @@ impl Backend for CudaBackend {
         yarn: Option<&crate::rope::RopeYarn>,
     ) -> Result<Tensor, BackendError> {
         // YaRN в CUDA-кернеле — Ф9; честная ошибка вместо молчаливого игнора
-        if let Some(y) = yarn {
-            if !y.is_identity() {
-                return Err(BackendError::Shape(
-                    "rmsnorm_head_rope: YaRN/линейное скалирование в CUDA ещё не реализовано (Ф9)"
-                        .into(),
-                ));
-            }
+        if let Some(y) = yarn
+            && !y.is_identity()
+        {
+            return Err(BackendError::Shape(
+                "rmsnorm_head_rope: YaRN/линейное скалирование в CUDA ещё не реализовано (Ф9)"
+                    .into(),
+            ));
         }
         let (tq, d) = (x.shape()[1], x.shape()[2]);
         if h == 0 || d != h * hd || !hd.is_multiple_of(2) {
@@ -2998,7 +3129,7 @@ impl Backend for CudaBackend {
         let n = tq * h * (hd / 2);
         let f = self.function("rmsnorm_head_rope_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(y.as_cuda());
@@ -3032,7 +3163,7 @@ impl Backend for CudaBackend {
         let n = tq * (d / hd) * (hd / 2);
         let f = self.function("rope_mrope_text_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let (tq, d, hd, pos) = (tq as i32, d as i32, hd as i32, pos as i32);
@@ -3077,7 +3208,7 @@ impl Backend for CudaBackend {
             (tq as i32, d as i32, hd as i32, n_rot as i32, pos as i32);
         let (s0, s1, s2) = (sections[0] as i32, sections[1] as i32, sections[2] as i32);
         let sd = sect_dims as i32;
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         la.arg(&tq32);
@@ -3123,7 +3254,7 @@ impl Backend for CudaBackend {
         let n = tq * (d / hd) * (hd / 2);
         let f = self.function("rope_mrope_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(pos_gpu.as_cuda());
         la.arg(y.as_cuda());
@@ -3178,7 +3309,7 @@ impl Backend for CudaBackend {
         if let Some(hg) = &hist_g {
             let f = self.function("hist_counts_u32")?;
             let cfg = LaunchConfig::for_num_elems(h as u32);
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(hg);
             la.arg(&counts);
             let hi = h as i32;
@@ -3197,7 +3328,7 @@ impl Backend for CudaBackend {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(logits.as_cuda());
             la.arg(bias.as_cuda());
             la.arg(&counts);
@@ -3232,7 +3363,7 @@ impl Backend for CudaBackend {
             let n = 256 * kk;
             let mut topk_val = unsafe { self.stream.alloc::<f32>(kk) }.map_err(map_err)?;
             let mut topk_idx = unsafe { self.stream.alloc::<u32>(kk) }.map_err(map_err)?;
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(&heap_val);
             la.arg(&heap_idx);
             let ni = n as i32;
@@ -3280,7 +3411,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(b.as_cuda());
@@ -3300,7 +3431,7 @@ impl Backend for CudaBackend {
         let n = rows * d;
         let f = self.function("mul_rows_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(y.as_cuda());
@@ -3316,7 +3447,7 @@ impl Backend for CudaBackend {
         let n = rows * d;
         let f = self.function("mul_vec_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(y.as_cuda());
@@ -3332,7 +3463,7 @@ impl Backend for CudaBackend {
         let n = rows * d;
         let f = self.function("glu_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let __a74 = rows as i32;
@@ -3348,7 +3479,7 @@ impl Backend for CudaBackend {
         let n = b * t * d;
         let f = self.function("repeat_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda());
         let __a76 = b as i32;
@@ -3372,7 +3503,7 @@ impl Backend for CudaBackend {
         let n = a.numel();
         let f = self.function("add_scaled_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(a.as_cuda());
         la.arg(b.as_cuda());
         la.arg(y.as_cuda());
@@ -3386,7 +3517,7 @@ impl Backend for CudaBackend {
         let n = x.numel();
         let f = self.function("add_bias2d_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(b.as_cuda());
         la.arg(y.as_cuda());
@@ -3424,7 +3555,7 @@ impl Backend for CudaBackend {
         let b = self.zeros(out_shape)?;
         let f = self.function("gdn_gates_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(ba.as_cuda());
         la.arg(dt_bias.as_cuda());
         la.arg(a.as_cuda());
@@ -3456,7 +3587,7 @@ impl Backend for CudaBackend {
         let ns = self.zeros(vec![c, k - 1])?;
         let f = self.function("gdn_conv_seq_f32")?;
         let cfg = LaunchConfig::for_num_elems((t * c) as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(state.as_cuda());
@@ -3468,7 +3599,7 @@ impl Backend for CudaBackend {
         unsafe { la.launch(cfg) }.map_err(map_err)?;
         let f2 = self.function("gdn_conv_state_f32")?;
         let cfg2 = LaunchConfig::for_num_elems((c * (k - 1)) as u32);
-        let mut la2 = self.stream.launch_builder(&f2);
+        let mut la2 = self.launcher(&f2);
         la2.arg(x.as_cuda());
         la2.arg(state.as_cuda());
         la2.arg(ns.as_cuda_mut());
@@ -3531,7 +3662,7 @@ impl Backend for CudaBackend {
     /// L2-нормировка по отрезкам длины hd (out-of-place, как CPU-эталон).
     fn gdn_l2norm(&self, x: &Tensor, hd: usize, eps: f32) -> Result<Tensor, BackendError> {
         let n = x.numel();
-        if hd == 0 || n % hd != 0 {
+        if hd == 0 || !n.is_multiple_of(hd) {
             return Err(BackendError::Shape(format!(
                 "gdn_l2norm: hd={hd} не делит numel={n}"
             )));
@@ -3543,7 +3674,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 256 * 4,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(y.as_cuda_mut());
         la.arg(&eps);
@@ -3569,7 +3700,7 @@ impl Backend for CudaBackend {
                 "gdn_conv_silu_split_norm: свёртка k={k} < 2"
             )));
         }
-        if hd == 0 || (2 * qk) % hd != 0 {
+        if hd == 0 || !(2 * qk).is_multiple_of(hd) {
             return Err(BackendError::Shape(format!(
                 "gdn_conv_silu_split_norm: hd={hd} не делит 2·qk={}",
                 2 * qk
@@ -3579,7 +3710,7 @@ impl Backend for CudaBackend {
         let ns = self.zeros(vec![c, k - 1])?;
         let f = self.function("gdn_conv_silu_f32")?;
         let cfg = LaunchConfig::for_num_elems(c as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(w.as_cuda());
         la.arg(state.as_cuda());
@@ -3597,7 +3728,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 256 * 4,
         };
-        let mut la2 = self.stream.launch_builder(&f2);
+        let mut la2 = self.launcher(&f2);
         la2.arg(y.as_cuda_mut());
         la2.arg(&eps);
         let hd32 = hd as i32;
@@ -3631,7 +3762,7 @@ impl Backend for CudaBackend {
             block_dim: (32, 16, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(q.as_cuda());
         la.arg(k.as_cuda());
         la.arg(v.as_cuda());
@@ -3656,7 +3787,7 @@ impl Backend for CudaBackend {
         eps: f32,
     ) -> Result<Tensor, BackendError> {
         let hd = w.numel();
-        if hd == 0 || x.numel() % hd != 0 {
+        if hd == 0 || !x.numel().is_multiple_of(hd) {
             return Err(BackendError::Shape(format!(
                 "gdn_norm_gated: hd={hd} не делит {} элементов",
                 x.numel()
@@ -3670,7 +3801,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 256 * 4,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(z.as_cuda());
         la.arg(w.as_cuda());
@@ -3680,6 +3811,603 @@ impl Backend for CudaBackend {
         la.arg(&eps);
         unsafe { la.launch(cfg) }.map_err(map_err)?;
         Ok(y)
+    }
+
+    // ── Inkling-2 (ADR-ИНК-1, этап 1.3): пять операций посещения ──
+    // Раскладки и семантика — контракт CPU-дефолтов (src/backend.rs).
+
+    fn inkling_rel_table(
+        &self,
+        r: &Tensor,
+        bias: &Tensor,
+        sink: &Tensor,
+        nr: usize,
+        x_ext: usize,
+    ) -> Result<Tensor, BackendError> {
+        let (t, hnr) = (r.shape()[0], r.shape()[1]);
+        let h = hnr / nr;
+        let table = self.zeros(vec![x_ext + 1, h, t])?;
+        let total = (x_ext + 1) * h * t;
+        let f = self.function("inkling_rel_table_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(r.as_cuda());
+        la.arg(bias.as_cuda());
+        la.arg(sink.as_cuda());
+        la.arg(table.as_cuda_mut());
+        let (h32, nr32, t32, x32) = (h as i32, nr as i32, t as i32, x_ext as i32);
+        la.arg(&h32);
+        la.arg(&nr32);
+        la.arg(&t32);
+        la.arg(&x32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(table)
+    }
+
+    fn inkling_conv(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (t, c) = (x.shape()[0], x.shape()[1]);
+        let k = w.shape()[1];
+        // hkv из формы dyn_taps [t, k·hkv]; без кранов передаём hkv = 1.
+        let hkv = match dyn_taps {
+            Some(d) => d.shape()[1] / k,
+            None => 1,
+        };
+        let y = self.zeros(vec![t, c])?;
+        let out_state = self.zeros(vec![c, k - 1])?;
+        let total = t * c;
+        let f = self.function("inkling_conv_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: ((total as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        la.arg(w.as_cuda());
+        // Нулевой указатель на месте отсутствующих кранов — контракт ядра.
+        match dyn_taps {
+            Some(d) => la.arg(d.as_cuda()),
+            None => la.arg(&0u64),
+        };
+        la.arg(state.as_cuda());
+        la.arg(y.as_cuda_mut());
+        let (c32, k32, t32, hkv32) = (c as i32, k as i32, t as i32, hkv as i32);
+        let has_dyn: i32 = if dyn_taps.is_some() { 1 } else { 0 };
+        la.arg(&c32);
+        la.arg(&k32);
+        la.arg(&t32);
+        la.arg(&hkv32);
+        la.arg(&has_dyn);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+
+        let st_total = c * (k - 1);
+        let fr = self.function("inkling_conv_state_f32")?;
+        let cfg2 = LaunchConfig {
+            grid_dim: ((st_total as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut la2 = self.launcher(&fr);
+        la2.arg(x.as_cuda());
+        la2.arg(state.as_cuda());
+        la2.arg(out_state.as_cuda_mut());
+        la2.arg(&c32);
+        la2.arg(&k32);
+        la2.arg(&t32);
+        unsafe { la2.launch(cfg2) }.map_err(map_err)?;
+        Ok((y, out_state))
+    }
+
+    fn inkling_control(
+        &self,
+        cur: &Tensor,
+        msg: &Tensor,
+        down: &Tensor,
+        gain: &Tensor,
+        forget: &Tensor,
+    ) -> Result<Tensor, BackendError> {
+        let (t, e) = (cur.shape()[0], cur.shape()[1]);
+        let rank = gain.shape()[1];
+        let y = self.zeros(vec![t, e])?;
+        let f = self.function("inkling_control_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (t as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: ((rank + 256) * 4) as u32,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(cur.as_cuda());
+        la.arg(msg.as_cuda());
+        la.arg(down.as_cuda());
+        la.arg(gain.as_cuda());
+        la.arg(forget.as_cuda());
+        la.arg(y.as_cuda_mut());
+        let (e32, r32) = (e as i32, rank as i32);
+        la.arg(&e32);
+        la.arg(&r32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(y)
+    }
+
+    fn inkling_mix(
+        &self,
+        states: &Tensor,
+        query: &Tensor,
+        pick: Option<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let (ns, t, e) = (states.shape()[0], states.shape()[1], states.shape()[2]);
+        let nq = query.shape()[0];
+        let (q0, nq_out) = match pick {
+            Some(p) => {
+                if p >= nq {
+                    return Err(BackendError::Shape(format!(
+                        "inkling_mix: pick={p} при nq={nq}"
+                    )));
+                }
+                (p, 1usize)
+            }
+            None => (0, nq),
+        };
+        let u = self.zeros(vec![ns, t, e])?;
+        let f = self.function("inkling_mix_norm_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: ((ns * t) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 256 * 4,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(states.as_cuda());
+        la.arg(u.as_cuda_mut());
+        let (ns32, t32, e32) = (ns as i32, t as i32, e as i32);
+        la.arg(&ns32);
+        la.arg(&t32);
+        la.arg(&e32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+
+        let out = self.zeros(vec![nq_out, t, e])?;
+        let fa = self.function("inkling_mix_apply_f32")?;
+        let cfg2 = LaunchConfig {
+            grid_dim: ((nq_out * t) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 256 * 4,
+        };
+        let mut la2 = self.launcher(&fa);
+        la2.arg(u.as_cuda());
+        la2.arg(query.as_cuda());
+        la2.arg(out.as_cuda_mut());
+        let (q0_32, nqo32) = (q0 as i32, nq_out as i32);
+        la2.arg(&ns32);
+        la2.arg(&t32);
+        la2.arg(&e32);
+        la2.arg(&q0_32);
+        la2.arg(&nqo32);
+        unsafe { la2.launch(cfg2) }.map_err(map_err)?;
+        Ok(if pick.is_some() {
+            out.view(vec![t, e])
+        } else {
+            out
+        })
+    }
+
+    fn inkling_clip_heads(
+        &self,
+        x: &Tensor,
+        scale: Option<&Tensor>,
+        heads: usize,
+        dim: usize,
+        t: f32,
+    ) -> Result<Tensor, BackendError> {
+        let rows = x.shape()[0];
+        let y = self.zeros(x.shape().to_vec())?;
+        let f = self.function("inkling_clip_heads_f32")?;
+        let block = 256usize.min(dim.next_power_of_two().max(32));
+        let cfg = LaunchConfig {
+            grid_dim: ((rows * heads) as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: (block * 4) as u32,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        match scale {
+            Some(sc) => la.arg(sc.as_cuda()),
+            None => la.arg(&0u64),
+        };
+        la.arg(y.as_cuda_mut());
+        let (h32, d32) = (heads as i32, dim as i32);
+        la.arg(&h32);
+        la.arg(&d32);
+        la.arg(&t);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(y)
+    }
+
+    fn inkling_situ(
+        &self,
+        gu: &Tensor,
+        f: usize,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<Tensor, BackendError> {
+        let rows = gu.shape()[0];
+        let y = self.zeros(vec![rows, f])?;
+        let fk = self.function("inkling_situ_f32")?;
+        let total = rows * f;
+        let cfg = LaunchConfig::for_num_elems(total as u32);
+        let mut la = self.launcher(&fk);
+        la.arg(gu.as_cuda());
+        la.arg(y.as_cuda_mut());
+        let (r32, f32v) = (rows as i32, f as i32);
+        la.arg(&r32);
+        la.arg(&f32v);
+        la.arg(&beta);
+        la.arg(&linear_beta);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(y)
+    }
+
+    fn moe_route(
+        &self,
+        logits: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+        k: usize,
+        norm: bool,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        let (t, e) = (logits.shape()[0], logits.shape()[1]);
+        if k == 0 || k > e || e > 4096 {
+            return Err(BackendError::Shape(format!(
+                "moe_route: k={k}, E={e} вне пределов (E ≤ 4096, 1 ≤ k ≤ E)"
+            )));
+        }
+        let f = self.function("moe_route_f32")?;
+        let block = 256usize;
+        let cfg = LaunchConfig {
+            grid_dim: (t as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: ((e + block) * 4) as u32,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(logits.as_cuda());
+        la.arg(ids.as_cuda_mut()); // ids — числа экспертов в f32-тензоре (см. контракт опа)
+        la.arg(weights.as_cuda_mut());
+        let (e32, k32) = (e as i32, k as i32);
+        let norm32: i32 = if norm { 1 } else { 0 };
+        la.arg(&e32);
+        la.arg(&k32);
+        la.arg(&norm32);
+        la.arg(&scale);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    fn inkling_expert_gemm(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        id: usize,
+        out_rows: usize,
+        row0: usize,
+        n_rows: usize,
+    ) -> Result<Tensor, BackendError> {
+        let (t, k) = (a.shape()[0], a.shape()[1]);
+        let e = experts.shape()[0] / out_rows;
+        if id >= e {
+            return Err(BackendError::Shape(format!(
+                "inkling_expert_gemm: id={id} вне [0, {e})"
+            )));
+        }
+        let y = self.zeros(vec![n_rows, out_rows])?;
+        let f = self.function("inkling_expert_gemm_f32")?;
+        // Этот f32-путь не менялся: блок на строку активации, поток на строку.
+        let cfg = LaunchConfig {
+            grid_dim: (n_rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(a.as_cuda());
+        la.arg(experts.as_cuda());
+        la.arg(y.as_cuda_mut());
+        let (t32, k32, n32, id32) = (t as i32, k as i32, out_rows as i32, id as i32);
+        let r0 = row0 as i32;
+        la.arg(&t32);
+        la.arg(&r0);
+        la.arg(&k32);
+        la.arg(&n32);
+        la.arg(&id32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_expert_gemm_q(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        id: usize,
+        out_rows: usize,
+        row0: usize,
+        n_rows: usize,
+        fmt: u32,
+        row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        let (t, k) = (a.shape()[0], a.shape()[1]);
+        let e = experts.shape()[0] / out_rows;
+        if id >= e {
+            return Err(BackendError::Shape(format!(
+                "inkling_expert_gemm_q: id={id} вне [0, {e})"
+            )));
+        }
+        // Шаг строки — из общей таблицы форматов (см. inkling_experts_mv_q).
+        let need = crate::dtype::WeightFormat::from_quant_fmt_code(fmt)
+            .map(|f| f.row_bytes(k))
+            .ok_or_else(|| {
+                BackendError::UnsupportedFormat(format!(
+                    "inkling_expert_gemm_q: неизвестный код формата {fmt}"
+                ))
+            })?;
+        if row_bytes != need {
+            return Err(BackendError::Shape(format!(
+                "inkling_expert_gemm_q: row_bytes={row_bytes} != {need} для fmt={fmt}, k={k}"
+            )));
+        }
+        let y = self.zeros(vec![n_rows, out_rows])?;
+        let f = self.function("inkling_expert_gemm_q_f32")?;
+        // Блок на (строку весов, строку активации): out_rows×n_rows блоков.
+        let cfg = LaunchConfig {
+            grid_dim: (out_rows as u32, n_rows as u32, 1),
+            block_dim: (256, 1, 1),
+            // динамическая shared под выкладку строки весов (см. ядро)
+            shared_mem_bytes: if fmt == 0 {
+                0
+            } else {
+                row_bytes.min(32768) as u32
+            },
+        };
+        // Плотный тензор экспертов должен быть в f32-обёртке ради указателя:
+        // байты упакованного тензора идут через as_cuda_bytes.
+        let mut la = self.launcher(&f);
+        la.arg(a.as_cuda());
+        la.arg(experts.as_cuda_packed_bytes().ok_or_else(|| {
+            BackendError::UnsupportedFormat("inkling_expert_gemm_q: эксперты не упакованы".into())
+        })?);
+        la.arg(y.as_cuda_mut());
+        let (t32, r0, k32, n32) = (t as i32, row0 as i32, k as i32, out_rows as i32);
+        let (id32, fmt32, rb32) = (id as i32, fmt as i32, row_bytes as i32);
+        la.arg(&t32);
+        la.arg(&r0);
+        la.arg(&k32);
+        la.arg(&n32);
+        la.arg(&id32);
+        la.arg(&fmt32);
+        la.arg(&rb32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_experts_mv_q(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        ids: &Tensor,
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        per_slot: bool,
+        fmt: u32,
+        row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        let k = a.shape()[1];
+        let e = experts.shape()[0] / out_rows;
+        if ids.numel() < n_pairs {
+            return Err(BackendError::Shape(format!(
+                "inkling_experts_mv_q: ids {} < {n_pairs}",
+                ids.numel()
+            )));
+        }
+        // Ожидаемый шаг строки — из общей таблицы форматов (dtype::block),
+        // а не из локального match: иначе каждый новый формат надо
+        // прописывать в двух местах и легко получить тихий рассинхрон.
+        let need = crate::dtype::WeightFormat::from_quant_fmt_code(fmt)
+            .map(|f| f.row_bytes(k))
+            .ok_or_else(|| {
+                BackendError::UnsupportedFormat(format!(
+                    "inkling_experts_mv_q: неизвестный код формата {fmt}"
+                ))
+            })?;
+        if row_bytes != need {
+            return Err(BackendError::Shape(format!(
+                "inkling_experts_mv_q: row_bytes={row_bytes} != {need} для fmt={fmt}, k={k}"
+            )));
+        }
+        let _ = e;
+        let y = self.zeros(vec![n_pairs, out_rows])?;
+        // f32-веса — отдельное ядро с типизированным указателем (PTX не
+        // принимает байтовый параметр для float-данных).
+        let f = self.function(if fmt == 0 {
+            "inkling_experts_mv_plain_f32"
+        } else {
+            "inkling_experts_mv_q_f32"
+        })?;
+        // Блок на СТРОКУ весов (RPB=1 в ядре: 8 строк на блок пробовал —
+        // чуть хуже), поток на k: n×n_pairs блоков. Прежняя схема (блок на
+        // пару, поток на строку, весь k в одном потоке) давала на декоде
+        // 8 блоков — 0.02% пика. Динамическая shared — под коалесцированную
+        // выкладку строки весов (ядро решает: ≤32 КБ и fmt != 0).
+        let cfg = LaunchConfig {
+            grid_dim: (out_rows as u32, n_pairs as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: if fmt == 0 {
+                0
+            } else {
+                row_bytes.min(32768) as u32
+            },
+        };
+        // ids для роутера лежат в f32-тензоре (см. контракт inkling_route).
+        let mut la = self.launcher(&f);
+        la.arg(a.as_cuda());
+        if fmt != 0 {
+            la.arg(experts.as_cuda_packed_bytes().ok_or_else(|| {
+                BackendError::UnsupportedFormat(
+                    "inkling_expert_gemm_q: эксперты не упакованы".into(),
+                )
+            })?);
+        } else {
+            la.arg(experts.as_cuda());
+        }
+        la.arg(ids.as_cuda());
+        la.arg(y.as_cuda_mut());
+        let (ku32, k32, n32) = (k_used as i32, k as i32, out_rows as i32);
+        let per32 = if per_slot { 1i32 } else { 0 };
+        la.arg(&ku32);
+        la.arg(&k32);
+        la.arg(&n32);
+        la.arg(&per32);
+        let (fmt32, rb32) = (fmt as i32, row_bytes as i32);
+        if fmt != 0 {
+            la.arg(&fmt32);
+            la.arg(&rb32);
+        }
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(y)
+    }
+
+    fn inkling_moe_acc(
+        &self,
+        src: &Tensor,
+        w: &Tensor,
+        t: usize,
+        k: usize,
+        e: usize,
+    ) -> Result<Tensor, BackendError> {
+        let acc = self.zeros(vec![t, e])?;
+        let f = self.function("inkling_moe_acc_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (t as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(src.as_cuda());
+        la.arg(w.as_cuda());
+        la.arg(acc.as_cuda_mut());
+        let (k32, e32) = (k as i32, e as i32);
+        la.arg(&k32);
+        la.arg(&e32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(acc)
+    }
+
+    fn inkling_route(
+        &self,
+        logits: &Tensor,
+        bias: Option<&Tensor>,
+        ids: &Tensor,
+        weights: &Tensor,
+        k: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        let (t, e) = (logits.shape()[0], logits.shape()[1]);
+        if k == 0 || k > e || e > 4096 {
+            return Err(BackendError::Shape(format!(
+                "inkling_route: k={k}, E={e} вне пределов (E ≤ 4096, 1 ≤ k ≤ E)"
+            )));
+        }
+        let f = self.function("inkling_route_f32")?;
+        let block = 256usize;
+        let cfg = LaunchConfig {
+            grid_dim: (t as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: (2 * e * 4) as u32,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(logits.as_cuda());
+        match bias {
+            Some(b) => la.arg(b.as_cuda()),
+            None => la.arg(&0u64),
+        };
+        la.arg(ids.as_cuda_mut()); // ids — числа экспертов в f32-тензоре (см. контракт опа)
+        la.arg(weights.as_cuda_mut());
+        let (e32, k32) = (e as i32, k as i32);
+        la.arg(&e32);
+        la.arg(&k32);
+        la.arg(&scale);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_attn(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        table: &Tensor,
+        h: usize,
+        hkv: usize,
+        d: usize,
+        x_ext: usize,
+        pos0: usize,
+        t: usize,
+        window: Option<usize>,
+        s_keys: usize,
+    ) -> Result<Tensor, BackendError> {
+        if s_keys < pos0 + t {
+            return Err(BackendError::Shape(format!(
+                "inkling_attn: KV {s_keys} короче pos0+t = {}",
+                pos0 + t
+            )));
+        }
+        let o = self.zeros(vec![t, h * d])?;
+        let f = self.function("inkling_attn_f32")?;
+        // Блок ≥ 128 потоков (d обычно 128) и ≥ s_keys не требуется —
+        // ключи идут шагом blockDim; shared: логиты + суммы.
+        let block = 256usize;
+        let cfg = LaunchConfig {
+            grid_dim: ((t * h) as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: ((s_keys + block) * 4) as u32,
+        };
+        if cfg.shared_mem_bytes as usize > 48 * 1024 {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "inkling_attn: shared {} Б при s_keys={s_keys} больше 48 КБ — \
+                 нужен чанковый вариант (этап 1.4)",
+                cfg.shared_mem_bytes
+            )));
+        }
+        let mut la = self.launcher(&f);
+        la.arg(q.as_cuda());
+        la.arg(k.as_cuda());
+        la.arg(v.as_cuda());
+        la.arg(table.as_cuda());
+        la.arg(o.as_cuda_mut());
+        let (h32, hkv32, d32, x32) = (h as i32, hkv as i32, d as i32, x_ext as i32);
+        let (pos32, t32, s32, w32) = (
+            pos0 as i32,
+            t as i32,
+            s_keys as i32,
+            window.unwrap_or(0) as i32,
+        );
+        la.arg(&h32);
+        la.arg(&hkv32);
+        la.arg(&d32);
+        la.arg(&x32);
+        la.arg(&pos32);
+        la.arg(&t32);
+        la.arg(&s32);
+        la.arg(&w32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(o)
     }
 
     fn attn_ar(
@@ -3768,10 +4496,10 @@ impl Backend for CudaBackend {
         // на tensor cores. Основной путь; отключается CUDA_NO_ATTN_BLAS.
         // Не взялись (бюджет/формат/нет cuBLAS) — падаем на тайловое ядро.
         if tq >= 32
-            && std::env::var_os("CUDA_NO_ATTN_BLAS").is_none()
+            && !crate::flags::cuda_no_attn_blas()
             && hd <= 256
-            && hd % 8 == 0
-            && n_heads % kv_heads == 0
+            && hd.is_multiple_of(8)
+            && n_heads.is_multiple_of(kv_heads)
             && let (
                 crate::backend::TensorInner::CudaF16(k16),
                 crate::backend::TensorInner::CudaF16(v16),
@@ -3785,9 +4513,9 @@ impl Backend for CudaBackend {
         // (запрос, голова), на 4.8K это O(K²) глобального трафика.
         if tq >= 8
             && hd <= 256
-            && hd % 32 == 0
-            && n_heads % kv_heads == 0
-            && std::env::var_os("CUDA_NO_ATTN_TILED").is_none()
+            && hd.is_multiple_of(32)
+            && n_heads.is_multiple_of(kv_heads)
+            && !crate::flags::cuda_no_attn_tiled()
             && let (
                 crate::backend::TensorInner::CudaF16(k16),
                 crate::backend::TensorInner::CudaF16(v16),
@@ -3813,7 +4541,7 @@ impl Backend for CudaBackend {
             let kv_stride = (kv_heads * hd) as i32;
             let (tq32, tkv32) = (tq as i32, tkv as i32);
             let (nh32, nkv32, hd32) = (n_heads as i32, kv_heads as i32, hd as i32);
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(q.as_cuda());
             la.arg(k16);
             la.arg(v16);
@@ -3853,7 +4581,7 @@ impl Backend for CudaBackend {
             block_dim: (block_w, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(q.as_cuda());
         match &k.inner {
             crate::backend::TensorInner::Cuda(_) => {
@@ -3944,7 +4672,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(&scratch);
         la.arg(y.as_cuda_mut());
         la.arg(&__a84);
@@ -3996,7 +4724,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(q.as_cuda());
         la.arg(k.as_cuda());
         la.arg(v.as_cuda());
@@ -4090,7 +4818,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(q.as_cuda());
         la.arg(k.as_cuda());
         la.arg(v.as_cuda());
@@ -4139,7 +4867,7 @@ impl Backend for CudaBackend {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(w.as_cuda());
         la.arg(x.as_cuda());
         la.arg(y.as_cuda_mut());
@@ -4157,7 +4885,7 @@ impl Backend for CudaBackend {
         let n = b * c;
         let f = self.function("uniform_attn_f32")?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(v.as_cuda());
         la.arg(y.as_cuda());
         let __a96 = b as i32;
@@ -4180,7 +4908,7 @@ impl Backend for CudaBackend {
             crate::backend::TensorInner::Cuda(_) => {
                 let f = self.function("kv_shift_f32")?;
                 let cfg = LaunchConfig::for_num_elems((b * (pos - shift) * d) as u32);
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(buf.as_cuda());
                 la.arg(&bi);
                 la.arg(&si);
@@ -4193,7 +4921,7 @@ impl Backend for CudaBackend {
             crate::backend::TensorInner::CudaF16(s) => {
                 let f = self.function("kv_shift_f16")?;
                 let cfg = LaunchConfig::for_num_elems((b * (pos - shift) * d) as u32);
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(s);
                 la.arg(&bi);
                 la.arg(&si);
@@ -4206,7 +4934,7 @@ impl Backend for CudaBackend {
             crate::backend::TensorInner::CudaI8 { data, scale } => {
                 let f = self.function("kv_shift_q8")?;
                 let cfg = LaunchConfig::for_num_elems((b * (pos - shift) * d) as u32);
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(data);
                 la.arg(scale);
                 la.arg(&bi);
@@ -4269,7 +4997,7 @@ impl Backend for CudaBackend {
             crate::backend::TensorInner::Cuda(_) => {
                 let f = self.function("kv_rerotate_f32")?;
                 let cfg = LaunchConfig::for_num_elems(total as u32);
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(k.as_cuda());
                 la.arg(cos_g.as_cuda());
                 la.arg(sin_g.as_cuda());
@@ -4289,7 +5017,7 @@ impl Backend for CudaBackend {
             crate::backend::TensorInner::CudaF16(s) => {
                 let f = self.function("kv_rerotate_f16")?;
                 let cfg = LaunchConfig::for_num_elems(total as u32);
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(s);
                 la.arg(cos_g.as_cuda());
                 la.arg(sin_g.as_cuda());
@@ -4309,7 +5037,7 @@ impl Backend for CudaBackend {
             crate::backend::TensorInner::CudaI8 { data, scale } => {
                 let f = self.function("kv_rerotate_q8")?;
                 let cfg = LaunchConfig::for_num_elems((b * cap * nheads) as u32);
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(data);
                 la.arg(scale);
                 la.arg(cos_g.as_cuda());
@@ -4360,7 +5088,7 @@ impl Backend for CudaBackend {
         let cfg = LaunchConfig::for_num_elems(d as u32);
         let off = (row * d) as i32;
         let d32 = d as i32;
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(&dst);
         la.arg(&off);
@@ -4390,7 +5118,7 @@ impl Backend for CudaBackend {
             let cfg = LaunchConfig::for_num_elems(d as u32);
             let off = (row * d) as i32;
             let d32 = d as i32;
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(src.as_cuda());
             la.arg(dst.as_cuda());
             la.arg(&off);
@@ -4451,7 +5179,7 @@ impl Backend for CudaBackend {
         match (&src.inner, &dst.inner) {
             (crate::backend::TensorInner::Cuda(_), crate::backend::TensorInner::Cuda(_)) => {
                 let f = self.function("kv_update_f32")?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(src.as_cuda());
                 la.arg(dst.as_cuda());
                 la.arg(&k32);
@@ -4463,7 +5191,7 @@ impl Backend for CudaBackend {
             }
             (crate::backend::TensorInner::Cuda(_), crate::backend::TensorInner::CudaF16(b)) => {
                 let f = self.function("kv_update_f16")?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(src.as_cuda());
                 la.arg(b);
                 la.arg(&k32);
@@ -4478,7 +5206,7 @@ impl Backend for CudaBackend {
                 crate::backend::TensorInner::CudaI8 { data, scale },
             ) => {
                 let f = self.function("kv_update_q8")?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(src.as_cuda());
                 la.arg(data);
                 la.arg(scale);
@@ -4491,7 +5219,7 @@ impl Backend for CudaBackend {
             }
             (crate::backend::TensorInner::CudaF16(a), crate::backend::TensorInner::CudaF16(b)) => {
                 let f = self.function("kv_update_f16_f16")?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(a);
                 la.arg(b);
                 la.arg(&k32);
@@ -4503,7 +5231,7 @@ impl Backend for CudaBackend {
             }
             (crate::backend::TensorInner::CudaF16(a), crate::backend::TensorInner::Cuda(_)) => {
                 let f = self.function("kv_update_f16_f32")?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(a);
                 la.arg(dst.as_cuda());
                 la.arg(&k32);
@@ -4524,7 +5252,7 @@ impl Backend for CudaBackend {
                 },
             ) => {
                 let f = self.function("kv_update_q8_q8")?;
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 la.arg(sa);
                 la.arg(ss);
                 la.arg(da);
@@ -4576,7 +5304,7 @@ impl Backend for CudaBackend {
             block_dim: (1, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut la = self.stream.launch_builder(&f);
+        let mut la = self.launcher(&f);
         la.arg(x.as_cuda());
         la.arg(table.as_cuda());
         la.arg(&idx_dev);
@@ -4614,6 +5342,47 @@ impl CudaBackend {
     /// `bn`: column tile (32 Q6_K v2 — dequant-amortized f32 tile fits the
     /// 48 KB static-shared budget; 256 Q4_0).
     /// Kernel family `name` ∈ {gemm_q6k, gemm_q4k}.
+    /// Обобщённый dequant-GEMM по упакованным строкам (`CudaPacked`):
+    /// c[r, col] = Σ_i a[r, i]·deq(w + col·row_bytes, i, fmt), деквант — в
+    /// ядре `deq_elem`. Один поток на выходной элемент: годится и для декода
+    /// (m=1), и для префилла; скорость ниже специализированных ядер, зато
+    /// работает ЛЮБОЙ 3/4-битный формат без разворота в f32.
+    fn gemm_rows_q(
+        &self,
+        a: &Tensor,
+        w: &cudarc::driver::CudaSlice<u8>,
+        fmt_code: u32,
+        row_bytes: usize,
+        c: &Tensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        let f = self.function("gemm_rows_q_f32")?;
+        let av = a.as_cuda();
+        let cv = c.as_cuda_mut();
+        let (m32, k32, n32) = (m as i32, k as i32, n as i32);
+        let fmt = fmt_code as i32;
+        let rb = row_bytes as i32;
+        const BLOCK: usize = 256;
+        let cfg = LaunchConfig {
+            grid_dim: (n as u32, m as u32, 1),
+            block_dim: (BLOCK as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut la = self.launcher(&f);
+        la.arg(av);
+        la.arg(w);
+        la.arg(cv);
+        la.arg(&m32);
+        la.arg(&k32);
+        la.arg(&n32);
+        la.arg(&fmt);
+        la.arg(&rb);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(())
+    }
+
     fn gemm_packed_nt(
         &self,
         a: &Tensor,
@@ -4713,7 +5482,7 @@ impl CudaBackend {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 match &a_arg {
                     KernA::F32(t) => la.arg(t.as_cuda()),
                     KernA::F16(sl) => la.arg(sl),
@@ -4735,7 +5504,7 @@ impl CudaBackend {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let mut la = self.stream.launch_builder(&f);
+                let mut la = self.launcher(&f);
                 match &a_arg {
                     KernA::F32(t) => la.arg(t.as_cuda()),
                     KernA::F16(sl) => la.arg(sl),
@@ -4786,7 +5555,7 @@ impl CudaBackend {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: smb,
             };
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             match &a_arg {
                 KernA::F32(t) => la.arg(t.as_cuda()),
                 KernA::F16(sl) => la.arg(sl),
@@ -4836,7 +5605,7 @@ impl CudaBackend {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: v4_smem,
             };
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             la.arg(a.as_cuda());
             la.arg(bpack);
             la.arg(c);
@@ -4853,7 +5622,7 @@ impl CudaBackend {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut la = self.stream.launch_builder(&f);
+            let mut la = self.launcher(&f);
             match &a_arg {
                 KernA::F32(t) => la.arg(t.as_cuda()),
                 KernA::F16(sl) => la.arg(sl),
@@ -4971,7 +5740,7 @@ mod tests {
         let kf = be.from_cpu_f16(&zeros, vec![1, tkv, nkv * hd]).unwrap();
         let vf = be.from_cpu_f16(&zeros, vec![1, tkv, nkv * hd]).unwrap();
         let y = be.zeros(vec![1, 1, nh * hd]).unwrap();
-        let kn = be.zeros(vec![1, 1, nh * hd]).unwrap();
+        let _kn = be.zeros(vec![1, 1, nh * hd]).unwrap();
         let x = be.zeros(vec![2, 2 * nh * hd]).unwrap();
         let time = |label: &str, reps: usize, f: &mut dyn FnMut()| {
             for _ in 0..3 {

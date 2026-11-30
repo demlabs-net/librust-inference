@@ -78,6 +78,7 @@ pub mod dflash;
 pub mod dtype;
 pub mod error;
 pub mod export;
+pub mod flags;
 pub mod gguf;
 pub mod glm4;
 #[cfg(feature = "cpu")]
@@ -85,6 +86,7 @@ pub mod harness;
 pub mod inference;
 #[cfg(feature = "metal")]
 pub mod metal;
+
 pub mod moe;
 pub mod mtp;
 /// Чтение контейнера NINFER (артефакт Infernix), только чтение.
@@ -93,6 +95,9 @@ pub mod ninfer;
 pub mod ninfer_layout;
 pub mod nn;
 pub mod omni;
+/// OpenCL-бэкенд (этап 2): bionic + вендорский ICD, см. `opencl/mod.rs`.
+#[cfg(feature = "opencl")]
+pub mod opencl;
 pub mod plugin;
 /// Встроенные плагины движков (по каталогу на архитектуру).
 pub mod plugins;

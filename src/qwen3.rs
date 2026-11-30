@@ -1590,8 +1590,9 @@ impl Qwen3Model {
 
     /// Decode: один токен → logits [1, 1, V]; KV-кэш растёт.
     /// Вероятность токена в softmax-распределении строки.
-    #[cfg(test)] // верификация берёт p из modified_probs; функция осталась
-    // только как эталон «чистого softmax» в тестах rejection-sampling
+    // Эталон «чистого softmax» в тестах rejection-sampling (модуль metal):
+    // cfg как у единственных вызывающих, чтобы под cpu-сборкой не был мёртвым.
+    #[cfg(all(test, feature = "metal"))]
     fn softmax_prob(row: &[f32], tok: u32) -> f32 {
         let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0f32;

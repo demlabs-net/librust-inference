@@ -404,7 +404,11 @@ pub static QWEN: QwenPlugin = QwenPlugin {
 
 /// Встроенные плагины, идущие в комплекте с крейтом. Новый движок
 /// добавляется здесь одной строкой и живёт в своём каталоге `plugins/<arch>/`.
-pub static NATIVE_REGISTRY: &[&dyn EnginePlugin] = &[&QWEN, &crate::plugins::qwen4exp::PLUGIN];
+pub static NATIVE_REGISTRY: &[&dyn EnginePlugin] = &[
+    &QWEN,
+    &crate::plugins::qwen4exp::PLUGIN,
+    &crate::plugins::inkling::PLUGIN,
+];
 
 /// Проверка поддержки модели плагином: `Ok(plugin)` — есть реализованная
 /// версия, `Err` — внятный отказ (включая «в плане») или «нет такого».

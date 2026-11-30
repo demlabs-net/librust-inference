@@ -166,7 +166,11 @@ impl Weights {
                 )));
             }
             let _ = elem_off;
-            rows += if rank1 { 1 } else { (elem_len / c as u64) as usize };
+            rows += if rank1 {
+                1
+            } else {
+                (elem_len / c as u64) as usize
+            };
             debug_assert!(rows <= rows_obj);
         }
         Ok((rows, cols, format))
@@ -346,16 +350,17 @@ impl Weights {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ninfer::{MAGIC, MAGIC_PART, PAYLOAD_ALIGN, VERSION};
+    use crate::ninfer::{MAGIC, PAYLOAD_ALIGN, VERSION};
 
     fn write_container(dir: &std::path::Path) -> std::path::PathBuf {
-        // Объект bf16 shape [8, 4] в GGUF-порядке (ne0=8 — это cols):
-        // 32 элемента = 4 строки по 8. bindings:
-        // q = строки 0..4, k = строки 4..8, цельный = весь объект.
+        // Объект bf16 shape [4, 8] в ЛОГИЧЕСКОМ порядке манифеста [rows, cols]
+        // (с 5fcc541 читатель трактует shape как логический; в GGUF-порядке ne
+        // это было бы [8, 4]): 32 элемента = 4 строки по 8. bindings:
+        // q = строки 0..2, k = строки 2..4, цельный = весь объект.
         let json = serde_json::json!({
             "metadata": { "name": "test" },
             "objects": [
-                { "id": "weight/0", "kind": "tensor", "shape": [8, 4], "format": "bf16",
+                { "id": "weight/0", "kind": "tensor", "shape": [4, 8], "format": "bf16",
                   "layout": "contiguous_le_v1", "offset": 0, "bytes": 64 }
             ],
             "bindings": {
@@ -416,11 +421,12 @@ mod tests {
     fn tiles16_permutes_whole_object_before_parts() {
         let dir = std::env::temp_dir().join(format!("q4e-t16-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // объект [16, 2] (GGUF ne0=2 → cols=2, rows=16), bf16, tiles16
+        // объект [16, 2] в логическом порядке манифеста ([rows, cols]:
+        // 16 строк по 2), bf16, tiles16
         let json = serde_json::json!({
             "metadata": { "name": "t16" },
             "objects": [
-                { "id": "w", "kind": "tensor", "shape": [2, 16], "format": "bf16",
+                { "id": "w", "kind": "tensor", "shape": [16, 2], "format": "bf16",
                   "layout": "ggml_tiles16_v1", "offset": 0, "bytes": 64 }
             ],
             "bindings": {
@@ -497,7 +503,7 @@ mod tests {
         }
         // payload: экспертные записи залиты своим номером
         for ex in 0..e {
-            file.extend(std::iter::repeat(ex as u8 + 1).take(stride));
+            file.extend(std::iter::repeat_n(ex as u8 + 1, stride));
         }
         let path = dir.join("e.ninfer");
         std::fs::write(&path, &file).unwrap();

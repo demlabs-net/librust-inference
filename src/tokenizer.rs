@@ -152,6 +152,12 @@ impl PreTokenizer {
     pub fn from_gguf_name(name: &str) -> Result<Self, TokenizerError> {
         match name {
             "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => Ok(Self::Qwen2),
+            // Inkling-2 (`inkling2`): в llama.cpp это GPT-4O-регэксп, у
+            // которого цифры идут сериями `\p{N}{1,3}`, а не по одной.
+            // Проверено на боевой модели: «the 10 largest» у llama.cpp —
+            // один токен 68026, у Qwen2-раскладки — « 1»+«0» (два).
+            // Буквенные правила на наборе сверки совпадают с qwen2.
+            "inkling2" => Ok(Self::ChatGlm4),
             "qwen35" => Ok(Self::Qwen35),
             "glm4" | "chatglm-bpe" => Ok(Self::ChatGlm4),
             "olmo" => Ok(Self::Olmo),
@@ -1005,6 +1011,25 @@ fn utf8_char_len(b: u8) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// Inkling-2 (GPT-4O pre в llama.cpp): цифры сериями 1-3, как у glm4.
+    /// Проверено на боевой модели: «the 10 largest» → llama.cpp даёт ОДИН
+    /// токен 68026; раскладка qwen2 (по одной цифре) давала « 1»+«0».
+    #[test]
+    fn pre_split_inkling2_digit_runs() {
+        let pre = PreTokenizer::from_gguf_name("inkling2").unwrap();
+        assert_eq!(pre, PreTokenizer::ChatGlm4);
+        // пробел перед цифрами — отдельный кусок (у GPT-4O в правиле для
+        // цифр нет ведущего пробела), но токен «10» один: id 68026 совпал
+        // с llama.cpp на боевой модели
+        assert_eq!(
+            pre_split("the 10 largest", pre),
+            vec!["the", " ", "10", " largest"]
+        );
+        // длиннее трёх цифр — серии по три
+        assert_eq!(pre_split("1815", pre), vec!["181", "5"]);
+        assert_eq!(pre_split("3:20 pm", pre), vec!["3", ":", "20", " pm"]);
+    }
+
     /// GLM-4/chatglm pre: цифры сериями по 1-3, у qwen2 — по одной
     /// (референс: llama.cpp `unicode_regex_split_custom` для CHATGLM4,
     /// `\p{N}{1,3}` против `\p{N}`).

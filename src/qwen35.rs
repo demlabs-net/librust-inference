@@ -249,8 +249,11 @@ struct Gdn {
 }
 
 enum Mixer {
-    Attn(FullAttn),
-    Gdn(Gdn),
+    /// Оба варианта — в Box: FullAttn это 912 Б (6 тензоров с формой/путём),
+    /// Gdn — 8 тензоров; без бокса enum весит как крупнейший вариант
+    /// (clippy::large_enum_variant), а слой живёт весь запрос.
+    Attn(Box<FullAttn>),
+    Gdn(Box<Gdn>),
 }
 
 struct Layer {
@@ -433,7 +436,7 @@ impl Qwen35Model {
                     )));
                 }
                 ba.extend_from_slice(&av);
-                Mixer::Gdn(Gdn {
+                Mixer::Gdn(Box::new(Gdn {
                     w_qkv: Qwen3Model::upload_q(
                         backend,
                         w,
@@ -457,11 +460,11 @@ impl Qwen35Model {
                         &p("ssm_out.weight"),
                         vec![cfg.dim, cfg.ssm_inner],
                     )?,
-                })
+                }))
             } else {
                 let q_out = 2 * cfg.n_heads * hd;
                 let kv_out = cfg.n_kv_heads * hd;
-                Mixer::Attn(FullAttn {
+                Mixer::Attn(Box::new(FullAttn {
                     wq: Qwen3Model::upload_q(
                         backend,
                         w,
@@ -488,7 +491,7 @@ impl Qwen35Model {
                     )?,
                     q_norm: backend.from_cpu_f32(&f32v(&p("attn_q_norm.weight"))?, vec![hd])?,
                     k_norm: backend.from_cpu_f32(&f32v(&p("attn_k_norm.weight"))?, vec![hd])?,
-                })
+                }))
             };
             if cfg.recurrent[i] {
                 caches.push(None);

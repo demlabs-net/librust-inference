@@ -37,14 +37,14 @@ fn make_gpu() -> Option<CudaBackend> {
 
 fn silu_mul_reference(x: &[f32], rows: usize, ffn: usize) -> Vec<f32> {
     // The CPU oracle's exact formula (cpu.rs silu_mul_fused).
-    let mut y = vec![0f32; rows * ffn];
-    for i in 0..rows * ffn {
-        let (row, col) = (i / ffn, i % ffn);
-        let g = x[row * 2 * ffn + col];
-        let up = x[row * 2 * ffn + ffn + col];
-        y[i] = (g / (1.0 + (-g).exp())) * up;
-    }
-    y
+    (0..rows * ffn)
+        .map(|i| {
+            let (row, col) = (i / ffn, i % ffn);
+            let g = x[row * 2 * ffn + col];
+            let up = x[row * 2 * ffn + ffn + col];
+            (g / (1.0 + (-g).exp())) * up
+        })
+        .collect()
 }
 
 fn parity_case(rows: usize, ffn: usize, seed: u64) {

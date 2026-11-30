@@ -76,11 +76,11 @@ fn run_case(fmt: WeightFormat, _blk: usize, tol: f32) {
 
     // CPU oracle: C = A @ B^T (a: [m, k], b: [n, k]).
     let a_cpu = cpu.from_cpu_f32(&a, vec![m, k]).unwrap();
-    let mut c_cpu = cpu.zeros(vec![m, n]).unwrap();
+    let c_cpu = cpu.zeros(vec![m, n]).unwrap();
     cpu.gemm_nt(&a_cpu, &b_cpu, &c_cpu).unwrap();
 
     let a_gpu = gpu.from_cpu_f32(&a, vec![m, k]).unwrap();
-    let mut c_gpu = gpu.zeros(vec![m, n]).unwrap();
+    let c_gpu = gpu.zeros(vec![m, n]).unwrap();
     gpu.gemm_nt(&a_gpu, &b_gpu, &c_gpu).unwrap();
 
     approx(

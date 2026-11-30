@@ -452,8 +452,12 @@ impl BertEncoder {
 mod tests {
     use super::*;
 
+    // Хелперы теста cpu_matches_gpu — тот же cfg, чтобы под остальными
+    // фичами не числились мёртвым кодом.
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     /// Детерминированный LCG-генератор весов (от стабильного сида).
     struct Lcg(u64);
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     impl Lcg {
         fn next_f32(&mut self) -> f32 {
             self.0 = self
@@ -464,6 +468,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     /// Мини-модель в памяти: D=16, 2 слоя, 2 головы, vocab 32, max_pos 16.
     fn mini_weights() -> (F32Tensors, BertConfig) {
         let d = 16usize;
@@ -565,6 +570,7 @@ mod tests {
         (w, config)
     }
 
+    #[cfg(any(feature = "metal", feature = "cuda"))]
     /// Прогон мини-модели на конкретном бэкенде.
     fn run_on(backend: &dyn Backend, w: &F32Tensors, config: &BertConfig) -> Vec<Vec<f32>> {
         // строим энкодер напрямую из тензоров (без файлов)
@@ -728,7 +734,16 @@ mod tests {
     #[test]
     fn cpu_matches_gpu() {
         let (w, config) = mini_weights();
-        let b = crate::train::default_backend().unwrap();
+        // Общий GPU (на zeus в VRAM живёт Infernix): недоступное устройство —
+        // пропуск с сообщением, а не паника OOM. CUDA_SMOKE_REQUIRED=1 —
+        // падать (верификационные прогоны в окне).
+        let Ok(b) = crate::train::default_backend() else {
+            if crate::flags::smoke_required() {
+                panic!("default_backend unavailable (CUDA_SMOKE_REQUIRED=1)");
+            }
+            eprintln!("GPU backend unavailable — skipping cpu_matches_gpu");
+            return;
+        };
         let out = run_on(b.as_ref(), &w, &config);
         assert_eq!(out.len(), 2);
         for (i, v) in out.iter().enumerate() {

@@ -1,0 +1,645 @@
+//! Базовые операции Inkling на OpenCL: rmsnorm, масштабирование, situ,
+//! QK-клип голов, embedding. Формулы — ровно как в CPU-референсе
+//! (`src/cpu.rs` и дефолты `src/backend.rs`), сверка — тестом на хосте.
+//!
+//! Приём: вход/выход пока на хосте (`&[f32]`/`Vec<f32>`), чтобы операции можно
+//! было проверять по одной; в бэкенд они зайдут, когда набор закроется.
+
+use super::Ocl;
+use super::tensor::OclTensor;
+use std::ffi::c_void;
+
+// Исходник отдаётся наружу, чтобы device-обёртки (ниже) использовали ТЕ ЖЕ
+// ядра, а не вторую копию: единственный источник формул.
+pub(crate) const SRC: &str = r#"
+#ifndef NT
+#define NT 64
+#endif
+
+// y[r,c] = x[r,c] / sqrt(mean_c(x²) + eps) * w[c]
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void rmsnorm(__global const float* X, __global const float* W, __global float* Y,
+             const int cols, const float eps)
+{
+    __local float red[NT];
+    const int r = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    __global const float* x = X + (size_t)r * (size_t)cols;
+    __global float* y = Y + (size_t)r * (size_t)cols;
+    float s = 0.0f;
+    for (int j = lid; j < cols; j += NT) s += x[j] * x[j];
+    red[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NT / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float inv = 1.0f / sqrt(red[0] / (float)cols + eps);
+    for (int j = lid; j < cols; j += NT) y[j] = x[j] * inv * W[j];
+}
+
+// Пер-головая RMS-норма: группа на (строка, голова), вес w[hd] общий на головы.
+// y[r, hh, j] = x[r, hh, j] / sqrt(mean_j(x²) + eps) · w[j]
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void rmsnorm_head(__global const float* X, __global const float* W, __global float* Y,
+                  const int hd, const float eps, const int ngroups)
+{
+    __local float red[NT];
+    const int g = (int)get_group_id(0);
+    if (g >= ngroups) return;          // хвост сетки: равномерно по work-group
+    const int lid = (int)get_local_id(0);
+    __global const float* x = X + (size_t)g * (size_t)hd;
+    __global float* y = Y + (size_t)g * (size_t)hd;
+    float s = 0.0f;
+    for (int j = lid; j < hd; j += NT) s += x[j] * x[j];
+    red[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NT / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float inv = 1.0f / sqrt(red[0] / (float)hd + eps);
+    for (int j = lid; j < hd; j += NT) y[j] = x[j] * inv * W[j];
+}
+
+// y[i] = x[i] * w[i % cols]  (масштаб по столбцу, как mul_vec)
+__kernel void scale_cols(__global const float* X, __global const float* W,
+                         __global float* Y, const int total, const int cols)
+{
+    const int i = (int)get_global_id(0);
+    if (i >= total) return;
+    Y[i] = X[i] * W[i % cols];
+}
+
+// y[i] = x[i] * w[i / cols]  (масштаб по строке, как mul_rows)
+__kernel void scale_rows(__global const float* X, __global const float* W,
+                         __global float* Y, const int total, const int cols)
+{
+    const int i = (int)get_global_id(0);
+    if (i >= total) return;
+    Y[i] = X[i] * W[i / cols];
+}
+
+// y[i] = x[i] * a + b
+__kernel void axpy(__global const float* X, __global float* Y,
+                   const int total, const float a, const float b)
+{
+    const int i = (int)get_global_id(0);
+    if (i >= total) return;
+    Y[i] = X[i] * a + b;
+}
+
+// situ: gu [rows, 2F] → y [rows, F]
+//   y = β·tanh(g/β)·sigmoid(g) · λ·tanh(u/λ)
+static inline float sigmoid_(float v) { return 1.0f / (1.0f + exp(-v)); }
+
+__kernel void situ(__global const float* GU, __global float* Y,
+                   const int rows, const int f, const float beta, const float lin)
+{
+    const int i = (int)get_global_id(0);       // rows * f
+    if (i >= rows * f) return;
+    const int r = i / f;
+    const int j = i - r * f;
+    const float g = GU[(size_t)r * 2 * f + j];
+    const float u = GU[(size_t)r * 2 * f + f + j];
+    const float a = beta * tanh(g / beta) * sigmoid_(g);
+    const float b = lin * tanh(u / lin);
+    Y[i] = a * b;
+}
+
+// QK-клип по головам: v = x·scale (по каналу), затем v · t/max(‖v‖, t).
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void clip_heads(__global const float* X, __global const float* S, __global float* Y,
+                const int heads, const int dim, const float t, const int has_scale)
+{
+    __local float red[NT];
+    const int r = (int)get_group_id(0);
+    const int hh = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const size_t base = (size_t)r * (size_t)(heads * dim) + (size_t)hh * (size_t)dim;
+    float s = 0.0f;
+    for (int i = lid; i < dim; i += NT) {
+        const float sc = has_scale ? S[hh * dim + i] : 1.0f;
+        const float v = X[base + i] * sc;
+        s += v * v;
+    }
+    red[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NT / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float nrm = sqrt(red[0]);
+    const float f = t / fmax(nrm, t);
+    for (int i = lid; i < dim; i += NT) {
+        const float sc = has_scale ? S[hh * dim + i] : 1.0f;
+        Y[base + i] = X[base + i] * sc * f;
+    }
+}
+
+// embedding: y[r,:] = table[idx[r],:]
+__kernel void gather_rows(__global const int* IDX, __global const float* T,
+                          __global float* Y, const int rows, const int cols)
+{
+    const int i = (int)get_global_id(0);       // rows * cols
+    if (i >= rows * cols) return;
+    const int r = i / cols;
+    const int j = i - r * cols;
+    Y[i] = T[(size_t)IDX[r] * (size_t)cols + j];
+}
+"#;
+
+fn ceil_div(a: usize, b: usize) -> usize {
+    a.div_ceil(b)
+}
+
+/// `y[r,c] = x[r,c] / sqrt(mean_c(x²)+eps) · w[c]`.
+pub fn rmsnorm(
+    o: &Ocl,
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+    w: &[f32],
+    eps: f32,
+) -> Result<Vec<f32>, String> {
+    assert_eq!(x.len(), rows * cols);
+    assert_eq!(w.len(), cols);
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "rmsnorm")?;
+    let xb = o.buffer(x, false)?;
+    let wb = o.buffer(w, false)?;
+    let yb = o.buffer_out::<f32>(rows * cols)?;
+    let (c, e) = (cols as i32, eps);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 5] = [
+        (sz, &xb as *const _ as *const _),
+        (sz, &wb as *const _ as *const _),
+        (sz, &yb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &c as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &e as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, rows * 64, 64)?;
+    let mut y = vec![0f32; rows * cols];
+    o.read(yb, &mut y)?;
+    o.finish()?;
+    Ok(y)
+}
+
+/// `y[i] = x[i] · w[i % cols]` (масштаб по столбцу) либо `w[i / cols]` (по строке).
+pub fn scale(o: &Ocl, x: &[f32], w: &[f32], cols: usize, by_row: bool) -> Result<Vec<f32>, String> {
+    let prog = o.program(SRC)?;
+    let name = if by_row { "scale_rows" } else { "scale_cols" };
+    let kern = o.kernel(prog, name)?;
+    let xb = o.buffer(x, false)?;
+    let wb = o.buffer(w, false)?;
+    let yb = o.buffer_out::<f32>(x.len())?;
+    let (total, c) = (x.len() as i32, cols as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 4] = [
+        (sz, &xb as *const _ as *const _),
+        (sz, &wb as *const _ as *const _),
+        (sz, &yb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &total as *const _ as *const _),
+    ];
+    let mut all = args.to_vec();
+    all.push((std::mem::size_of::<i32>(), &c as *const _ as *const _));
+    o.set_args(kern, &all)?;
+    let g = ceil_div(x.len(), 256) * 256;
+    o.run(kern, g, 256)?;
+    let mut y = vec![0f32; x.len()];
+    o.read(yb, &mut y)?;
+    o.finish()?;
+    Ok(y)
+}
+
+/// situ: `gu [rows, 2F] → y [rows, F]`.
+pub fn situ(
+    o: &Ocl,
+    gu: &[f32],
+    rows: usize,
+    f: usize,
+    beta: f32,
+    linear_beta: f32,
+) -> Result<Vec<f32>, String> {
+    assert_eq!(gu.len(), rows * 2 * f);
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "situ")?;
+    let gb = o.buffer(gu, false)?;
+    let yb = o.buffer_out::<f32>(rows * f)?;
+    let (r, ff) = (rows as i32, f as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 6] = [
+        (sz, &gb as *const _ as *const _),
+        (sz, &yb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &r as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ff as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &beta as *const _ as *const _),
+        (
+            std::mem::size_of::<f32>(),
+            &linear_beta as *const _ as *const _,
+        ),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil_div(rows * f, 256) * 256, 256)?;
+    let mut y = vec![0f32; rows * f];
+    o.read(yb, &mut y)?;
+    o.finish()?;
+    Ok(y)
+}
+
+/// QK-клип по головам; `scale = None` — без per-channel множителя.
+pub fn clip_heads(
+    o: &Ocl,
+    x: &[f32],
+    rows: usize,
+    heads: usize,
+    dim: usize,
+    scale: Option<&[f32]>,
+    t: f32,
+) -> Result<Vec<f32>, String> {
+    assert_eq!(x.len(), rows * heads * dim);
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "clip_heads")?;
+    let xb = o.buffer(x, false)?;
+    let dummy = vec![1.0f32; heads * dim];
+    let sb = o.buffer(scale.unwrap_or(&dummy), false)?;
+    let yb = o.buffer_out::<f32>(x.len())?;
+    let (hh, d) = (heads as i32, dim as i32);
+    let has = i32::from(scale.is_some());
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 6] = [
+        (sz, &xb as *const _ as *const _),
+        (sz, &sb as *const _ as *const _),
+        (sz, &yb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hh as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &d as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &t as *const _ as *const _),
+    ];
+    let mut all = args.to_vec();
+    all.push((std::mem::size_of::<i32>(), &has as *const _ as *const _));
+    o.set_args(kern, &all)?;
+    o.run2d(kern, rows * 64, heads, &[64, 1])?;
+    let mut y = vec![0f32; x.len()];
+    o.read(yb, &mut y)?;
+    o.finish()?;
+    Ok(y)
+}
+
+/// `y[r,:] = table[idx[r],:]`.
+pub fn embedding(o: &Ocl, idx: &[u32], table: &[f32], cols: usize) -> Result<Vec<f32>, String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "gather_rows")?;
+    let ib: Vec<i32> = idx.iter().map(|&v| v as i32).collect();
+    let ibuf = o.buffer(&ib, false)?;
+    let tb = o.buffer(table, false)?;
+    let yb = o.buffer_out::<f32>(idx.len() * cols)?;
+    let (r, c) = (idx.len() as i32, cols as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 5] = [
+        (sz, &ibuf as *const _ as *const _),
+        (sz, &tb as *const _ as *const _),
+        (sz, &yb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &r as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &c as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil_div(idx.len() * cols, 256) * 256, 256)?;
+    let mut y = vec![0f32; idx.len() * cols];
+    o.read(yb, &mut y)?;
+    o.finish()?;
+    Ok(y)
+}
+
+// ── device→device версии тех же ядер (без подъёма на хост) ──────────────
+
+/// `y = rmsnorm(x)·w` прямо по буферам VRAM.
+pub fn rmsnorm_dev(
+    o: &Ocl,
+    x: &OclTensor,
+    w: &OclTensor,
+    y: &OclTensor,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "rmsnorm")?;
+    let (c, e) = (cols as i32, eps);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 5] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &c as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &e as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, rows * 64, 64)
+}
+
+/// Пер-головая RMS-норма по буферам: `x` [rows, h·hd], `w` [hd], `y` как `x`.
+pub fn rmsnorm_head_dev(
+    o: &Ocl,
+    x: &OclTensor,
+    w: &OclTensor,
+    y: &OclTensor,
+    rows: usize,
+    h: usize,
+    hd: usize,
+    eps: f32,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "rmsnorm_head")?;
+    let ngroups = rows * h;
+    let (hd_i, ng) = (hd as i32, ngroups as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 6] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hd_i as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &eps as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ng as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ngroups * 64, 64)
+}
+
+/// Масштаб по строке (`by_row`) или по столбцу — по буферам.
+pub fn scale_dev(
+    o: &Ocl,
+    x: &OclTensor,
+    w: &OclTensor,
+    y: &OclTensor,
+    cols: usize,
+    by_row: bool,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let name = if by_row { "scale_rows" } else { "scale_cols" };
+    let kern = o.kernel(prog, name)?;
+    let (total, c) = (y.len as i32, cols as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 5] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &total as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &c as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil_div(y.len, 256) * 256, 256)
+}
+
+/// Embedding: `y[r, :] = table[idx[r], :]` по буферам; индексы — буфер i32.
+pub fn embedding_dev(
+    o: &Ocl,
+    idx: &OclTensor,
+    table: &OclTensor,
+    y: &OclTensor,
+    rows: usize,
+    cols: usize,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "gather_rows")?;
+    let (r, c) = (rows as i32, cols as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 5] = [
+        (sz, &idx.buf as *const _ as *const _),
+        (sz, &table.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &r as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &c as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil_div(rows * cols, 256) * 256, 256)
+}
+
+/// `situ` по буферам: `gu [rows, 2F] → y [rows, F]`.
+pub fn situ_dev(
+    o: &Ocl,
+    gu: &OclTensor,
+    y: &OclTensor,
+    rows: usize,
+    f: usize,
+    beta: f32,
+    linear_beta: f32,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "situ")?;
+    let (r, ff) = (rows as i32, f as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 6] = [
+        (sz, &gu.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &r as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ff as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &beta as *const _ as *const _),
+        (
+            std::mem::size_of::<f32>(),
+            &linear_beta as *const _ as *const _,
+        ),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil_div(rows * f, 256) * 256, 256)
+}
+
+/// QK-клип голов по буферам (`has_scale = false` — без per-channel множителя).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_heads_dev(
+    o: &Ocl,
+    x: &OclTensor,
+    scale: &OclTensor,
+    y: &OclTensor,
+    rows: usize,
+    heads: usize,
+    dim: usize,
+    t: f32,
+    has_scale: bool,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "clip_heads")?;
+    let (hh, d) = (heads as i32, dim as i32);
+    let has = i32::from(has_scale);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 7] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &scale.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hh as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &d as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &t as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run2d(kern, rows * 64, heads, &[64, 1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (((s >> 24) & 0xFF) as f32 / 128.0) - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opencl_ops_match_cpu_reference() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (rows, cols) = (7usize, 300usize); // cols не кратно NT — проверяем хвост
+        let x = lcg(rows * cols, 0x1234);
+        let w = lcg(cols, 0x5678);
+
+        // rmsnorm
+        let y = rmsnorm(&o, &x, rows, cols, &w, 1e-6).expect("rmsnorm");
+        let mut max = 0f32;
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let ms: f32 = row.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+            let inv = 1.0 / (ms + 1e-6).sqrt();
+            for j in 0..cols {
+                max = max.max((y[r * cols + j] - row[j] * inv * w[j]).abs());
+            }
+        }
+        eprintln!("rmsnorm max|Δ|={max:.3e}");
+        assert!(max < 1e-5, "rmsnorm: {max}");
+
+        // масштабы
+        let wr = lcg(rows, 0x9abc);
+        let y = scale(&o, &x, &wr, cols, true).expect("scale_rows");
+        let mut max = 0f32;
+        for r in 0..rows {
+            for j in 0..cols {
+                max = max.max((y[r * cols + j] - x[r * cols + j] * wr[r]).abs());
+            }
+        }
+        eprintln!("scale_rows max|Δ|={max:.3e}");
+        assert!(max < 1e-6);
+        let y = scale(&o, &x, &w, cols, false).expect("scale_cols");
+        let mut max = 0f32;
+        for i in 0..x.len() {
+            max = max.max((y[i] - x[i] * w[i % cols]).abs());
+        }
+        eprintln!("scale_cols max|Δ|={max:.3e}");
+        assert!(max < 1e-6);
+
+        // situ
+        let f = 64usize;
+        let gu = lcg(3 * 2 * f, 0xdef0);
+        let (beta, lin) = (4.0f32, 25.0f32);
+        let y = situ(&o, &gu, 3, f, beta, lin).expect("situ");
+        let mut max = 0f32;
+        for r in 0..3 {
+            for j in 0..f {
+                let g = gu[r * 2 * f + j];
+                let u = gu[r * 2 * f + f + j];
+                let want =
+                    beta * (g / beta).tanh() * (1.0 / (1.0 + (-g).exp())) * lin * (u / lin).tanh();
+                max = max.max((y[r * f + j] - want).abs());
+            }
+        }
+        eprintln!("situ max|Δ|={max:.3e}");
+        assert!(max < 1e-5, "situ: {max}");
+
+        // clip_heads (со scale и без)
+        let (heads, dim) = (4usize, 32usize);
+        let xh = lcg(3 * heads * dim, 0xbeef);
+        let sc = lcg(heads * dim, 0xfeed);
+        for use_scale in [false, true] {
+            let y = clip_heads(
+                &o,
+                &xh,
+                3,
+                heads,
+                dim,
+                if use_scale { Some(&sc) } else { None },
+                22.63,
+            )
+            .expect("clip");
+            let mut max = 0f32;
+            for r in 0..3 {
+                for hh in 0..heads {
+                    let base = r * heads * dim + hh * dim;
+                    let mut nrm = 0f32;
+                    for i in 0..dim {
+                        let v = xh[base + i] * if use_scale { sc[hh * dim + i] } else { 1.0 };
+                        nrm += v * v;
+                    }
+                    let fac = 22.63 / nrm.sqrt().max(22.63);
+                    for i in 0..dim {
+                        let v = xh[base + i] * if use_scale { sc[hh * dim + i] } else { 1.0 };
+                        max = max.max((y[base + i] - v * fac).abs());
+                    }
+                }
+            }
+            eprintln!("clip_heads(scale={use_scale}) max|Δ|={max:.3e}");
+            assert!(max < 1e-5, "clip_heads: {max}");
+        }
+
+        // embedding
+        let table = lcg(16 * 40, 0x1111);
+        let idx = [3u32, 0, 15, 3];
+        let y = embedding(&o, &idx, &table, 40).expect("embedding");
+        let mut max = 0f32;
+        for (r, &i) in idx.iter().enumerate() {
+            for j in 0..40 {
+                max = max.max((y[r * 40 + j] - table[i as usize * 40 + j]).abs());
+            }
+        }
+        eprintln!("embedding max|Δ|={max:.3e}");
+        assert_eq!(max, 0.0);
+    }
+
+    #[test]
+    fn opencl_rmsnorm_head_matches_cpu() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (rows, h, hd) = (5usize, 4usize, 8usize);
+        let cols = h * hd;
+        let x = lcg(rows * cols, 0x51A1);
+        let w = lcg(hd, 0x52B2);
+        let eps = 1e-6f32;
+        let xb = o.upload_f32(&x).expect("x");
+        let wb = o.upload_f32(&w).expect("w");
+        let yb = o.alloc(rows * cols, 4).expect("y");
+        rmsnorm_head_dev(&o, &xb, &wb, &yb, rows, h, hd, eps).expect("rmsnorm_head");
+        let got = o.download_f32(&yb).expect("read y");
+        let mut want = vec![0f32; rows * cols];
+        for r in 0..rows {
+            for hh in 0..h {
+                let base = r * cols + hh * hd;
+                let ms: f32 = (0..hd).map(|j| x[base + j] * x[base + j]).sum::<f32>() / hd as f32;
+                let inv = 1.0 / (ms + eps).sqrt();
+                for j in 0..hd {
+                    want[base + j] = x[base + j] * inv * w[j];
+                }
+            }
+        }
+        let max = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!("rmsnorm_head: max|Δ|={max:.3e}");
+        assert!(max < 1e-5, "rmsnorm_head: {max}");
+    }
+}

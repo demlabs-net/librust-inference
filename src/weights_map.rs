@@ -2139,7 +2139,7 @@ const IQ2S_GRID: [u64; 1024] = [
     0x2b2b2b2b2b2b2b2b,
 ];
 
-const IQ3S_GRID: [u64; 512] = [
+pub(crate) const IQ3S_GRID: [u64; 512] = [
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -4334,31 +4334,31 @@ pub(crate) fn dequant_iq3_s(data: &[u8]) -> Vec<f32> {
         let qh = &blk[66..74];
         let signs = &blk[74..106];
         let scales = &blk[106..110];
+        // Раскладка как в ggml dequantize_row_iq3_s: блок = 4 группы по 64,
+        // группа = две половины по 32 (своя шкала-полубайт и свой байт qh),
+        // половина = 4 пары по 8 (l — пара, jj — элемент внутри пары).
         for p in 0..256usize {
-            let ib32 = p / 32;
-            let half = (p % 32) / 16;
-            let l = (p % 16) / 8;
-            let j = p % 8;
-            let pair = ib32 / 2;
-            let hqv = qh[2 * pair + half] as u32;
-            let qsb = 16 * pair + 8 * half;
-            let sgb = 8 * pair + 4 * half;
+            let g64 = p / 64;
+            let r = p % 64;
+            let half = r / 32;
+            let off = r % 32;
+            let l = off / 8;
+            let jj = off % 8;
+            let hqv = qh[2 * g64 + half] as u32;
             let sc = if half == 0 {
-                scales[pair] & 0xF
+                scales[g64] & 0xF
             } else {
-                scales[pair] >> 4
+                scales[g64] >> 4
             };
             let db = d * (1.0 + 2.0 * sc as f32);
-            let (gidx, gb) = if j < 4 {
-                (qs[qsb + 2 * l] as u32 | ((hqv << (8 - 2 * l)) & 256), j)
+            let qbyte = g64 * 16 + half * 8 + if jj < 4 { 2 * l } else { 2 * l + 1 };
+            let (gidx, gb) = if jj < 4 {
+                (qs[qbyte] as u32 | ((hqv << (8 - 2 * l)) & 256), jj)
             } else {
-                (
-                    qs[qsb + 2 * l + 1] as u32 | ((hqv << (7 - 2 * l)) & 256),
-                    j - 4,
-                )
+                (qs[qbyte] as u32 | ((hqv << (7 - 2 * l)) & 256), jj - 4)
             };
             let g = ((IQ3S_GRID[gidx as usize] >> (8 * gb)) & 0xFF) as f32;
-            let sgn = if signs[sgb + l] & (1u8 << j) != 0 {
+            let sgn = if signs[g64 * 8 + half * 4 + l] & (1u8 << jj) != 0 {
                 -1.0
             } else {
                 1.0
@@ -5077,6 +5077,129 @@ mod tests {
         let f: &'static crate::gguf::GgufFile<'static> =
             Box::leak(Box::new(crate::gguf::parse(buf).unwrap()));
         WeightsMap::from_gguf(f).unwrap()
+    }
+
+    /// Таблицы IQ3_XXS в CUDA-ядре против Rust-констант: LUT переносятся в
+    /// .cu копированием, и любая опечатка даёт тихо неверный деквант (так и
+    /// был бы пропущен баг IQ3_S до появления внешней фикстуры).
+    #[test]
+    fn iq3_xxs_device_tables_match_host() {
+        let cu = include_str!("cuda/kernels.cu");
+        let grab = |name: &str, n: usize| -> Vec<u64> {
+            let start = cu
+                .find(&format!("{}[{}]", name, n))
+                .unwrap_or_else(|| panic!("{name} нет в kernels.cu"));
+            let body_start = cu[start..].find('{').unwrap() + start + 1;
+            let body_end = cu[body_start..].find('}').unwrap() + body_start;
+            let body = &cu[body_start..body_end];
+            let vals: Vec<u64> = body
+                .split(',')
+                .filter_map(|t| {
+                    let t = t.trim().trim_end_matches("ULL").trim_end_matches("u");
+                    if t.is_empty() {
+                        None
+                    } else if let Some(hex) = t.strip_prefix("0x") {
+                        u64::from_str_radix(hex, 16).ok()
+                    } else {
+                        t.parse().ok()
+                    }
+                })
+                .collect();
+            assert_eq!(vals.len(), n, "{name}: {} значений", vals.len());
+            vals
+        };
+        let g = grab("IQ3XXS_GRID_DEV", 256);
+        assert_eq!(
+            g,
+            IQ3XXS_GRID.to_vec(),
+            "IQ3XXS_GRID_DEV в kernels.cu разошёлся с IQ3XXS_GRID"
+        );
+        let sg = grab("IQ3XXS_SIGNS_DEV", 128);
+        assert_eq!(
+            sg,
+            KSIGNS_IQ2XS.iter().map(|&v| v as u64).collect::<Vec<_>>(),
+            "IQ3XXS_SIGNS_DEV в kernels.cu разошёлся с KSIGNS_IQ2XS"
+        );
+    }
+
+    /// ВСЕ 3/4/5/6-битные форматы против gguf-py (`quants.dequantize`) на
+    /// одних и тех же байтах блоков (случайные байты + конечные d/dmin).
+    /// Форматы: Q8_0, IQ4_NL, IQ3_S, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q3_K,
+    /// IQ4_XS, MXFP4, NVFP4, IQ3_XXS. Это внешний эталон: расхождение здесь
+    /// означает неверную раскладку блока (так и был найден баг IQ3_S).
+    #[test]
+    fn quant_blocks_match_gguf_py_reference() {
+        let data = fixture("quant-blocks.bin");
+        assert_eq!(&data[..4], b"QBLK");
+        let n = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let mut p = 8usize;
+        let mut checked = 0usize;
+        for _ in 0..n {
+            let code = data[p];
+            let name_len = data[p + 1] as usize;
+            let blk_bytes = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
+            let blk_elems = u16::from_le_bytes([data[p + 4], data[p + 5]]) as usize;
+            p += 6;
+            let name = String::from_utf8(data[p..p + name_len].to_vec()).unwrap();
+            p += name_len;
+            let nblk = 3usize; // фикстура: по три блока на формат
+            let raw = &data[p..p + nblk * blk_bytes];
+            p += nblk * blk_bytes;
+            let cnt = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+            p += 4;
+            let expected: Vec<f32> = data[p..p + cnt * 4]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            p += cnt * 4;
+
+            assert_eq!(cnt, nblk * blk_elems, "{name}: элементов");
+            let fmt = crate::dtype::WeightFormat::from_quant_fmt_code(code as u32)
+                .unwrap_or_else(|| panic!("{name}: неизвестный код {code}"));
+            assert_eq!(
+                fmt.row_bytes(blk_elems),
+                blk_bytes,
+                "{name}: шаг строки в таблице dtype"
+            );
+            let wt = WeightTensor {
+                name: name.clone(),
+                shape: vec![nblk as u64, blk_elems as u64],
+                format: fmt,
+                offset: 0,
+                data: raw,
+            };
+            let got = dequant_f32(&wt);
+            for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+                let tol = 1e-5 * b.abs().max(1.0);
+                assert!(
+                    (a - b).abs() <= tol,
+                    "{name}: элемент {i}: наш {a} vs gguf-py {b}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(p, data.len(), "фикстура прочитана не до конца");
+        assert!(checked >= 17, "форматов проверено: {checked}");
+    }
+
+    /// IQ3_S: эталонные значения сняты gguf-py (`quants.dequantize`, тот же
+    /// код, что у llama.cpp) с трёх РЕАЛЬНЫХ блоков боевой модели. Ловит
+    /// ошибки раскладки блока: группа/половина/пара/элемент.
+    #[test]
+    fn iq3_s_matches_reference_dequant() {
+        let data = fixture("iq3s-blocks.bin");
+        assert_eq!(&data[..4], b"IQ3S");
+        let n = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let blocks = &data[8..8 + 110 * n];
+        let m = u32::from_le_bytes(data[8 + 110 * n..12 + 110 * n].try_into().unwrap()) as usize;
+        let tail = &data[12 + 110 * n..];
+        assert_eq!(m, n * 256);
+        let expected: Vec<f32> = tail
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let got = dequant_iq3_s(blocks);
+        approx(&got, &expected, 1e-7);
     }
 
     fn approx(a: &[f32], b: &[f32], tol: f32) {

@@ -66,6 +66,14 @@ pub(crate) enum TensorInner {
     /// f16 d) — dequantized inline in the fused GEMM kernel.
     #[cfg(feature = "cuda")]
     CudaQ3K(cudarc::driver::CudaSlice<u8>),
+    /// IQ3_S packed weights (110 Б / 256 весов; эксперты IQ3_S-файла
+    /// Inkling): деквант — в экспертном gemv-ядре, весь эксперт в f32 не
+    /// разворачивается (128 экспертов = 3,8 ГБ на слой).
+    #[cfg(feature = "cuda")]
+    CudaIq3S(cudarc::driver::CudaSlice<u8>),
+    /// IQ4_NL packed weights (18 Б / 32 веса) — down-эксперты IQ3_S-файла.
+    #[cfg(feature = "cuda")]
+    CudaIq4Nl(cudarc::driver::CudaSlice<u8>),
     /// Canonical Q4_K packed weights (GEMM operands only): llama.cpp
     /// block_q4_K, 144 bytes per 256-weight super-block (d + dmin f16,
     /// scales[12] get_scale_min_k4, chunk-major qs) — GGUF Q4_K tensors
@@ -77,11 +85,37 @@ pub(crate) enum TensorInner {
     /// inline in the fused GEMM kernel.
     #[cfg(feature = "cuda")]
     CudaQ4K(cudarc::driver::CudaSlice<u8>),
+    /// Универсальные упакованные веса: байты в родном формате + код
+    /// (`deq_elem`) + байт на строку. Непрозрачное хранилище (ревью О8):
+    /// новый квант = новый КОД формата, а не новый вариант enum и не
+    /// разворачивание в f32 (32 бита/вес вместо 3–4).
+    #[cfg(feature = "cuda")]
+    CudaPacked(Box<CudaPackedWeights>),
+    /// OpenCL-буфер в VRAM: активации и веса живут на устройстве, хост — только
+    /// на границах (загрузка, финальные логиты). `elem_bytes`=1 — квантованные
+    /// веса в родном формате.
+    #[cfg(feature = "opencl")]
+    Ocl(Arc<crate::opencl::tensor::OclTensor>),
+    /// OpenCL: квантованные веса сырыми байтами + код формата и шаг строки
+    /// (аналог `CudaPacked`; деквант живёт в ядре).
+    #[cfg(feature = "opencl")]
+    OclPacked(Box<crate::opencl::tensor::OclPacked>),
     /// Backend-less builds: no storage exists (contract skeleton only). Keeps
     /// the enum non-empty so `Tensor` methods compile without warnings.
     #[cfg(not(any(feature = "metal", feature = "cpu", feature = "cuda")))]
     #[allow(dead_code)] // never constructed — exists to keep the enum inhabited
     Unavailable,
+}
+
+/// Упакованные веса универсального пути: код формата понимает ядро
+/// `deq_elem` (см. `dtype::WeightFormat::quant_fmt_code`), `row_bytes` —
+/// шаг между строками матрицы в байтах.
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone)]
+pub struct CudaPackedWeights {
+    pub data: cudarc::driver::CudaSlice<u8>,
+    pub fmt: u32,
+    pub row_bytes: usize,
 }
 
 /// An opaque tensor handle owned by the backend. Shape/numel/dtype are always
@@ -175,8 +209,15 @@ impl Tensor {
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
+            | TensorInner::CudaIq3S(_)
+            | TensorInner::CudaIq4Nl(_)
             | TensorInner::CudaQ4KC(_)
-            | TensorInner::CudaQ4K(_) => panic!("cpu_read() on a non-CPU tensor"),
+            | TensorInner::CudaQ4K(_)
+            | TensorInner::CudaPacked(_) => panic!("cpu_read() on a non-CPU tensor"),
+            #[cfg(feature = "opencl")]
+            TensorInner::Ocl(_) => panic!("cpu_read() on a non-CPU tensor"),
+            #[cfg(feature = "opencl")]
+            TensorInner::OclPacked(_) => panic!("cpu_read() on a non-CPU tensor"),
         }
     }
 
@@ -195,9 +236,68 @@ impl Tensor {
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
+            | TensorInner::CudaIq3S(_)
+            | TensorInner::CudaIq4Nl(_)
             | TensorInner::CudaQ4KC(_)
-            | TensorInner::CudaQ4K(_) => panic!("cpu_write() on a non-CPU tensor"),
+            | TensorInner::CudaQ4K(_)
+            | TensorInner::CudaPacked(_) => panic!("cpu_write() on a non-CPU tensor"),
+            #[cfg(feature = "opencl")]
+            TensorInner::Ocl(_) => panic!("cpu_write() on a non-CPU tensor"),
+            #[cfg(feature = "opencl")]
+            TensorInner::OclPacked(_) => panic!("cpu_write() on a non-CPU tensor"),
         }
+    }
+
+    /// Доступ к OpenCL-буферу (для кернел-диспетчеров бэкенда).
+    #[cfg(feature = "opencl")]
+    pub(crate) fn as_ocl(&self) -> &crate::opencl::tensor::OclTensor {
+        match &self.inner {
+            TensorInner::Ocl(t) => t,
+            _ => panic!(
+                "as_ocl() on a non-OpenCL tensor: shape={:?} ({} — упакованные веса читаются через as_ocl_packed)",
+                self.shape(),
+                if matches!(&self.inner, TensorInner::Cpu(_)) {
+                    "CPU-хранилище"
+                } else {
+                    "иное хранилище"
+                }
+            ),
+        }
+    }
+
+    /// Тензор с OpenCL-хранилищем.
+    #[cfg(feature = "opencl")]
+    pub(crate) fn from_ocl(t: crate::opencl::tensor::OclTensor, shape: Vec<usize>) -> Self {
+        Self {
+            inner: TensorInner::Ocl(Arc::new(t)),
+            shape,
+            dtype: Dtype::F32,
+        }
+    }
+
+    /// Тензор с упакованными весами в VRAM (квантованный формат).
+    #[cfg(feature = "opencl")]
+    pub(crate) fn from_ocl_packed(t: crate::opencl::tensor::OclPacked, shape: Vec<usize>) -> Self {
+        Self {
+            inner: TensorInner::OclPacked(Box::new(t)),
+            shape,
+            dtype: Dtype::F32,
+        }
+    }
+
+    /// Доступ к упакованным весам OpenCL.
+    #[cfg(feature = "opencl")]
+    pub(crate) fn as_ocl_packed(&self) -> &crate::opencl::tensor::OclPacked {
+        match &self.inner {
+            TensorInner::OclPacked(p) => p,
+            _ => panic!("as_ocl_packed() on a non-packed tensor"),
+        }
+    }
+
+    /// Признак: упакованные веса OpenCL.
+    #[cfg(feature = "opencl")]
+    pub(crate) fn is_ocl_packed(&self) -> bool {
+        matches!(self.inner, TensorInner::OclPacked(_))
     }
 
     /// Доступ к Metal-тензору (для кернел-диспетчеров того же крейта).
@@ -217,7 +317,9 @@ impl Tensor {
     pub(crate) fn cpu_same_storage(&self, other: &Tensor) -> bool {
         match (&self.inner, &other.inner) {
             (TensorInner::Cpu(a), TensorInner::Cpu(b)) => Arc::ptr_eq(a, b),
-            #[cfg(any(feature = "metal", feature = "cuda"))]
+            #[cfg(feature = "opencl")]
+            (TensorInner::Ocl(a), TensorInner::Ocl(b)) => Arc::ptr_eq(a, b),
+            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -335,6 +437,74 @@ impl Tensor {
         }
     }
 
+    /// IQ3_S packed-weight tensor (110 Б / 256 весов).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_iq3s(data: cudarc::driver::CudaSlice<u8>, shape: Vec<usize>) -> Self {
+        Self {
+            inner: TensorInner::CudaIq3S(data),
+            shape,
+            dtype: Dtype::I8,
+        }
+    }
+
+    /// IQ4_NL packed-weight tensor (18 Б / 32 веса).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_iq4nl(data: cudarc::driver::CudaSlice<u8>, shape: Vec<usize>) -> Self {
+        Self {
+            inner: TensorInner::CudaIq4Nl(data),
+            shape,
+            dtype: Dtype::I8,
+        }
+    }
+
+    /// Универсальный упакованный тензор (3/4-битные форматы общего пути).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_packed(
+        data: cudarc::driver::CudaSlice<u8>,
+        fmt: u32,
+        row_bytes: usize,
+        shape: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: TensorInner::CudaPacked(Box::new(CudaPackedWeights {
+                data,
+                fmt,
+                row_bytes,
+            })),
+            shape,
+            dtype: Dtype::I8,
+        }
+    }
+
+    /// Байты упакованного тензора ЛЮБОГО вида (специализированные IQ/K-квант
+    /// варианты и универсальный `CudaPacked`) — для ядер, которым нужен только
+    /// указатель + код формата снаружи.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn as_cuda_packed_bytes(&self) -> Option<&cudarc::driver::CudaSlice<u8>> {
+        if let TensorInner::CudaPacked(w) = &self.inner {
+            return Some(&w.data);
+        }
+        match &self.inner {
+            TensorInner::CudaIq3S(b)
+            | TensorInner::CudaIq4Nl(b)
+            | TensorInner::CudaQ6K(b)
+            | TensorInner::CudaQ5K(b)
+            | TensorInner::CudaQ3K(b)
+            | TensorInner::CudaQ4KC(b)
+            | TensorInner::CudaQ4K(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Метаданные универсального упакованного тензора, если это он.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn as_cuda_generic_packed(&self) -> Option<&CudaPackedWeights> {
+        match &self.inner {
+            TensorInner::CudaPacked(w) => Some(w),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(dead_code)]
     pub(crate) fn as_cuda_q4k(&self) -> &cudarc::driver::CudaSlice<u8> {
@@ -372,8 +542,15 @@ impl Tensor {
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
+            | TensorInner::CudaIq3S(_)
+            | TensorInner::CudaIq4Nl(_)
             | TensorInner::CudaQ4KC(_)
-            | TensorInner::CudaQ4K(_) => panic!("as_cuda() on a half/int8/K-quant tensor"),
+            | TensorInner::CudaQ4K(_)
+            | TensorInner::CudaPacked(_) => panic!("as_cuda() on a half/int8/K-quant tensor"),
+            #[cfg(feature = "opencl")]
+            TensorInner::Ocl(_) | TensorInner::OclPacked(_) => {
+                panic!("as_cuda() on an OpenCL tensor")
+            }
             #[cfg(feature = "metal")]
             TensorInner::Metal(_) => panic!("as_cuda() on a non-CUDA tensor"),
             #[cfg(feature = "cpu")]
@@ -413,6 +590,9 @@ impl Tensor {
     }
 
     #[cfg(feature = "cuda")]
+    // Осознанный контракт: &mut из &self с документированной SAFETY-границей
+    // (единственный держатель аллокации на время опа + shares_buffer_with).
+    #[allow(clippy::mut_from_ref)]
     pub(crate) fn as_cuda_mut(&self) -> &mut cudarc::driver::CudaSlice<f32> {
         // &mut through &self: the caller is the only holder of the backend
         // during an op (no concurrent mutation of this tensor's storage).
@@ -430,8 +610,15 @@ impl Tensor {
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
+            | TensorInner::CudaIq3S(_)
+            | TensorInner::CudaIq4Nl(_)
             | TensorInner::CudaQ4KC(_)
-            | TensorInner::CudaQ4K(_) => panic!("as_cuda_mut() on a half/int8/K-quant tensor"),
+            | TensorInner::CudaQ4K(_)
+            | TensorInner::CudaPacked(_) => panic!("as_cuda_mut() on a half/int8/K-quant tensor"),
+            #[cfg(feature = "opencl")]
+            TensorInner::Ocl(_) | TensorInner::OclPacked(_) => {
+                panic!("as_cuda_mut() on an OpenCL tensor")
+            }
             #[cfg(feature = "metal")]
             TensorInner::Metal(_) => panic!("as_cuda_mut() on a non-CUDA tensor"),
             #[cfg(feature = "cpu")]
@@ -513,6 +700,9 @@ impl Tensor {
                 | TensorInner::CudaQ4KC(_)
                 | TensorInner::CudaQ5K(_)
                 | TensorInner::CudaQ3K(_)
+                | TensorInner::CudaIq3S(_)
+                | TensorInner::CudaPacked(_)
+                | TensorInner::CudaIq4Nl(_)
                 | TensorInner::CudaQ6K(_)
         ) {
             return true;
@@ -811,6 +1001,23 @@ pub trait Backend: Send + Sync {
     fn from_cpu_u32(&self, _data: &[u32], _shape: Vec<usize>) -> Result<Tensor, BackendError> {
         Err(BackendError::UnsupportedFormat(
             "from_cpu_u32: бэкенд не умеет u32-буферы".into(),
+        ))
+    }
+
+    /// Загрузить упакованные квантованные веса СТРОКАМИ (row-major): строки
+    /// идут подряд по `row_bytes`, блоки — как в GGUF. Нужно экспертам
+    /// (gemv читает строки напрямую) и обобщённому dequant-GEMM: у
+    /// специализированных хранилищ (Q4_K/Q6_K/Q8_0) байты переставлены в
+    /// kb-major, и ядро `deq_elem` их читать не должно.
+    fn from_cpu_packed(
+        &self,
+        _data: &[u8],
+        _fmt: u32,
+        _row_bytes: usize,
+        _shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "from_cpu_packed: бэкенд не умеет упакованные веса".into(),
         ))
     }
 
@@ -1375,11 +1582,367 @@ pub trait Backend: Send + Sync {
         self.from_cpu_f32(&y, x.shape().to_vec())
     }
 
-    /// IMROPE для текста с ЧАСТИЧНОЙ ротацией (Qwen3.5/3.8: n_rot = 64 из
-    /// hd = 256): пары NEOX (i, i + n_rot/2) первых n_rot измерений, частота
-    /// theta^(−2i/n_rot), сектор пары i % Σsections выбирает t/h/w (для текста
-    /// все = pos) или e (позиция 0); хвост головы [n_rot..hd) не трогается.
-    /// X [1, T, D] → Y. n_rot = hd совпадает с [`Backend::rope_mrope_text`].
+    // ── Inkling-2 (циклический MoE; ADR-ИНК-1, задача
+    // inkling_2_mini_na_gpu_klastere_iz_4_telefonov, этап 1.3) ──
+    //
+    // Суита операций одного посещения слоя. Контракт — семантика
+    // принятого host-f32 оракула `plugins::inkling` (golden 1/2/3
+    // прохода); паритет опа с оракулом держат тесты в `plugins/inkling`.
+    // Гейт внимания (sigmoid(attn_gate) ⊙ o) отдельного опа не имеет —
+    // композиция `sigmoid` + `mul`.
+    //
+    // Все входы/выходы f32, time-major: строки — токены. Ссылки на строки
+    // кода llama.cpp v1.1.0 — `inkling2.cpp`.
+
+    /// Таблица относительных позиций [(X+1)·h, T]: строка (x·h+hh) — бин
+    /// дистанции x для головы hh: Σ_r bias[x·nr+r]·r[t, hh·nr+r] −
+    /// sink[t, hh]; последний бин x = `x_ext` — зажим «дальше окна/полного
+    /// охвата» (только −sink). `r` [T, h·nr] — уже клипнутые проекции rel
+    /// (l2_clip с rel_clip); `sink` [T, h]. inkling2.cpp:190-205.
+    fn inkling_rel_table(
+        &self,
+        r: &Tensor,
+        bias: &Tensor,
+        sink: &Tensor,
+        nr: usize,
+        x_ext: usize,
+    ) -> Result<Tensor, BackendError> {
+        let (t, hnr) = (r.shape()[0], r.shape()[1]);
+        let h = hnr / nr;
+        let (rv, bv, sv) = (
+            self.to_cpu_f32(r)?,
+            self.to_cpu_f32(bias)?,
+            self.to_cpu_f32(sink)?,
+        );
+        let mut table = vec![0.0f32; (x_ext + 1) * h * t];
+        for x in 0..=x_ext {
+            for hh in 0..h {
+                for j in 0..t {
+                    let mut acc = 0.0f32;
+                    if x < x_ext {
+                        for rr in 0..nr {
+                            acc += bv[x * nr + rr] * rv[j * hnr + hh * nr + rr];
+                        }
+                    }
+                    table[(x * h + hh) * t + j] = acc - sv[j * h + hh];
+                }
+            }
+        }
+        self.from_cpu_f32(&table, vec![x_ext + 1, h, t])
+    }
+
+    /// Depthwise причинная свёртка с состоянием и опциональными
+    /// динамическими кранами (только K/V на full-слоях):
+    /// `y[t,i] = Σ_j w[i,j]·xp[i,t+j] (+ Σ_lag dyn[lag·hkv+head, t] ·
+    /// xp[i, t+k−1−lag])`, где xp = [state | x], head = i / (c/hkv);
+    /// результат `(x + y) / sqrt(k + k_dyn + 1)`. Возврат — (y [T, c],
+    /// новое состояние [c, k−1] = последние k−1 столбцов xp).
+    /// inkling2.cpp:214-238; норм-знаменатель — inkling2.cpp:230.
+    fn inkling_conv(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (t, c) = (x.shape()[0], x.shape()[1]);
+        let k = w.shape()[1];
+        let k1 = k - 1;
+        let (xv, wv, sv) = (
+            self.to_cpu_f32(x)?,
+            self.to_cpu_f32(w)?,
+            self.to_cpu_f32(state)?,
+        );
+        let dv = match dyn_taps {
+            Some(d) => Some(self.to_cpu_f32(d)?),
+            None => None,
+        };
+        let hkv = dv.as_ref().map(|d| d.len() / (k * t)).unwrap_or(0);
+        let at = |ch: usize, p: usize| -> f32 {
+            if p < k1 {
+                sv[ch * k1 + p]
+            } else {
+                xv[(p - k1) * c + ch]
+            }
+        };
+        let mut y = vec![0.0f32; t * c];
+        for tt in 0..t {
+            for ch in 0..c {
+                let mut acc = 0.0f32;
+                for j in 0..k {
+                    acc += wv[ch * k + j] * at(ch, tt + j);
+                }
+                if let Some(d) = &dv {
+                    // d — time-major [t, k·hkv]; строка = lag + k·head
+                    // (llama.cpp: reshape_3d(dynamic, k, hkv) → lag быстрее)
+                    let head = ch / (c / hkv);
+                    for lag in 0..k {
+                        acc += d[tt * (k * hkv) + head * k + lag] * at(ch, tt + k - 1 - lag);
+                    }
+                }
+                y[tt * c + ch] = acc;
+            }
+        }
+        let denom = (k + if dv.is_some() { k } else { 0 } + 1) as f32;
+        let inv = 1.0 / denom.sqrt();
+        for tt in 0..t {
+            for ch in 0..c {
+                y[tt * c + ch] = (xv[tt * c + ch] + y[tt * c + ch]) * inv;
+            }
+        }
+        let mut ns = vec![0.0f32; c * k1];
+        for ch in 0..c {
+            for j in 0..k1 {
+                ns[ch * k1 + j] = at(ch, t + j);
+            }
+        }
+        let shape = x.shape().to_vec();
+        Ok((
+            self.from_cpu_f32(&y, shape)?,
+            self.from_cpu_f32(&ns, vec![c, k1])?,
+        ))
+    }
+
+    /// Cross-pass управление (гейты цикла): z = W_down · [rms(cur); rms(msg)]
+    /// (eps 1e-6, без веса), `out = cur − tanh(W_forget·z)⊙cur +
+    /// tanh(W_gain·z)⊙msg`. Формы: cur/msg [T, e], down [rank, 2e],
+    /// gain/forget [e, rank]. ВНИМАНИЕ: forget БЕЗ отрицания до tanh —
+    /// знак из inkling2.cpp:255-265 (приёмка 1.2: лишний минус стоил
+    /// расходимости проходов 2+).
+    fn inkling_control(
+        &self,
+        cur: &Tensor,
+        msg: &Tensor,
+        down: &Tensor,
+        gain: &Tensor,
+        forget: &Tensor,
+    ) -> Result<Tensor, BackendError> {
+        const EPS: f32 = 1e-6;
+        let (t, e) = (cur.shape()[0], cur.shape()[1]);
+        let rank = gain.shape()[1];
+        let (cv, mv, dv, gv, fv) = (
+            self.to_cpu_f32(cur)?,
+            self.to_cpu_f32(msg)?,
+            self.to_cpu_f32(down)?,
+            self.to_cpu_f32(gain)?,
+            self.to_cpu_f32(forget)?,
+        );
+        let mut y = vec![0.0f32; t * e];
+        for j in 0..t {
+            let mut ss = 0.0f32;
+            for i in 0..e {
+                ss += cv[j * e + i] * cv[j * e + i];
+            }
+            let inv = 1.0 / (ss / e as f32 + EPS).sqrt();
+            let mut ss2 = 0.0f32;
+            for i in 0..e {
+                ss2 += mv[j * e + i] * mv[j * e + i];
+            }
+            let inv2 = 1.0 / (ss2 / e as f32 + EPS).sqrt();
+            let mut z = vec![0.0f32; rank];
+            for r in 0..rank {
+                let wr = &dv[r * 2 * e..(r + 1) * 2 * e];
+                for (i, gc) in (0..e)
+                    .map(|i| (i, cv[j * e + i] * inv))
+                    .chain((0..e).map(|i| (e + i, mv[j * e + i] * inv2)))
+                {
+                    z[r] += wr[i] * gc;
+                }
+            }
+            for i in 0..e {
+                let mut gz = 0.0f32;
+                let mut fz = 0.0f32;
+                for r in 0..rank {
+                    gz += gv[i * rank + r] * z[r];
+                    fz += fv[i * rank + r] * z[r];
+                }
+                let (g_v, f_v) = (gz.tanh(), fz.tanh());
+                let c = cv[j * e + i];
+                y[j * e + i] = c - f_v * c + g_v * mv[j * e + i];
+            }
+        }
+        self.from_cpu_f32(&y, cur.shape().to_vec())
+    }
+
+    /// Depth-mix стека блоков: состояния = rms_norm(b) по каждому блоку
+    /// (eps 1e-6, без веса, ось E), веса = softmax_s(<state_s, query_q> /
+    /// sqrt(E)) по состояниям, запрос БЕЗ нормировки; выход — взвешенная
+    /// сумма нормированных состояний. Формы: states [n_s, T, E] (time-major
+    /// на состояние), query [nq, E] (запрос общий на все токены, как
+    /// S @ queryᵀ в эталоне) → out [nq, T, E]; `pick = Some(p)` — вернуть
+    /// только запрос p как [T, E] (уходит от смещённых видов на устройстве);
+    /// нормировка rms_nw по E внутри каждого токена. inkling2.cpp:176-206.
+    fn inkling_mix(
+        &self,
+        states: &Tensor,
+        query: &Tensor,
+        pick: Option<usize>,
+    ) -> Result<Tensor, BackendError> {
+        const EPS: f32 = 1e-6;
+        // раскладка — [n, T, E]: сначала токены, затем эмбеддинг
+        let ns = states.shape()[0];
+        let (t, e) = (states.shape()[1], states.shape()[2]);
+        let nq = query.shape()[0];
+        let (sv, qv) = (self.to_cpu_f32(states)?, self.to_cpu_f32(query)?);
+        // Нормировка по E на каждый токен (оси [si][j]) — как rms_nw по оси 0.
+        let mut sn = vec![0.0f32; ns * t * e];
+        for si in 0..ns {
+            for j in 0..t {
+                let base = si * e * t + j * e;
+                let mut ss = 0.0f32;
+                for i in 0..e {
+                    ss += sv[base + i] * sv[base + i];
+                }
+                let inv = 1.0 / (ss / e as f32 + EPS).sqrt();
+                for i in 0..e {
+                    sn[(si * t + j) * e + i] = sv[base + i] * inv;
+                }
+            }
+        }
+        let scale = 1.0 / (e as f32).sqrt();
+        let mut out = vec![0.0f32; nq * t * e];
+        for j in 0..t {
+            for qq in 0..nq {
+                // логиты <s, q>/sqrt(E) по состояниям
+                let mut logits = vec![0.0f32; ns];
+                let mut m = f32::NEG_INFINITY;
+                for si in 0..ns {
+                    let mut dot = 0.0f32;
+                    let sb = (si * t + j) * e;
+                    let qb = qq * e; // запрос общий на токены: [nq, E]
+                    for i in 0..e {
+                        dot += sn[sb + i] * qv[qb + i];
+                    }
+                    logits[si] = dot * scale;
+                    m = m.max(logits[si]);
+                }
+                let mut sum = 0.0f32;
+                let mut a = vec![0.0f32; ns];
+                for si in 0..ns {
+                    a[si] = (logits[si] - m).exp();
+                    sum += a[si];
+                }
+                let zinv = 1.0 / sum;
+                for si in 0..ns {
+                    let w = a[si] * zinv;
+                    let sb = (si * t + j) * e;
+                    let ob = (qq * t + j) * e; // выход — [nq, T, E]
+                    for i in 0..e {
+                        out[ob + i] += w * sn[sb + i];
+                    }
+                }
+            }
+        }
+        // раскладка входа и выхода — [n, T, E] (time-major на запрос/состояние)
+        match pick {
+            Some(p) => {
+                if p >= nq {
+                    return Err(BackendError::Shape(format!(
+                        "inkling_mix: pick={p} при nq={nq}"
+                    )));
+                }
+                let base = p * t * e;
+                self.from_cpu_f32(&out[base..base + t * e], vec![t, e])
+            }
+            None => self.from_cpu_f32(&out, vec![nq, t, e]),
+        }
+    }
+
+    /// Внимание Inkling: GQA + относительная таблица + SINK-логит 0 +
+    /// окно (SWA-слои, в том числе НА ДЕКОДЕ — ревью О4).
+    ///
+    /// * `q` [T, h·d] — уже клипнутые и (на full-слоях) tau-умноженные
+    ///   запросы; `k`/`v` — кэш (g = hkv·d), читаются строки 0..`s_keys`
+    ///   (кэш может быть длиннее: view не нужен);
+    /// * `table` [(X+1)·h, T] — из [`Backend::inkling_rel_table`]; бин
+    ///   дистанции x = min(dist, x_ext);
+    /// * `window` — Some(W) для SWA-слоя: видны ключи dist < W; None —
+    ///   полный охват.
+    ///
+    /// Логит ключа: q·k/√d + table[бин·h+hh, t]; sinks уже в таблице
+    /// (последний бин), а неявный sink-логит 0 участвует в softmax:
+    /// `p = exp(s − m) / (Σ exp(s − m) + exp(−m))`, m = max(0, max s).
+    /// inkling2.cpp:267-320.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_attn(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        table: &Tensor,
+        h: usize,
+        hkv: usize,
+        d: usize,
+        x_ext: usize,
+        pos0: usize,
+        t: usize,
+        window: Option<usize>,
+        s_keys: usize,
+    ) -> Result<Tensor, BackendError> {
+        let g = hkv * d;
+        let (qv, kv, vv, tv) = (
+            self.to_cpu_f32(q)?,
+            self.to_cpu_f32(k)?,
+            self.to_cpu_f32(v)?,
+            self.to_cpu_f32(table)?,
+        );
+        let s = s_keys;
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut o = vec![0.0f32; t * h * d];
+        for hh in 0..h {
+            let kvh = hh * hkv / h; // GQA-отображение
+            for j in 0..t {
+                let pos_q = pos0 + j;
+                let mut m_logit = f32::NEG_INFINITY;
+                let mut scores = vec![0.0f32; s];
+                for kv_pos in 0..s {
+                    let dist = pos_q as i64 - kv_pos as i64;
+                    let visible =
+                        dist >= 0 && !window.map(|w| (dist as usize) >= w).unwrap_or(false);
+                    let sc = if visible {
+                        let base = kv_pos * g + kvh * d;
+                        let mut dot = 0.0f32;
+                        for i in 0..d {
+                            dot += qv[j * h * d + hh * d + i] * kv[base + i];
+                        }
+                        let idx = (dist as usize).min(x_ext);
+                        // llama.cpp кладёт таблицу в kq_mask (dense_bias_mask),
+                        // а soft_max_ext масштабирует только x: bias и sink
+                        // НЕ масштабируются на 1/sqrt(d).
+                        dot * scale + tv[(idx * h + hh) * t + j]
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    scores[kv_pos] = sc;
+                    m_logit = m_logit.max(sc);
+                }
+                m_logit = m_logit.max(0.0); // sink-логит 0
+                let mut sum = 0.0f32;
+                let mut ps = vec![0.0f32; s];
+                for kv_pos in 0..s {
+                    let p = if scores[kv_pos] == f32::NEG_INFINITY {
+                        0.0
+                    } else {
+                        (scores[kv_pos] - m_logit).exp()
+                    };
+                    ps[kv_pos] = p;
+                    sum += p;
+                }
+                let z_inv = 1.0 / (sum + (-m_logit).exp());
+                for kv_pos in 0..s {
+                    let p = ps[kv_pos] * z_inv;
+                    if p > 0.0 {
+                        let base = kv_pos * g + kvh * d;
+                        for i in 0..d {
+                            o[j * h * d + hh * d + i] += p * vv[base + i];
+                        }
+                    }
+                }
+            }
+        }
+        self.from_cpu_f32(&o, vec![t, h * d])
+    }
+
     fn rope_imrope_text(
         &self,
         x: &Tensor,
@@ -2255,6 +2818,269 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// L2-клип по головам (QK-клип Inkling): v = x·scale (по каналу, если
+    /// задан), затем v · t/max(‖v‖, t) — норма головы длины `dim`.
+    /// `scale: None` — клип без per-channel множителя (K-путь эталона).
+    /// Формы: x [T, heads·dim]; scale [heads·dim] или None; выход [T, heads·dim].
+    fn inkling_clip_heads(
+        &self,
+        x: &Tensor,
+        scale: Option<&Tensor>,
+        heads: usize,
+        dim: usize,
+        t: f32,
+    ) -> Result<Tensor, BackendError> {
+        let (rows, cols) = (x.shape()[0], x.shape()[1]);
+        if cols != heads * dim {
+            return Err(BackendError::Shape(format!(
+                "inkling_clip_heads: cols={cols} != heads·dim={}",
+                heads * dim
+            )));
+        }
+        let xv = self.to_cpu_f32(x)?;
+        let sv = match scale {
+            Some(sc) => Some(self.to_cpu_f32(sc)?),
+            None => None,
+        };
+        let mut y = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for hh in 0..heads {
+                let base = r * cols + hh * dim;
+                let mut nrm = 0.0f32;
+                for i in 0..dim {
+                    let v = xv[base + i] * sv.as_ref().map(|s| s[hh * dim + i]).unwrap_or(1.0);
+                    nrm += v * v;
+                }
+                let f = t / nrm.sqrt().max(t);
+                for i in 0..dim {
+                    let v = xv[base + i] * sv.as_ref().map(|s| s[hh * dim + i]).unwrap_or(1.0);
+                    y[base + i] = v * f;
+                }
+            }
+        }
+        self.from_cpu_f32(&y, x.shape().to_vec())
+    }
+
+    /// Активация «situ» Inkling (ADR-ИНК-1): для пары (gate g, up u)
+    ///   act = β·tanh(g/β)·sigmoid(g) · λ·tanh(u/λ),
+    /// где β = situ_beta, λ = situ_linear_beta. Вход [T, 2F] (g — первая
+    /// половина строки, u — вторая), выход [T, F].
+    fn inkling_situ(
+        &self,
+        gu: &Tensor,
+        f: usize,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<Tensor, BackendError> {
+        let (rows, cols) = (gu.shape()[0], gu.shape()[1]);
+        if cols != 2 * f {
+            return Err(BackendError::Shape(format!(
+                "inkling_situ: cols={cols} != 2·F={}",
+                2 * f
+            )));
+        }
+        let gv = self.to_cpu_f32(gu)?;
+        let mut y = vec![0.0f32; rows * f];
+        for r in 0..rows {
+            for i in 0..f {
+                let g = gv[r * cols + i];
+                let u = gv[r * cols + f + i];
+                y[r * f + i] = (beta * (g / beta).tanh() * (1.0 / (1.0 + (-g).exp())))
+                    * (linear_beta * (u / linear_beta).tanh());
+            }
+        }
+        self.from_cpu_f32(&y, vec![rows, f])
+    }
+
+    /// Проекция на ОДНОГО эксперта по его id: y [n_rows, N] = a [row0..row0+
+    /// n_rows, K] · experts[id]ᵀ, где `experts` — плоский тензор `[E·N, K]`
+    /// (эксперт id занимает строки id·N..(id+1)·N). Нужен device-пути Inkling: срез
+    /// эксперта как отдельный тензор на CUDA невозможен без смещённых видов
+    /// (`view_offset` с ненулевым смещением — громкая паника по ревью О8),
+    /// а копировать срез на каждый токен дороже, чем один запуск с id.
+    /// Дефолт — host-путь (эталон); CUDA/Metal переопределяют кернелом.
+    fn inkling_expert_gemm(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        id: usize,
+        out_rows: usize,
+        row0: usize,
+        n_rows: usize,
+    ) -> Result<Tensor, BackendError> {
+        let (t_all, k) = (a.shape()[0], a.shape()[1]);
+        if row0 + n_rows > t_all {
+            return Err(BackendError::Shape(format!(
+                "inkling_expert_gemm: строки [{row0}, {}) вне {t_all}",
+                row0 + n_rows
+            )));
+        }
+        let av = self.to_cpu_f32(a)?;
+        let wv = self.to_cpu_f32(experts)?;
+        let e = experts.shape()[0] / out_rows;
+        if id >= e {
+            return Err(BackendError::Shape(format!(
+                "inkling_expert_gemm: id={id} вне [0, {e})"
+            )));
+        }
+        let w = &wv[id * out_rows * k..(id + 1) * out_rows * k];
+        let mut y = vec![0.0f32; n_rows * out_rows];
+        for j in 0..n_rows {
+            let src = (row0 + j) * k;
+            for r in 0..out_rows {
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    acc += av[src + i] * w[r * k + i];
+                }
+                y[j * out_rows + r] = acc;
+            }
+        }
+        self.from_cpu_f32(&y, vec![n_rows, out_rows])
+    }
+
+    /// Квантованный варианта [`Backend::inkling_expert_gemm`]: строка
+    /// эксперта `id` читается из ПЛОТНОГО тензора `[E·N, K]` по формату
+    /// (`fmt`: 0=f32, 1=Q8_0, 2=IQ4_NL, 3=IQ3_S) с деквантом в ядре.
+    /// `row_bytes` — байт на строку хранения (для f32 = 4·K).
+    /// Дефолт — не поддержано: host-путь деквантует весь тензор, что для
+    /// 128 экспертов IQ3_S = 3,8 ГБ на слой.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_expert_gemm_q(
+        &self,
+        _a: &Tensor,
+        _experts: &Tensor,
+        _id: usize,
+        _out_rows: usize,
+        _row0: usize,
+        _n_rows: usize,
+        _fmt: u32,
+        _row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "inkling_expert_gemm_q: бэкенд не умеет квантованный экспертный gemv".into(),
+        ))
+    }
+
+    /// Батчевый экспертный gemv (mul_mat_id, этап 1.6): ОДИН запуск на все
+    /// пары (токен, слот). `a` — активации, `ids` — id экспертов (числа в
+    /// f32-тензоре, как у `inkling_route`), `experts` — упакованный
+    /// `[E·N, K]` (`fmt`/`row_bytes` как у `inkling_expert_gemm_q`).
+    /// `per_slot = true` — у каждой пары своя строка `a` (`[k·T, K]`, down);
+    /// иначе строка общая на токен (`[T, K]`, gate/up), номер строки = p / k_used
+    /// (`k_used` передаётся явно: по сплюснутому ids его не восстановить).
+    /// Выход `[n_pairs, N]`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_experts_mv_q(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        ids: &Tensor,
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        per_slot: bool,
+        fmt: u32,
+        _row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        // Host-эталон — только f32-веса (упакованные требуют декванта,
+        // который на CPU делает загрузчик, а не оп).
+        if fmt != 0 {
+            return Err(BackendError::UnsupportedFormat(
+                "inkling_experts_mv_q: host-эталон только для fmt=0 (f32)".into(),
+            ));
+        }
+        let k = a.shape()[1];
+        let n = out_rows;
+        let av = self.to_cpu_f32(a)?;
+        let ev = self.to_cpu_f32(experts)?;
+        let iv = self.to_cpu_f32(ids)?;
+        let e_total = ev.len() / (n * k);
+        let mut y = vec![0.0f32; n_pairs * n];
+        for p in 0..n_pairs {
+            let id = iv[p] as usize;
+            if id >= e_total {
+                return Err(BackendError::Shape(format!(
+                    "inkling_experts_mv_q: id={id} вне [0, {e_total})"
+                )));
+            }
+            let row = if per_slot { p } else { p / k_used };
+            let src = &av[row * k..(row + 1) * k];
+            let wbase = id * n * k;
+            for r in 0..n {
+                let wr = &ev[wbase + r * k..wbase + (r + 1) * k];
+                let mut acc = 0.0f32;
+                for i in 0..k {
+                    acc += src[i] * wr[i];
+                }
+                y[p * n + r] = acc;
+            }
+        }
+        self.from_cpu_f32(&y, vec![n_pairs, n])
+    }
+
+    /// Взвешенная сумма слотов: acc[t, :] = Σ_s w[t·k + s] · src[t·k + s, :].
+    /// Порядок сложения — слоты по возрастанию (детерминизм).
+    fn inkling_moe_acc(
+        &self,
+        src: &Tensor,
+        w: &Tensor,
+        t: usize,
+        k: usize,
+        e: usize,
+    ) -> Result<Tensor, BackendError> {
+        let sv = self.to_cpu_f32(src)?;
+        let wv = self.to_cpu_f32(w)?;
+        if sv.len() != t * k * e || wv.len() != t * k {
+            return Err(BackendError::Shape(format!(
+                "inkling_moe_acc: src {} != t·k·e {}, w {} != t·k {}",
+                sv.len(),
+                t * k * e,
+                wv.len(),
+                t * k
+            )));
+        }
+        let mut acc = vec![0.0f32; t * e];
+        for j in 0..t {
+            for s in 0..k {
+                let ww = wv[j * k + s];
+                let base = (j * k + s) * e;
+                for i in 0..e {
+                    acc[j * e + i] += ww * sv[base + i];
+                }
+            }
+        }
+        self.from_cpu_f32(&acc, vec![t, e])
+    }
+
+    /// Роутер Inkling-2 НА УСТРОЙСТВЕ (ADR-ИНК-1, этап 1.4): sigmoid по
+    /// всем экспертам, `bias` (`exp_probs_b`) участвует ТОЛЬКО в выборе
+    /// top-k, веса — из несмещённых вероятностей, нормировка их суммой
+    /// (+1e-20) и × `scale` (route_scale = 8). Ничьи — меньший индекс.
+    ///
+    /// Пишет `ids` ([T, k]) и `weights` (f32 [T, k]). Хранение ids: бэкенд
+    /// с u32-тензорами пишет u32; бэкенд без них — ТЕ ЖЕ числа в f32-тензоре
+    /// (id < 2²⁴ представляется точно; чтение — to_cpu_f32). Зачем: host-путь
+    /// требует чтения [T, E] логитов на CPU — синхронизация на КАЖДОЕ
+    /// посещение слоя; норма плана — ≤1 на посещение.
+    ///
+    /// Дефолт — не поддержано: эталон семантики (`MoeConfig::
+    /// route_row_with_bias`) живёт на хосте, и молчаливый host-редирект
+    /// вернул бы ту самую синхронизацию, которую оп убирает. Вызывающий
+    /// (forward плагина) при отказе уходит на host-путь явно.
+    fn inkling_route(
+        &self,
+        _logits: &Tensor,
+        _bias: Option<&Tensor>,
+        _ids: &Tensor,
+        _weights: &Tensor,
+        _k: usize,
+        _scale: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "inkling_route: бэкенд не умеет роутер на устройстве".into(),
+        ))
+    }
+
     /// MoE-проекция по идентификаторам экспертов (порт идеи llama.cpp
     /// `mul_mat_id`, декод): один вызов обслуживает все слоты top-k вместо
     /// отдельного matvec на эксперта.
@@ -2591,4 +3417,300 @@ pub trait Backend: Send + Sync {
         table: &Tensor,
         idx: &mut [u32],
     ) -> Result<(), BackendError>;
+}
+
+#[cfg(test)]
+mod inkling_ops_tests {
+    //! Семантика суиты `inkling_*` на CPU-дефолтах. Возможности из ревью
+    //! О4: окно НА ДЕКОДЕ, sinks, rel-pos бины, conv-KV состояние. Паритет
+    //! с принятым оракулом (visit/ссылочные функции плагина) — тесты
+    //! `plugins::inkling::model::tests::backend_ops_match_oracle`.
+
+    use super::*;
+    use crate::cpu::CpuBackend;
+
+    fn b() -> CpuBackend {
+        CpuBackend
+    }
+
+    fn t1(data: &[f32], shape: &[usize]) -> Tensor {
+        CpuBackend.from_cpu_f32(data, shape.to_vec()).unwrap()
+    }
+
+    /// Внимание на ДЕКОДЕ (T=1) с окном: видны только dist < W, плюс
+    /// sink-логит 0 в знаменателе. q·k = 0 (k=0), table = 0 ⇒ все видимые
+    /// логиты 0, m = 0 ⇒ каждый видимый ключ и sink весят поровну:
+    /// p = 1/(n_vis + 1). W=3, pos0=10 ⇒ видны kv_pos 8, 9, 10.
+    #[test]
+    fn attn_window_applies_on_decode() {
+        let bb = b();
+        let (h, hkv, d, s) = (1usize, 1, 2, 11);
+        let g = hkv * d;
+        let q = t1(&[1.0, 1.0], &[1, h * d]); // T=1
+        let k = vec![0.0f32; s * g]; // все dot = 0
+        let v: Vec<f32> = (0..s)
+            .flat_map(|p| [(p + 1) as f32, (p + 2) as f32])
+            .collect();
+        // table: [(x_ext+1)=5, h, t=1] — все бины нулевые
+        let table = t1(&[0.0; 5], &[5, h, 1]);
+        let y = bb
+            .inkling_attn(
+                &q,
+                &t1(&k, &[s, g]),
+                &t1(&v, &[s, g]),
+                &table,
+                h,
+                hkv,
+                d,
+                4,
+                10,
+                1,
+                Some(3),
+                s,
+            )
+            .unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        // видимые v: (9,10), (10,11), (11,12); знаменатель 3 видимых + sink
+        let exp0 = (9.0 + 10.0 + 11.0) / 4.0;
+        let exp1 = (10.0 + 11.0 + 12.0) / 4.0;
+        assert!((yv[0] - exp0).abs() < 1e-6, "o0={} exp={exp0}", yv[0]);
+        assert!((yv[1] - exp1).abs() < 1e-6, "o1={} exp={exp1}", yv[1]);
+    }
+
+    /// Без окна (полный слой) — причинность на префилле: позиция j видит
+    /// ключи 0..pos0+j+1; будущее не утекает.
+    #[test]
+    fn attn_causal_without_window() {
+        let bb = b();
+        let (h, hkv, d, s) = (1usize, 1, 1, 3);
+        let q = t1(&[1.0, 1.0], &[2, h * d]);
+        let k = vec![0.0f32; s * g1(hkv, d)];
+        let g = g1(hkv, d);
+        // v-строки помечены номером ключа: вклад невидимого ключа дал бы
+        // завышенный номер в среднем
+        let v: Vec<f32> = (0..s).map(|p| p as f32).collect();
+        let table = t1(&[0.0; 10], &[5, h, 2]);
+        let y = bb
+            .inkling_attn(
+                &q,
+                &t1(&k, &[s, g]),
+                &t1(&v, &[s, g]),
+                &table,
+                h,
+                hkv,
+                d,
+                4,
+                1,
+                2,
+                None,
+                s,
+            )
+            .unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        // j=0 (абс. позиция 1): ключи 0,1 → p=1/3 + sink → o=(0+1)/3
+        assert!((yv[0] - 1.0 / 3.0).abs() < 1e-6, "o(j0)={}", yv[0]);
+        // j=1 (абс. позиция 2): ключи 0,1,2 → p=1/4 + sink → o=(0+1+2)/4
+        assert!((yv[1] - 0.75).abs() < 1e-6, "o(j1)={}", yv[1]);
+    }
+
+    fn g1(hkv: usize, d: usize) -> usize {
+        hkv * d
+    }
+
+    /// Rel-pos бины: дистанция > x_ext зажимается на последний бин
+    /// (у llama.cpp — bin «дальше охвата»); sinks уже в таблице.
+    #[test]
+    fn attn_rel_bins_clamp_at_extent() {
+        let bb = b();
+        let (h, hkv, d, s) = (1usize, 1, 1, 4);
+        let g = g1(hkv, d);
+        let q = t1(&[1.0; 4], &[4, h * d]); // dot=1, scale=1 (d=1)
+        let k = t1(&vec![1.0f32; s * g], &[s, g]);
+        let v = t1(&[1.0, 2.0, 3.0, 4.0], &[s, g]);
+        // бины: dist 0 → 10, dist 1 → 20, dist ≥2 → 30 (зажим на x_ext=2);
+        // строки бинов, каждая на все T
+        let table = t1(
+            &[
+                10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 20.0, 20.0, 30.0, 30.0, 30.0, 30.0,
+            ],
+            &[3, h, 4],
+        );
+        let y = bb
+            .inkling_attn(&q, &k, &v, &table, h, hkv, d, 2, 3, 4, None, s)
+            .unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        // логиты по kv_pos: 31, 31, 21, 11 (dist 3,2,1,0 → бины 2,2,1,0);
+        // m=31 ⇒ p = (1, 1, e^-10, e^-20)/z
+        let z = 2.0 + (-10.0f32).exp() + (-20.0f32).exp();
+        let exp = (1.0 + 2.0 + 3.0 * (-10.0f32).exp() + 4.0 * (-20.0f32).exp()) / z;
+        assert!((yv[0] - exp).abs() < 1e-6, "o={} exp={exp}", yv[0]);
+    }
+
+    /// Sink держит массу вероятностей: если все логиты сильно отрицательны
+    /// (m = 0 от sink), сумма вероятностей по ключам + sink = 1.
+    #[test]
+    fn attn_sink_holds_probability_mass() {
+        let bb = b();
+        let (h, hkv, d, s) = (1usize, 1, 1, 2);
+        let g = g1(hkv, d);
+        let q = t1(&[0.0], &[1, h * d]); // dot = 0
+        let k = t1(&[1.0, 1.0], &[s, g]);
+        let v = t1(&[5.0, 7.0], &[s, g]);
+        // таблица = −50 на всех бинах (x_ext=1: 2 бина) ⇒ логиты ≈ −50,
+        // sink (логит 0) доминирует
+        let table = t1(&[-50.0, -50.0], &[2, h, 1]);
+        let _ = table.shape();
+        let y = bb
+            .inkling_attn(&q, &k, &v, &table, h, hkv, d, 1, 1, 1, None, s)
+            .unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        // p_ключей = e^-50 / (2·e^-50 + 1) ≈ 0 → o ≈ 0, а не среднее v
+        assert!(yv[0].abs() < 1e-10, "sink не доминирует: {}", yv[0]);
+    }
+
+    /// Conv-KV состояние: чанковый прогон (2+2) == одношаговому (4) и по
+    /// выходу, и по финальному состоянию (инвариант инкрементального декода).
+    #[test]
+    fn conv_state_chunked_equals_oneshot() {
+        let bb = b();
+        let (c, k, t) = (3usize, 3, 4usize);
+        let x: Vec<f32> = (0..t * c)
+            .map(|i| (i as f32 * 0.37 - 0.5).clamp(-1.0, 1.0))
+            .collect();
+        let w: Vec<f32> = (0..c * k).map(|i| ((i % 5) as f32 - 0.3) * 0.4).collect();
+        let st0: Vec<f32> = (0..c * (k - 1))
+            .map(|i| (i as f32 * 0.11 - 0.2).clamp(-1.0, 1.0))
+            .collect();
+        let (y1, s1) = bb
+            .inkling_conv(
+                &t1(&x, &[t, c]),
+                &t1(&w, &[c, k]),
+                None,
+                &t1(&st0, &[c, k - 1]),
+            )
+            .unwrap();
+        // чанк 1
+        let (ya, sa) = bb
+            .inkling_conv(
+                &t1(&x[..2 * c], &[2, c]),
+                &t1(&w, &[c, k]),
+                None,
+                &t1(&st0, &[c, k - 1]),
+            )
+            .unwrap();
+        // чанк 2 от состояния sa
+        let sav = bb.to_cpu_f32(&sa).unwrap();
+        let (yb, sb) = bb
+            .inkling_conv(
+                &t1(&x[2 * c..], &[2, c]),
+                &t1(&w, &[c, k]),
+                None,
+                &t1(&sav, &[c, k - 1]),
+            )
+            .unwrap();
+        let (y1v, yav, ybv, s1v, sbv) = (
+            bb.to_cpu_f32(&y1).unwrap(),
+            bb.to_cpu_f32(&ya).unwrap(),
+            bb.to_cpu_f32(&yb).unwrap(),
+            bb.to_cpu_f32(&s1).unwrap(),
+            bb.to_cpu_f32(&sb).unwrap(),
+        );
+        for (i, (p, q)) in yav.iter().zip(&y1v[..2 * c]).enumerate() {
+            assert!((p - q).abs() < 1e-6, "чанк1 y[{i}]");
+        }
+        for (i, (p, q)) in ybv.iter().zip(&y1v[2 * c..]).enumerate() {
+            assert!((p - q).abs() < 1e-6, "чанк2 y[{i}]");
+        }
+        for (i, (p, q)) in sbv.iter().zip(&s1v).enumerate() {
+            assert!((p - q).abs() < 1e-6, "состояние [{i}]");
+        }
+    }
+
+    /// Гейты кросс-прохода: hand-вычисление для e=2, rank=1; forget без
+    /// отрицания (приёмка 1.2).
+    #[test]
+    fn control_hand_computed() {
+        let bb = b();
+        let e = 2usize;
+        let t1_ = |d: &[f32], sh: &[usize]| t1(d, sh);
+        // cur=[1, -2], msg=[3, 0.5]
+        let cur = t1_(&[1.0, -2.0], &[1, e]);
+        let msg = t1_(&[3.0, 0.5], &[1, e]);
+        let down = t1_(&[1.0, 0.5, -0.25, 2.0], &[1, 2 * e]); // rank=1
+        let gain = t1_(&[0.7, -0.1], &[e, 1]);
+        let forget = t1_(&[0.3, 0.4], &[e, 1]);
+        let down_v = bb.to_cpu_f32(&down).unwrap();
+        let gv = bb.to_cpu_f32(&gain).unwrap();
+        let fv = bb.to_cpu_f32(&forget).unwrap();
+        let y = bb
+            .inkling_control(&cur, &msg, &down, &gain, &forget)
+            .unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        // z = down·[rms(cur); rms(msg)]; out = cur − tanh(Wf·z)·cur + tanh(Wg·z)·msg
+        let inv_c = 1.0f32 / (5.0f32 / 2.0 + 1e-6).sqrt();
+        let inv_m = 1.0f32 / (9.25f32 / 2.0 + 1e-6).sqrt();
+        let z: f32 = down_v[0] * (1.0 * inv_c)
+            + down_v[1] * (-2.0 * inv_c)
+            + down_v[2] * (3.0 * inv_m)
+            + down_v[3] * (0.5 * inv_m);
+        let e0 = 1.0 - (fv[0] * z).tanh() * 1.0 + (gv[0] * z).tanh() * 3.0;
+        let e1 = -2.0 - (fv[1] * z).tanh() * (-2.0) + (gv[1] * z).tanh() * 0.5;
+        assert!((yv[0] - e0).abs() < 1e-5, "y0={} exp={e0}", yv[0]);
+        assert!((yv[1] - e1).abs() < 1e-5, "y1={} exp={e1}", yv[1]);
+    }
+
+    /// Depth-mix: нормировка по E на токен, softmax по слотам.
+    #[test]
+    fn mix_softmax_over_states() {
+        let bb = b();
+        // e=2, t=1, n_s=2, nq=1; форма [n, T, E]
+        let s1 = [3.0, 4.0]; // rms: ss=25 → inv=1/sqrt(12.5+eps) → ~[0.4243, 0.5657]
+        let s2 = [-1.0, 0.0]; // ss=1 → inv≈1
+        let states = t1(&[s1.as_slice(), s2.as_slice()].concat(), &[2, 1, 2]);
+        let q = [1.0, 0.5];
+        let query = t1(&q, &[1, 2]);
+        let y = bb.inkling_mix(&states, &query, None).unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        let n1 = 1.0f32 / (25.0f32 / 2.0 + 1e-6).sqrt();
+        let n2 = 1.0f32 / (1.0f32 / 2.0 + 1e-6).sqrt();
+        let dot1 = (3.0 * n1) * 1.0 + (4.0 * n1) * 0.5;
+        let dot2 = -n2;
+        let sc = 1.0 / (2.0f32).sqrt();
+        let (l1, l2) = (dot1 * sc, dot2 * sc);
+        let m = l1.max(l2);
+        let (p1, p2) = ((l1 - m).exp(), (l2 - m).exp());
+        let zinv = 1.0 / (p1 + p2);
+        let (w1, w2) = (p1 * zinv, p2 * zinv);
+        let e0 = w1 * 3.0 * n1 - w2 * n2;
+        let e1 = w1 * 4.0 * n1 + 0.0;
+        assert!((yv[0] - e0).abs() < 1e-5, "o0={} exp={e0}", yv[0]);
+        assert!((yv[1] - e1).abs() < 1e-5, "o1={} exp={e1}", yv[1]);
+    }
+
+    /// Rel-таблица: последний бин — только −sink (зажим), бины ниже —
+    /// bias·r − sink.
+    #[test]
+    fn rel_table_last_bin_is_sink_only() {
+        let bb = b();
+        let (h, nr, x_ext, t) = (1usize, 2usize, 1usize, 2usize);
+        let r = [1.0, 2.0, 3.0, 4.0]; // [t, h*nr]
+        let bias = [10.0, 0.0]; // [x_ext, nr]: бин 0, канал 0 активен
+        let sink = [1.0, 2.0]; // [t, h]
+        let y = bb
+            .inkling_rel_table(
+                &t1(&r, &[t, h * nr]),
+                &t1(&bias, &[x_ext, nr]),
+                &t1(&sink, &[t, h]),
+                nr,
+                x_ext,
+            )
+            .unwrap();
+        let yv = bb.to_cpu_f32(&y).unwrap();
+        // бин 0: t0: 10·1 − 1 = 9; t1: 10·3 − 2 = 28 (r[t, 0])
+        assert!((yv[0] - 9.0).abs() < 1e-6, "{}", yv[0]);
+        assert!((yv[1] - 28.0).abs() < 1e-6, "{}", yv[1]);
+        // бин 1 (x_ext): только −sink
+        assert!((yv[2] - (-1.0)).abs() < 1e-6, "{}", yv[2]);
+        assert!((yv[3] - (-2.0)).abs() < 1e-6, "{}", yv[3]);
+    }
 }

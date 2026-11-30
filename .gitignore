@@ -3,4 +3,6 @@ target/
 .DS_Store
 src/.DS_Store
 Cargo.lock
+*.npz
+*.bin
 

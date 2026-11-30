@@ -6,8 +6,9 @@
 //! битый файл или просто незнакомая модель. Теперь у каждой архитектуры есть
 //! явный статус, а загрузка называет архитектуру и список поддержанных.
 //!
-//! Список имён — из llama.cpp нашего эталонного коммита (`LLM_ARCH_*` в
-//! `src/llama-arch.h`, 149 записей). Полнота списка проверяется тестом.
+//! Список имён — из llama.cpp (`LLM_ARCH_*` в `src/llama-arch.h`, 151 запись:
+//! 149 из эталонного коммита + `inkling2`/`inkling2_loop` из v1.1.0). Полнота
+//! списка проверяется тестом.
 
 use crate::error::BackendError;
 
@@ -121,6 +122,12 @@ pub const SUPPORTED: &[ArchInfo] = &[
         "DFlash-драфтер (спек-декодинг)",
     ),
     a(
+        "inkling2_loop",
+        Family::Moe,
+        Support::Planned,
+        "Inkling-2 (циклический MoE): forward сверен (приёмка 1.2), движок — этап 1.3 — ADR-ИНК-1",
+    ),
+    a(
         "bert",
         Family::Encoder,
         Support::Supported,
@@ -128,7 +135,8 @@ pub const SUPPORTED: &[ArchInfo] = &[
     ),
 ];
 
-/// Полный список имён llama.cpp (149; `src/llama-arch.h`, коммит 5266f24da).
+/// Полный список имён llama.cpp (151; 149 из коммита 5266f24da +
+/// `inkling2`/`inkling2_loop` из llama.cpp v1.1.0).
 pub const LLAMACPP_ARCHS: &[&str] = &[
     "clip",
     "llama",
@@ -208,6 +216,8 @@ pub const LLAMACPP_ARCHS: &[&str] = &[
     "glm4",
     "glm4moe",
     "glm-dsa",
+    "inkling2",
+    "inkling2_loop",
     "bitnet",
     "t5",
     "t5encoder",
@@ -359,7 +369,7 @@ pub fn unsupported_arch(arch: &str) -> BackendError {
             info.family, info.note
         )),
         None => BackendError::UnsupportedFormat(format!(
-            "архитектура {arch} не поддержана (нет и в llama.cpp-списке из 149 имён). \
+            "архитектура {arch} не поддержана (нет и в llama.cpp-списке из 151 имени). \
              Поддержаны: {list}"
         )),
     }
@@ -380,8 +390,8 @@ mod tests {
         }
         assert_eq!(
             seen.len(),
-            149,
-            "в llama.cpp 5266f24da ровно 149 строк LLM_ARCH_*"
+            151,
+            "в llama.cpp v1.1.0 ровно 151 строка LLM_ARCH_* (149 из 5266f24da + inkling2/inkling2_loop)"
         );
         for info in SUPPORTED {
             assert!(

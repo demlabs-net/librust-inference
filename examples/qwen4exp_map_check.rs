@@ -18,7 +18,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let w = match Weights::open(std::path::Path::new(&path), Variant::TileMajor, Variant::Identity) {
+    let w = match Weights::open(
+        std::path::Path::new(&path),
+        Variant::TileMajor,
+        Variant::Identity,
+    ) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("открыть: {e}");

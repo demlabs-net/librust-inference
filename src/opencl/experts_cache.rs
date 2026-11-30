@@ -26,25 +26,90 @@ pub struct Plan {
     pub all_hits: bool,
 }
 
-/// Дисковый тир: файл + раскладка блобов + LRU-слоты.
+/// Откуда берутся блобы: файл (боевой GGUF, pread) или уже загруженные байты
+/// (фикстура/тесты). Оба варианта читаются одинаково — одним куском по offset.
+pub enum Source {
+    File { file: Arc<File>, base: u64 },
+    Mem { data: Arc<Vec<u8>>, base: usize },
+}
+
+impl Source {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        match self {
+            Source::File { file, base } => file
+                .read_exact_at(buf, base + off)
+                .map_err(|e| format!("pread по {}: {e}", base + off)),
+            Source::Mem { data, base } => {
+                let s = *base + off as usize;
+                if s + buf.len() > data.len() {
+                    return Err(format!(
+                        "Mem-источник: {s}+{} за концом {}",
+                        buf.len(),
+                        data.len()
+                    ));
+                }
+                buf.copy_from_slice(&data[s..s + buf.len()]);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Дисковый тир: источник блобов + раскладка + LRU-слоты.
 pub struct ExpertStore {
-    file: Arc<File>,
-    /// смещение начала первого блоба (эксперт 0, строка 0)
-    base: u64,
+    src: Source,
     row_bytes: usize,
     out_rows: usize,
     n_experts: usize,
     /// слоты: (эксперт, тик последнего использования)
     slots: Vec<Option<(usize, u64)>>,
+    /// данные резидентных блобов на хосте (для сборки буфера слотов без
+    /// повторных pread); индекс — слот
+    host: Vec<Option<Vec<u8>>>,
     tick: u64,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl ExpertStore {
+    /// Боевой путь: блобы читаются pread из файла по `base + e·blob`.
     pub fn new(
         file: Arc<File>,
         base: u64,
+        out_rows: usize,
+        row_bytes: usize,
+        n_experts: usize,
+        slots: usize,
+    ) -> Result<Self, String> {
+        Self::with_source(
+            Source::File { file, base },
+            out_rows,
+            row_bytes,
+            n_experts,
+            slots,
+        )
+    }
+
+    /// Тесты/фикстуры: блобы берутся из уже загруженных байтов.
+    pub fn from_mem(
+        data: Arc<Vec<u8>>,
+        base: usize,
+        out_rows: usize,
+        row_bytes: usize,
+        n_experts: usize,
+        slots: usize,
+    ) -> Result<Self, String> {
+        Self::with_source(
+            Source::Mem { data, base },
+            out_rows,
+            row_bytes,
+            n_experts,
+            slots,
+        )
+    }
+
+    pub fn with_source(
+        src: Source,
         out_rows: usize,
         row_bytes: usize,
         n_experts: usize,
@@ -54,12 +119,12 @@ impl ExpertStore {
             return Err("ExpertStore: пустые параметры".into());
         }
         Ok(Self {
-            file,
-            base,
+            src,
             row_bytes,
             out_rows,
             n_experts,
             slots: vec![None; slots],
+            host: vec![None; slots],
             tick: 0,
             hits: 0,
             misses: 0,
@@ -105,10 +170,25 @@ impl ExpertStore {
         self.tick += 1;
         let mut loads = Vec::new();
         let mut all_hits = true;
+        // ёмкость кэша обязана покрывать число РАЗНЫХ экспертов на вызов,
+        // иначе собственный LRU вытеснит только что загруженного
+        let mut distinct: Vec<usize> = Vec::new();
         for &id in ids {
             if id < 0 || id as usize >= self.n_experts {
                 return Err(format!("ExpertStore: id={id} вне [0, {})", self.n_experts));
             }
+            if !distinct.contains(&(id as usize)) {
+                distinct.push(id as usize);
+            }
+        }
+        if distinct.len() > self.slots.len() {
+            return Err(format!(
+                "ExpertStore: на вызов {} разных экспертов, а слотов {} — увеличь бюджет",
+                distinct.len(),
+                self.slots.len()
+            ));
+        }
+        for &id in ids {
             let e = id as usize;
             if let Some(slot) = self.slot_of(e) {
                 self.hits += 1;
@@ -118,6 +198,11 @@ impl ExpertStore {
             self.misses += 1;
             all_hits = false;
             let slot = self.alloc_slot();
+            // pread фиксированного блоба сразу в host-кэш слота
+            let n = self.blob_bytes();
+            let mut buf = vec![0u8; n];
+            self.read_blob(e, &mut buf)?;
+            self.host[slot] = Some(buf);
             self.slots[slot] = Some((e, self.tick));
             if !loads.iter().any(|&(_, x)| x == e) {
                 loads.push((slot, e));
@@ -136,16 +221,29 @@ impl ExpertStore {
         })
     }
 
-    /// Прочитать блоб эксперта `e` в `buf` (длина — `blob_bytes()`), одним pread.
+    /// Собрать содержимое буфера слотов (слот × блоб) из host-кэша: один
+    /// upload на вызов, без повторных pread резидентов. Пустые слоты — нули.
+    pub fn slots_bytes(&self) -> Vec<u8> {
+        let n = self.blob_bytes();
+        let mut out = vec![0u8; self.slots.len() * n];
+        for (i, h) in self.host.iter().enumerate() {
+            if let Some(b) = h {
+                out[i * n..(i + 1) * n].copy_from_slice(b);
+            }
+        }
+        out
+    }
+
+    /// Прочитать блоб эксперта `e` в `buf` (длина — `blob_bytes()`), одним
+    /// чтением по offset (pread для файла, срез для Mem).
     pub fn read_blob(&self, e: usize, buf: &mut [u8]) -> Result<(), String> {
         let n = self.blob_bytes();
         if buf.len() != n {
             return Err(format!("read_blob: буфер {} против {n}", buf.len()));
         }
-        let off = self.base + (e * n) as u64;
-        self.file
-            .read_exact_at(buf, off)
-            .map_err(|e| format!("pread эксперта {e} по {off}: {e}"))
+        self.src
+            .read_at((e * n) as u64, buf)
+            .map_err(|e2| format!("эксперт {e}: {e2}"))
     }
 }
 
@@ -208,6 +306,43 @@ mod tests {
         // один из прежних вытеснен
         let resident = p3.e2s.iter().filter(|&&x| x >= 0).count();
         assert_eq!(resident, 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Ёмкость обязана покрывать число разных экспертов на вызов, а буфер
+    /// слотов — содержать именно блобы резидентов в их слотах.
+    #[test]
+    fn store_capacity_guard_and_slots_bytes() {
+        let (rows, rb, n) = (2usize, 4usize, 4usize);
+        let blob = rows * rb;
+        let (file, path) = fake_file(n, blob);
+        let mut small = ExpertStore::new(file.clone(), 0, rows, rb, n, 2).unwrap();
+        let err = small.plan(&[0, 1, 2]).unwrap_err();
+        assert!(err.contains("увеличь бюджет"), "{err}");
+
+        let mut st = ExpertStore::new(file, 0, rows, rb, n, 3).unwrap();
+        let p = st.plan(&[0, 2, 3]).unwrap();
+        assert!(p.loads.len() == 3);
+        let sb = st.slots_bytes();
+        assert_eq!(sb.len(), 3 * blob);
+        for (slot, e) in &p.loads {
+            for i in 0..blob {
+                assert_eq!(
+                    sb[slot * blob + i],
+                    ((e * 31 + i) & 0xFF) as u8,
+                    "слот {slot} эксперт {e}"
+                );
+            }
+        }
+        // третий вызов: эксперт 1 вытесняет самый старый слот, буфер обновляется
+        let p2 = st.plan(&[1]).unwrap();
+        assert_eq!(p2.loads.len(), 1);
+        let (slot, e) = p2.loads[0];
+        assert_eq!(e, 1);
+        let sb2 = st.slots_bytes();
+        for i in 0..blob {
+            assert_eq!(sb2[slot * blob + i], ((e * 31 + i) & 0xFF) as u8);
+        }
         let _ = std::fs::remove_file(path);
     }
 

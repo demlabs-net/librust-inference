@@ -1037,7 +1037,28 @@ pub fn load_device(
         // Q8_0) байты переставлены в kb-major под их быстрые ядра, а
         // экспертный gemv читает строки row-major. f32-эксперты идут
         // обычным путём (их читает plain-ядро через as_cuda()).
-        let t = if plain_f32 {
+        // Дисковый тир (Swiftlet-подход): если заданы слоты и путь к GGUF,
+        // эксперты не поднимаются в VRAM целиком — тензор читает их pread'ом
+        // в LRU-слоты по требованию. Иначе — прежний полный буфер.
+        let paged_slots: usize = std::env::var("INKLING_EXPERT_SLOTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let gguf_path = std::env::var("INFER_INKLING_TEST_GGUF").ok();
+        let t = if !plain_f32
+            && paged_slots > 0
+            && let Some(p) = &gguf_path
+        {
+            b.from_experts_paged(
+                std::path::Path::new(p),
+                wt.offset,
+                fmt,
+                rb,
+                vec![n_exp * rows, cols],
+                n_exp,
+                paged_slots,
+            )?
+        } else if plain_f32 {
             b.from_quantized(wt.raw(), vec![n_exp * rows, cols], wt.format)?
         } else {
             b.from_cpu_packed(wt.raw(), fmt, rb, vec![n_exp * rows, cols])?

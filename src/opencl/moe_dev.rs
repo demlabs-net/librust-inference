@@ -584,6 +584,83 @@ mod tests {
         assert!(max < 1e-3, "large batch {n_rows}: {max}");
     }
 
+    /// Карта слотов (дисковый тир) действительно используется: веса лежат в
+    /// порядке СЛОТОВ, `e2s[e]` переводит эксперта в его слот — результат
+    /// обязан совпасть с канонической раскладкой.
+    #[test]
+    fn opencl_experts_dev_honours_slot_map() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (n_rows, top_k, e_total, out_rows, k) = (3usize, 2usize, 5usize, 4usize, 256usize);
+        let ids: Vec<i32> = vec![0, 3, 4, 1, 2, 2];
+        let plan = super::super::iq3s::ExpertsPlan::from_ids(&ids, n_rows, top_k, 8);
+        let x = lcg(n_rows * k, 0x99AB);
+        let xb = o.upload_f32(&x).expect("x");
+        let rb = 110usize;
+        let mut canon = vec![0u8; e_total * out_rows * rb];
+        for (bi, blk) in canon.chunks_exact_mut(rb).enumerate() {
+            blk[0] = 0x00;
+            blk[1] = 0x24;
+            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+            for b in blk[2..].iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *b = (s >> 24) as u8;
+            }
+        }
+        // e2s: эксперт → слот (перестановка), буфер слотов = инверсия
+        let e2s_host: Vec<i32> = vec![2, 4, 0, 3, 1];
+        let mut slots = vec![0u8; canon.len()];
+        for e in 0..e_total {
+            let dst = e2s_host[e] as usize;
+            let src = e * out_rows * rb;
+            slots[dst * out_rows * rb..(dst + 1) * out_rows * rb]
+                .copy_from_slice(&canon[src..src + out_rows * rb]);
+        }
+        let run = |data: &[u8], e2s: Option<&[i32]>| -> Vec<f32> {
+            let wb = o.upload_bytes(data).expect("w");
+            // карта — i32: грузим байтами (тензоров i32 в бэкенде нет)
+            let mapb = e2s.map(|m| {
+                let b: &[u8] =
+                    unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u8, m.len() * 4) };
+                o.upload_bytes(b).expect("e2s")
+            });
+            let yb = o.alloc(plan.n_pairs * out_rows, 4).expect("y");
+            experts_gemm_dev(
+                &o,
+                &wb,
+                mapb.as_ref(),
+                &xb,
+                &yb,
+                &plan,
+                out_rows,
+                k,
+                3,
+                rb,
+                0,
+                out_rows,
+                "",
+            )
+            .expect("experts_gemm_dev");
+            o.download_f32(&yb).expect("read y")
+        };
+        let a = run(&canon, None);
+        let b = run(&slots, Some(&e2s_host));
+        let max = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
+        eprintln!("карта слотов: max|Δ| vs канон = {max:.3e}");
+        assert!(max < 1e-6, "slot map: {max}");
+    }
+
     /// Один и тот же план/вход, оба формата: сверяем с хостовым деквантом
     /// того же буфера байт.
     #[test]

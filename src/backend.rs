@@ -1021,6 +1021,28 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Эксперты MoE с дисковым тиром (Swiftlet-подход): тензор-хэндл, данные
+    /// которого лежат в файле по `file_offset` и поднимаются по требованию
+    /// (LRU-слоты, `pread` блобов). `slots` — вместимость кэша в экспертах.
+    /// Форма `[n_experts·out_rows, k]`, `row_bytes` — шаг строки в файле.
+    ///
+    /// Дефолт — не поддержано: бэкенд без дискового тира обязан отказать
+    /// громко, а не тянуть весь слой в память.
+    fn from_experts_paged(
+        &self,
+        _path: &std::path::Path,
+        _file_offset: u64,
+        _fmt: u32,
+        _row_bytes: usize,
+        _shape: Vec<usize>,
+        _n_experts: usize,
+        _slots: usize,
+    ) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "from_experts_paged: бэкенд не умеет дисковый тир экспертов".into(),
+        ))
+    }
+
     fn from_cpu_i8(
         &self,
         data: &[i8],

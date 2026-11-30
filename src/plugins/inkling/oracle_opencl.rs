@@ -64,10 +64,23 @@ fn parity_oracle_opencl() {
             .collect();
         assert_eq!(want.len(), vocab, "{id}: логитов {}/{vocab}", want.len());
         let mut st = DeviceState::new(b, &cfg, model.n_visits() as usize, ids.len() + 2).unwrap();
-        let logits = model.forward_chunk(&mut st, &ids).unwrap();
+        // Чанкинг префилла: с дисковым тиром важно, чтобы на вызов приходилось
+        // мало РАЗНЫХ экспертов (иначе слотов нужно как на весь слой).
+        // Состояние (KV, conv, банк) переносится между вызовами штатно.
+        let chunk: usize = std::env::var("INKLING_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(ids.len());
+        let mut logits = None;
+        for part in ids.chunks(chunk) {
+            logits = Some(model.forward_chunk(&mut st, part).unwrap());
+        }
+        let logits = logits.unwrap();
         b.synchronize().unwrap();
         let lv = b.to_cpu_f32(&logits).unwrap();
-        let last = &lv[(ids.len() - 1) * vocab..ids.len() * vocab];
+        let npos = ids.chunks(chunk).next_back().unwrap().len();
+        let last = &lv[(npos - 1) * vocab..npos * vocab];
         let d = last
             .iter()
             .zip(&want)

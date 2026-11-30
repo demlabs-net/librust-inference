@@ -49,6 +49,9 @@ pub struct OclPacked {
     pub data: std::sync::Arc<OclTensor>,
     pub fmt: u32,
     pub row_bytes: usize,
+    /// Дисковый тир экспертов: если задан, `data` не используется — веса
+    /// поднимаются по требованию (LRU-слоты) из источника стора.
+    pub store: Option<std::sync::Arc<std::sync::Mutex<crate::opencl::experts_cache::ExpertStore>>>,
 }
 
 impl Clone for OclPacked {
@@ -57,6 +60,7 @@ impl Clone for OclPacked {
             data: self.data.clone(),
             fmt: self.fmt,
             row_bytes: self.row_bytes,
+            store: self.store.clone(),
         }
     }
 }

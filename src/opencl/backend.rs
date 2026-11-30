@@ -118,6 +118,7 @@ impl Backend for OclBackend {
                 data: std::sync::Arc::new(bytes),
                 fmt: code,
                 row_bytes: rb,
+                store: None,
             },
             shape,
         ))
@@ -135,6 +136,46 @@ impl Backend for OclBackend {
                 data: std::sync::Arc::new(bytes),
                 fmt,
                 row_bytes,
+                store: None,
+            },
+            shape,
+        ))
+    }
+
+    fn from_experts_paged(
+        &self,
+        path: &std::path::Path,
+        file_offset: u64,
+        fmt: u32,
+        row_bytes: usize,
+        shape: Vec<usize>,
+        n_experts: usize,
+        slots: usize,
+    ) -> Result<Tensor, BackendError> {
+        use crate::opencl::experts_cache::ExpertStore;
+        use crate::opencl::tensor::OclPacked;
+        use std::sync::{Arc, Mutex};
+        let file = std::fs::File::open(path).map_err(|e| {
+            BackendError::Shape(format!("from_experts_paged: {} — {e}", path.display()))
+        })?;
+        let rows = shape.first().copied().unwrap_or(0) / n_experts.max(1);
+        let store = ExpertStore::new(
+            Arc::new(file),
+            file_offset,
+            rows,
+            row_bytes,
+            n_experts,
+            slots,
+        )
+        .map_err(Self::kerr)?;
+        // данных в VRAM нет: заглушка на 1 элемент, веса поднимаются из стора
+        let dummy = self.ocl.upload_bytes(&[0u8; 4]).map_err(Self::kerr)?;
+        Ok(Tensor::from_ocl_packed(
+            OclPacked {
+                data: Arc::new(dummy),
+                fmt,
+                row_bytes,
+                store: Some(Arc::new(Mutex::new(store))),
             },
             shape,
         ))
@@ -916,9 +957,48 @@ impl Backend for OclBackend {
             super::iq3s::ExpertsPlan::from_ids(&idv, n_tok, k_used, mt)
         };
         let out = self.zeros(vec![n_pairs, out_rows])?;
-        let wdev = match &packed {
-            Some(p) => p.data.as_ref(),
-            None => {
+        // Дисковый тир: если к тензору прикреплён ExpertStore, веса слоя в VRAM
+        // не лежат — поднимаем только выбранных экспертов в LRU-слоты и отдаём
+        // ядру карту «эксперт → слот».
+        let store = packed.as_ref().and_then(|p| p.store.clone());
+        let mut slots_buf = None;
+        let mut e2s_buf = None;
+        if let Some(arc) = store {
+            let mut st = arc
+                .lock()
+                .map_err(|_| BackendError::Shape("ExpertStore: отравленный мьютекс".into()))?;
+            let sp = st.plan(&idv).map_err(Self::kerr)?;
+            if st.blob_bytes() != out_rows * rb {
+                return Err(BackendError::Shape(format!(
+                    "ExpertStore: блоб {} против out_rows·row_bytes = {}",
+                    st.blob_bytes(),
+                    out_rows * rb
+                )));
+            }
+            let bytes = st.slots_bytes();
+            if std::env::var("INKLING_EXPERT_STATS").is_ok() {
+                eprintln!(
+                    "тир: пар {} разных {} слотов {} попаданий {} промахов {} загрузок {}",
+                    n_pairs,
+                    sp.e2s.iter().filter(|&&v| v >= 0).count(),
+                    st.cap().0,
+                    st.hits,
+                    st.misses,
+                    sp.loads.len()
+                );
+            }
+            drop(st);
+            slots_buf = Some(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
+            let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
+            for v in &sp.e2s {
+                e2s.extend_from_slice(&v.to_le_bytes());
+            }
+            e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
+        }
+        let wdev = match (&slots_buf, &packed) {
+            (Some(b), _) => b,
+            (None, Some(p)) => p.data.as_ref(),
+            (None, None) => {
                 if experts.is_ocl_packed() {
                     experts.as_ocl_packed().data.as_ref()
                 } else {
@@ -929,7 +1009,7 @@ impl Backend for OclBackend {
         super::moe_dev::experts_gemm_dev(
             &self.ocl,
             wdev,
-            None,
+            e2s_buf.as_ref(),
             a.as_ocl(),
             out.as_ocl(),
             &plan,
@@ -1008,5 +1088,104 @@ impl Backend for OclBackend {
         Err(BackendError::UnsupportedFormat(
             "codebook_search: OpenCL-бэкенд ещё не умеет — нужен GPU-путь".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+
+    fn lcg(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (((s >> 24) & 0xFF) as f32 / 128.0) - 1.0
+            })
+            .collect()
+    }
+
+    /// Дисковый тир через настоящий оп бэкенда: результаты постраничного пути
+    /// (веса на «диске» в памяти, LRU-слоты, карта E2S) обязаны совпасть с
+    /// полным буфером, включая второй вызов с вытеснением.
+    #[test]
+    fn opencl_experts_paged_matches_full() {
+        use crate::opencl::experts_cache::ExpertStore;
+        use crate::opencl::tensor::OclPacked;
+        use std::sync::{Arc, Mutex};
+
+        let b = match OclBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (e_total, out_rows, k, rb) = (5usize, 4usize, 256usize, 110usize);
+        let mut canon = vec![0u8; e_total * out_rows * rb];
+        for (bi, blk) in canon.chunks_exact_mut(rb).enumerate() {
+            blk[0] = 0x00;
+            blk[1] = 0x24;
+            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+            for byte in blk[2..].iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *byte = (s >> 24) as u8;
+            }
+        }
+        let x = lcg(3 * k, 0x5A5A);
+        let a = b.from_cpu_f32(&x, vec![3, k]).unwrap();
+        let full = b
+            .from_cpu_packed(&canon, 3, rb, vec![e_total * out_rows, k])
+            .unwrap();
+        // стор на 3 слота: первый вызов — эксперты {0,1,2}, второй — {3,4}
+        let store = Arc::new(Mutex::new(
+            ExpertStore::from_mem(Arc::new(canon.clone()), 0, out_rows, rb, e_total, 3).unwrap(),
+        ));
+        let dummy = b.ocl.upload_bytes(&[0u8; 4]).unwrap();
+        let paged = Tensor::from_ocl_packed(
+            OclPacked {
+                data: Arc::new(dummy),
+                fmt: 3,
+                row_bytes: rb,
+                store: Some(store.clone()),
+            },
+            vec![e_total * out_rows, k],
+        );
+        let ids1 = vec![0f32, 1.0, 2.0, 1.0, 0.0, 2.0];
+        let ids2 = vec![3f32, 4.0, 4.0, 3.0, 3.0, 4.0];
+        for (ids, tag) in [
+            (ids1, "вызов 1 (без вытеснения)"),
+            (ids2, "вызов 2 (с вытеснением)"),
+        ] {
+            let idt = b.from_cpu_f32(&ids, vec![3, 2]).unwrap();
+            let y_full = b
+                .inkling_experts_mv_q(&a, &full, &idt, 6, 2, out_rows, false, 3, rb)
+                .unwrap();
+            let y_page = b
+                .inkling_experts_mv_q(&a, &paged, &idt, 6, 2, out_rows, false, 3, rb)
+                .unwrap();
+            let (vf, vp) = (
+                b.to_cpu_f32(&y_full).unwrap(),
+                b.to_cpu_f32(&y_page).unwrap(),
+            );
+            let d = vf
+                .iter()
+                .zip(&vp)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max);
+            eprintln!("{tag}: max|Δ| постранично vs полный = {d:.3e}");
+            assert!(d < 1e-6, "{tag}: {d}");
+        }
+        let (hits, misses) = {
+            let st = store.lock().unwrap();
+            (st.hits, st.misses)
+        };
+        eprintln!("стор: попаданий {hits}, промахов {misses} (ожидаем 5 разных → 5)");
+        assert_eq!(misses, 5);
     }
 }

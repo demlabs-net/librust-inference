@@ -1,10 +1,12 @@
 //! CUDA backend (`cuda` feature, Phase 3) — cudarc over the CUDA driver API,
 //! our own PTX kernels.
 //!
-//! Kernels live in `src/cuda/kernels.cu`, compiled to PTX by `build.rs`
-//! (nvcc -arch=compute_86; committed `kernels.ptx` is the fallback/source of
-//! truth). One PTX binary JITs onto sm_86 (RTX 3090), sm_89 (RTX 4090) and
-//! sm_120 (RTX 5090).
+//! Kernels live in `src/cuda/kernels.cu`, compiled by `build.rs` to one PTX
+//! per target: compute_86 (legacy fallback), compute_120 (RTX 5090) and
+//! compute_121 (GB10 / DGX Spark). `CudaBackend::new` loads the file that
+//! matches the device's compute capability. The committed `kernels.ptx`
+//! (compute_86) is the fallback/source of truth for hosts without nvcc; its
+//! PTX JITs upward, so such a host still runs.
 //!
 //! First-iteration scope: the memory-transfer + elementwise + naive-GEMM
 //! surface (correctness over speed). The remaining contract methods return
@@ -206,7 +208,19 @@ impl CudaBackend {
         // The PTX is embedded at compile time (include_str!): reading it from
         // the OUT_DIR path at runtime would break on any other machine — the
         // container has no such path (CUDA_ERROR_FILE_NOT_FOUND).
-        let ptx = Ptx::from_src(include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx")));
+        //
+        // One PTX per Blackwell target: SM121 is GB10/DGX Spark, SM120 is the
+        // RTX 5090 fleet. Older cards keep the committed compute_86 build; a
+        // newer card than SM121 JITs the SM121 PTX upward.
+        let (major, minor) = dev.compute_capability().map_err(map_err)?;
+        let ptx_src = if major > 12 || (major == 12 && minor >= 1) {
+            include_str!(concat!(env!("OUT_DIR"), "/kernels_sm121.ptx"))
+        } else if major == 12 {
+            include_str!(concat!(env!("OUT_DIR"), "/kernels_sm120.ptx"))
+        } else {
+            include_str!(concat!(env!("OUT_DIR"), "/kernels_sm86.ptx"))
+        };
+        let ptx = Ptx::from_src(ptx_src);
         let module = dev.load_module(ptx).map_err(map_err)?;
         Ok(Self {
             dev,

@@ -261,6 +261,20 @@ impl WeightFormat {
         self.block().map(|(be, bb)| cols.div_ceil(be) * bb)
     }
 
+    /// (блок элементов, блок байт) для `Ninfer::read_name_blocks`: у блочных
+    /// форматов — блок кванта, у `Plain` — (1, размер элемента), у
+    /// `Nvfp4Rg16` — строка целиком (cols, cols/2 + cols/16), потому что в
+    /// строке ДВЕ плоскости и резать можно только по строкам.
+    pub fn ninfer_block(self, cols: usize) -> (u64, u64) {
+        match self.block() {
+            Some((be, bb)) => (be as u64, bb as u64),
+            None if matches!(self, WeightFormat::Nvfp4Rg16) => {
+                (cols as u64, self.row_bytes(cols) as u64)
+            }
+            None => (1, self.dtype_bytes() as u64),
+        }
+    }
+
     /// Код формата для CUDA-ядра `deq_elem` (0 = f32). `None` — формата нет
     /// в универсальном пути (деквант в f32 остаётся).
     ///

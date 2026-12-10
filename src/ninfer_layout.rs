@@ -42,6 +42,11 @@ impl Layout {
             // оба экспертных варианта имеют одинаковую структуру блока,
             // различается только квант внутри
             "ggml_expert_iq4_nl_v1" | "ggml_expert_q2_0_v1" => Ok(Layout::ExpertPacked),
+            // Наши ModelOpt NVFP4-банки (Qwen4): в строке две плоскости
+            // [cols/2 весов][cols/16 скейлов] подряд, перестановки нет,
+            // поэтому декодер — contiguous. Имя оставлено явным, чтобы
+            // манифест говорил правду о формате.
+            "nvfp4_rg16_rows_v1" => Ok(Layout::ContiguousLe),
             other => Err(format!("NINFER: неизвестная раскладка {other}")),
         }
     }

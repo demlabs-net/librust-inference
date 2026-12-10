@@ -357,11 +357,10 @@ impl ExpertTensor {
         let w = crate::qwen3::Qwen3Model::upload_q(backend, wm, name, vec![n_expert * rows, cols])?;
         // Блочный срез — только если бэкенд РЕАЛЬНО держит тензор в packed
         // виде: CPU грузит f32, и байтовое смещение там было бы в 4 раза
-        // меньше нужного.
+        // меньше нужного. `row_bytes` покрывает и блочные ggml-форматы, и
+        // ModelOpt NVFP4 (две плоскости строки — режется только по строкам).
         let row_bytes = if w.is_block_quantized() {
-            let rb = wt.format.block_row_bytes(cols);
-            debug_assert!(rb.is_some(), "{name}: квант без блочной раскладки?");
-            rb
+            Some(wt.format.row_bytes(cols))
         } else {
             None
         };
@@ -404,18 +403,13 @@ impl ExpertTensor {
                 wt.shape
             )));
         }
-        // Эксперт целиком лежит подряд: квантованный — rows·block_row_bytes,
-        // f32/f16 — rows·cols·elem. Срез — по сырым байтам, БЕЗ декванта
-        // остальных экспертов.
-        let per_expert = match wt.format.block_row_bytes(cols) {
-            Some(rb) => rows * rb,
-            None => {
-                let elem = match wt.format {
-                    crate::dtype::WeightFormat::Plain(crate::dtype::Dtype::F32) => 4,
-                    _ => 2,
-                };
-                rows * cols * elem
-            }
+        // Эксперт целиком лежит подряд: packed — rows·row_bytes (у ModelOpt
+        // NVFP4 в строке ДВЕ плоскости: веса и скейлы), f32/f16 — rows·cols·elem.
+        // Срез — по сырым байтам, БЕЗ декванта остальных экспертов.
+        let per_expert = if matches!(wt.format, crate::dtype::WeightFormat::Plain(_)) {
+            rows * cols * wt.format.dtype_bytes()
+        } else {
+            rows * wt.format.row_bytes(cols)
         };
         let raw = wt.raw();
         let (start_b, end_b) = (lo * per_expert, hi * per_expert);
@@ -437,7 +431,14 @@ impl ExpertTensor {
         use crate::dtype::WeightFormat as F;
         let packed = matches!(
             sub.format,
-            F::Q4_0 | F::Q8_0 | F::Q4_K | F::Q6_K | F::Q5_K | F::Q5_0 | F::Iq4Xs
+            F::Q4_0
+                | F::Q8_0
+                | F::Q4_K
+                | F::Q6_K
+                | F::Q5_K
+                | F::Q5_0
+                | F::Iq4Xs
+                | F::Nvfp4Rg16
         );
         let w = if packed {
             backend.from_quantized(sub.raw(), shape, sub.format)?
@@ -446,7 +447,7 @@ impl ExpertTensor {
             backend.from_cpu_f32(&f, shape)?
         };
         let row_bytes = if w.is_block_quantized() {
-            wt.format.block_row_bytes(cols)
+            Some(wt.format.row_bytes(cols))
         } else {
             None
         };

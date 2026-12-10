@@ -55,6 +55,19 @@ impl<'a> WeightTensor<'a> {
             data,
         }
     }
+
+    /// Деквантовать в f32 с per-tensor global scale (ModelOpt NVFP4).
+    /// У остальных форматов глобального скейла нет — `dequant_f32`.
+    pub fn dequant_f32_scaled(&self, global_scale: f32) -> Vec<f32> {
+        match self.format {
+            WeightFormat::Nvfp4Rg16 => {
+                let cols = *self.shape.last().unwrap_or(&1) as usize;
+                let rows = (self.numel() as usize).checked_div(cols).unwrap_or(0);
+                dequant_nvfp4_rg16(self.data, rows, cols, global_scale)
+            }
+            _ => dequant_f32(self),
+        }
+    }
 }
 
 /// Карта весов модели: тензоры по именам + tied-алиасы.
@@ -4821,6 +4834,72 @@ fn ue4m3_to_fp32(x: u8) -> f32 {
     raw * 0.5
 }
 
+/// E2M1 (FP4, как в NVFP4): 1 знак, 2 экспоненты (bias 1), 1 мантисса.
+/// Положительный ряд — {0, 0.5, 1, 1.5, 2, 3, 4, 6}; младший ниббл упаковки
+/// E2M1-пары — ЧЁТНЫЙ элемент строки.
+pub fn e2m1_to_f32(nib: u8) -> f32 {
+    const V: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let v = V[(nib & 0x7) as usize];
+    if nib & 0x8 != 0 { -v } else { v }
+}
+
+/// FP8 E4M3 (FN) → f32: 1 знак, 4 экспоненты (bias 7), 3 мантиссы.
+/// У FN нет бесконечности: 0x7E = 448 — максимум, 0x7F/0xFF — NaN.
+/// `0x01` = 2^-9 (субнормаль), `0x08` = 2^-6 (минимальная нормаль).
+pub fn e4m3_to_f32(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exp = ((b >> 3) & 0xF) as i32;
+    let man = (b & 0x7) as f32;
+    if exp == 0xF && man == 7.0 {
+        return f32::NAN;
+    }
+    let v = if exp == 0 {
+        man / 8.0 * 2f32.powi(-6)
+    } else {
+        (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    };
+    sign * v
+}
+
+/// ModelOpt / compressed-tensors NVFP4 (`WeightFormat::Nvfp4Rg16`).
+///
+/// Раскладка строки: `[cols/2 байт E2M1][cols/16 байт скейлов E4M3]` — две
+/// плоскости, как в `q8_g32_fp16`, а не 9-байтовые блоки. Значение:
+/// `e2m1(nibble) · e4m3(scale) · global_scale`, где `global_scale` —
+/// `weight_scale_2` чекпойнта (per-tensor, в байтах его НЕТ).
+///
+/// Возвращает пустой vec, если размеры не сходятся с `rows × row_bytes(cols)`
+/// (громкий маркер, как у Int4/Nf4: тесты сверяют длину с numel).
+pub fn dequant_nvfp4_rg16(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    global_scale: f32,
+) -> Vec<f32> {
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Vec::new();
+    }
+    let wb = cols / 2;
+    let sb = cols / 16;
+    let rb = wb + sb;
+    if data.len() != rows * rb {
+        return Vec::new();
+    }
+    let mut out = vec![0f32; rows * cols];
+    for r in 0..rows {
+        let row = &data[r * rb..(r + 1) * rb];
+        let (w, s) = row.split_at(wb);
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for j in 0..wb {
+            let scale = e4m3_to_f32(s[j / 8]) * global_scale;
+            let byte = w[j];
+            dst[2 * j] = e2m1_to_f32(byte & 0xF) * scale;
+            dst[2 * j + 1] = e2m1_to_f32(byte >> 4) * scale;
+        }
+    }
+    out
+}
+
 /// NVFP4 (ggml `dequantize_row_nvfp4`, 36 Б/64): d[4] (UE4M3, по одному на
 /// 16-эл. подблок) @0, qs[32] @4. Для подблока s: байт qs[s*8+j] — значения
 /// s*16+j (младший ниббл) и s*16+j+8 (старший), умноженные на d_s.
@@ -4842,8 +4921,7 @@ pub(crate) fn dequant_nvfp4(data: &[u8]) -> Vec<f32> {
     out
 }
 
-/// MXFP4 (ggml `dequantize_row_mxfp4`, 17 Б/32): E8M0-скейл @0, qs[16] @1.
-/// Значения — kvalues_fp4 («удвоенные» E2M1: 0,1,2,3,4,6,8,12,0,-1,…,-12),
+/// MXFP4 (ggml `dequantize_row_mxfp4`, 17 Б/32): E8M0-скейл @0, qs[16] @1./// Значения — kvalues_fp4 («удвоенные» E2M1: 0,1,2,3,4,6,8,12,0,-1,…,-12),
 /// порядок как у Q4_0 (байт j — значения j и j+16).
 pub(crate) fn dequant_mxfp4(data: &[u8]) -> Vec<f32> {
     const KV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
@@ -5004,6 +5082,29 @@ pub fn q8_0_to_i8(data: &[u8], rows: usize, cols: usize) -> Option<(Vec<i8>, Vec
     Some((codes, scales))
 }
 
+/// Деквантовать ДИАПАЗОН СТРОК тензора `[r0, r1)` в f32.
+///
+/// Зачем: `token_embd.weight` у Inkling — 201024×2304, и его полная f32-копия
+/// это 1,85 ГБ на хосте ПЛЮС 1,85 ГБ на устройстве. На телефоне с 5–6 ГБ это
+/// выбивало ION-кучу (паника `ion_oom_notifier` в ядре Samsung). Потоковая
+/// заливка блоками строк держит на хосте только один блок (единицы МБ).
+pub fn dequant_f32_rows(t: &WeightTensor<'_>, r0: usize, r1: usize) -> Vec<f32> {
+    let cols = *t.shape.last().unwrap_or(&1) as usize;
+    let rb = t.format.row_bytes(cols);
+    let (lo, hi) = (r0 * rb, r1 * rb);
+    if hi > t.data.len() || lo > hi {
+        return Vec::new();
+    }
+    let sub = WeightTensor {
+        name: t.name.clone(),
+        shape: vec![(r1 - r0) as u64, cols as u64],
+        format: t.format,
+        offset: t.offset,
+        data: &t.data[lo..hi],
+    };
+    dequant_f32(&sub)
+}
+
 pub fn dequant_f32(t: &WeightTensor<'_>) -> Vec<f32> {
     match t.format {
         WeightFormat::Plain(Dtype::F32) => t
@@ -5021,6 +5122,10 @@ pub fn dequant_f32(t: &WeightTensor<'_>) -> Vec<f32> {
             .chunks_exact(2)
             .map(|b| bf16_to_f32([b[0], b[1]]))
             .collect(),
+        // FP8 E4M3FN: скейлы ModelOpt и PLE-таблица Qwen4. Байт → f32.
+        WeightFormat::Plain(Dtype::F8E4M3) => {
+            t.data.iter().map(|&b| e4m3_to_f32(b)).collect()
+        }
         WeightFormat::Q4_0 => dequant_q4_0(t.data),
         WeightFormat::Q8_0 => dequant_q8_0(t.data),
         WeightFormat::Q4_K => dequant_q4_k(t.data),
@@ -5031,6 +5136,14 @@ pub fn dequant_f32(t: &WeightTensor<'_>) -> Vec<f32> {
         WeightFormat::Iq4Nl => dequant_iq4_nl(t.data),
         WeightFormat::Mxfp4 => dequant_mxfp4(t.data),
         WeightFormat::Nvfp4 => dequant_nvfp4(t.data),
+        // ModelOpt NVFP4 (две плоскости на строку). Строки самодостаточны,
+        // поэтому 3-Д банк экспертов разворачивается как есть; глобальный
+        // скейл сюда НЕ входит — точные веса через `dequant_f32_scaled`.
+        WeightFormat::Nvfp4Rg16 => {
+            let cols = *t.shape.last().unwrap_or(&1) as usize;
+            let rows = (t.numel() as usize).checked_div(cols).unwrap_or(0);
+            dequant_nvfp4_rg16(t.data, rows, cols, 1.0)
+        }
         WeightFormat::Q2_K => dequant_q2_k(t.data),
         WeightFormat::Q3_K => dequant_q3_k(t.data),
         WeightFormat::Q4_1 => dequant_q4_1(t.data),
@@ -5054,7 +5167,9 @@ pub fn dequant_f32(t: &WeightTensor<'_>) -> Vec<f32> {
         WeightFormat::Int4 | WeightFormat::Nf4 => {
             unreachable!("dequant_f32: Int4/Nf4 is rejected by from_quantized before upload")
         }
-        WeightFormat::Plain(_) => unreachable!("I8 weights not produced by GGUF normalization"),
+        WeightFormat::Plain(Dtype::I8) | WeightFormat::Plain(Dtype::I64) => {
+            unreachable!("I8/I64 weights not produced by GGUF normalization")
+        }
     }
 }
 
@@ -5062,6 +5177,42 @@ pub fn dequant_f32(t: &WeightTensor<'_>) -> Vec<f32> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Построчная заливка даёт ровно то же, что полный деквант: иначе
+    /// потоковая загрузка embed (спасение от ION-OOM) тихо портила бы веса.
+    #[test]
+    fn dequant_f32_rows_matches_full() {
+        // Q8_0: блок = 32 значения (f16 scale + 32 i8) = 34 байта.
+        let cols = 32usize;
+        let rows = 5usize;
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            raw.extend_from_slice(&half::f16::from_f32(0.5 + r as f32).to_le_bytes());
+            for j in 0..cols {
+                raw.push(((r * 7 + j * 3) % 251) as i8 as u8);
+            }
+        }
+        let t = WeightTensor {
+            name: "token_embd.weight".into(),
+            shape: vec![rows as u64, cols as u64],
+            format: WeightFormat::Q8_0,
+            offset: 0,
+            data: &raw,
+        };
+        let full = dequant_f32(&t);
+        assert_eq!(full.len(), rows * cols);
+        // Границы блоков: по одной строке и «неудобными» кусками 2+2+1.
+        let mut parts = Vec::new();
+        for (r0, r1) in [(0, 1), (1, 3), (3, 5)] {
+            let part = dequant_f32_rows(&t, r0, r1);
+            assert_eq!(part.len(), (r1 - r0) * cols);
+            parts.extend(part);
+        }
+        assert_eq!(parts.len(), full.len());
+        for (i, (a, b)) in parts.iter().zip(full.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-6, "строка/элемент {i}: {a} vs {b}");
+        }
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5344,5 +5495,109 @@ mod tests {
         assert_eq!(m.tied_aliases("token_embd.weight"), vec!["output.weight"]);
         assert_eq!(m.tied_aliases("output.weight"), vec!["token_embd.weight"]);
         assert_eq!(dequant_f32(t0), dequant_f32(t1));
+    }
+
+    /// E2M1: весь ряд значений и знак из старшего бита ниббла.
+    #[test]
+    fn e2m1_full_table() {
+        let pos = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+        for (nib, want) in pos.iter().enumerate() {
+            assert_eq!(e2m1_to_f32(nib as u8), *want);
+            assert_eq!(e2m1_to_f32(nib as u8 | 0x8), -*want);
+        }
+    }
+
+    /// E4M3FN: нули, субнормали, нормали, максимум 448 и NaN (у FN нет inf).
+    #[test]
+    fn e4m3_full_table() {
+        assert_eq!(e4m3_to_f32(0x00), 0.0);
+        assert_eq!(e4m3_to_f32(0x80).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(e4m3_to_f32(0x01), 2f32.powi(-9));
+        assert_eq!(e4m3_to_f32(0x08), 2f32.powi(-6));
+        assert_eq!(e4m3_to_f32(0x30), 0.5);
+        assert_eq!(e4m3_to_f32(0x38), 1.0);
+        assert_eq!(e4m3_to_f32(0x3C), 1.5);
+        assert_eq!(e4m3_to_f32(0x40), 2.0);
+        assert_eq!(e4m3_to_f32(0x44), 3.0);
+        assert_eq!(e4m3_to_f32(0x7E), 448.0);
+        assert!(e4m3_to_f32(0x7F).is_nan());
+        assert!(e4m3_to_f32(0xFF).is_nan());
+    }
+
+    /// Синтетическая строка ModelOpt NVFP4: 32 элемента = 16 Б весов + 2 Б
+    /// скейлов. Нибблы 0..15 в блоке 0 (младший — чётный элемент), нули в
+    /// блоке 1; скейлы 1.0 и 2.0 (блок 1 нулевой — маскирует второй скейл).
+    fn nvfp4_rg16_fixture(rows: usize) -> (Vec<u8>, usize, usize) {
+        let cols = 32usize;
+        let rb = cols / 2 + cols / 16;
+        let mut data = vec![0u8; rows * rb];
+        for r in 0..rows {
+            let base = r * rb;
+            for j in 0..8usize {
+                data[base + j] = (((2 * j + 1) as u8) << 4) | (2 * j) as u8;
+            }
+            data[base + 16] = 0x38; // E4M3 1.0
+            data[base + 17] = 0x40; // E4M3 2.0 (блок 1 — нули)
+        }
+        (data, rows, cols)
+    }
+
+    #[test]
+    fn nvfp4_rg16_row_planes() {
+        let (data, rows, cols) = nvfp4_rg16_fixture(2);
+        let gs = 3.0f32;
+        let w = dequant_nvfp4_rg16(&data, rows, cols, gs);
+        assert_eq!(w.len(), rows * cols);
+        let first: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        // Знак: ниббл 8 — это -0.0? Нет: ряд e2m1(8) = -(0.0), а ниббл 9 = -0.5.
+        for (i, want) in first.iter().enumerate() {
+            assert_eq!(w[i], want * gs, "элемент {i}");
+        }
+        // Второй блок (элементы 16..32) — нули, второй скейл не влияет.
+        assert!(w[16..32].iter().all(|v| *v == 0.0));
+        // Вторая строка — та же картина.
+        assert_eq!(&w[32..], &w[..32]);
+        // размер не сошёлся — пустой маркер, а не мусор
+        assert!(dequant_nvfp4_rg16(&data[..data.len() - 1], rows, cols, gs).is_empty());
+        assert!(dequant_nvfp4_rg16(&data, rows, 33, gs).is_empty());
+    }
+
+    #[test]
+    fn nvfp4_rg16_scaled_and_3d() {
+        let (data, rows, cols) = nvfp4_rg16_fixture(4);
+        assert_eq!(data.len(), 4 * (cols / 2 + cols / 16));
+        // 3-Д банк: строки самодостаточны, разворот идёт подряд.
+        let t3 = WeightTensor::from_parts(
+            "bank",
+            vec![2, (rows / 2) as u64, cols as u64],
+            WeightFormat::Nvfp4Rg16,
+            &data,
+        );
+        let w = t3.dequant_f32_scaled(1.0);
+        assert_eq!(w.len(), rows * cols);
+        assert_eq!(dequant_f32(&t3).len(), w.len());
+        let scaled = t3.dequant_f32_scaled(0.5);
+        for (a, b) in w.iter().zip(scaled.iter()) {
+            assert_eq!(*a, b * 2.0);
+        }
+        // Срез строк 1..3 — те же значения, что хвост полного декванта.
+        let sub = dequant_f32_rows(&t3, 1, 3);
+        assert_eq!(sub.len(), 2 * cols);
+        assert_eq!(&sub[..], &w[cols..3 * cols]);
+    }
+
+    #[test]
+    fn nvfp4_rg16_geometry() {
+        let f = WeightFormat::Nvfp4Rg16;
+        assert_eq!(f.row_bytes(2048), 1152); // 1024 веса + 128 скейлов
+        assert_eq!(f.row_bytes(512), 288); // 256 + 32
+        assert_eq!(f.block(), None, "резать можно только по строкам");
+        assert!((f.bits_per_weight() - 4.5).abs() < 1e-6);
+        assert_eq!(f.quant_fmt_code(), Some(18));
+        assert_eq!(WeightFormat::from_quant_fmt_code(18), Some(f));
+        assert!(f.is_quantized());
+        assert_eq!(f.name(), "nvfp4_rg16");
     }
 }

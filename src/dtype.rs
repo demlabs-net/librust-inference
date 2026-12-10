@@ -25,6 +25,13 @@ pub enum Dtype {
     BF16,
     F16,
     I8,
+    /// FP8 E4M3 (FN, как `float8_e4m3fn`): скейлы ModelOpt NVFP4 и
+    /// PLE/Engram-таблица Qwen4-35B-A3B. Хранится байтом, декодируется в f32
+    /// на чтении (аппаратного FP8-MMA в наших ядрах пока нет).
+    F8E4M3,
+    /// 64-битные целые: индексы/смещения PLE-таблиц (3 тензора в чекпойнте
+    /// Qwen4). Нужен контейнеру, чтобы возить их без потерь.
+    I64,
 }
 
 impl Dtype {
@@ -32,7 +39,8 @@ impl Dtype {
         match self {
             Dtype::F32 => 4,
             Dtype::BF16 | Dtype::F16 => 2,
-            Dtype::I8 => 1,
+            Dtype::I8 | Dtype::F8E4M3 => 1,
+            Dtype::I64 => 8,
         }
     }
     pub fn name(self) -> &'static str {
@@ -41,6 +49,8 @@ impl Dtype {
             Dtype::BF16 => "bf16",
             Dtype::F16 => "f16",
             Dtype::I8 => "i8",
+            Dtype::F8E4M3 => "f8e4m3",
+            Dtype::I64 => "i64",
         }
     }
 }
@@ -79,6 +89,20 @@ pub enum WeightFormat {
     /// NVFP4: 64-эл. блок, 36 Б (4 UE4M3-скейла на подблоки по 16 + 32 Б
     /// нибблов E2M1), 4.5 бита. См. ggml block_nvfp4 / dequantize_row_nvfp4.
     Nvfp4,
+    /// ModelOpt / compressed-tensors NVFP4 (W4A4), как в чекпойнте
+    /// `RadixArk/Qwen4-35B-A3B-NVFP4`: значения E2M1 (2 шт. на байт, младший
+    /// ниббл — чётный элемент строки), скейл E4M3 на каждые 16 элементов,
+    /// плюс **per-tensor global scale** (F32), которого в байтах НЕТ.
+    ///
+    /// Раскладка — две плоскости на строку (не 9-байтовые блоки, как можно
+    /// было бы): `row = [cols/2 байт упакованных FP4][cols/16 байт скейлов]`,
+    /// поэтому обе плоскости выровнены на 16 Б при cols % 32 == 0 и ядра
+    /// читают их векторно. Тот же приём, что у `q8_g32_fp16` (два массива),
+    /// и никакой переквантовки при конвертации — бит-в-бит чекпойнт.
+    ///
+    /// `dequant_f32` возвращает произведение ТОЛЬКО с блочными скейлами;
+    /// точные веса — `dequant_f32_scaled(t, global_scale)`.
+    Nvfp4Rg16,
     /// Q2_K: 256-эл. суперблок, 84 Б (scales[16] 4-бит scale/min, qs[64]
     /// по 2 бита, d, dmin), 2.625 бита.
     Q2_K,
@@ -139,6 +163,8 @@ impl WeightFormat {
             WeightFormat::Iq4Nl => 4.5, // 32-elem block: 18 B (ggml block_iq4_nl)
             WeightFormat::Mxfp4 => 4.25, // 32-elem block: 17 B (ggml block_mxfp4)
             WeightFormat::Nvfp4 => 4.5, // 64-elem block: 36 B (ggml block_nvfp4)
+            // cols/2 + cols/16 байт на строку = 4.5 бита (4 бита FP4 + 0.5 скейла).
+            WeightFormat::Nvfp4Rg16 => 4.5,
             WeightFormat::Q2_K => 2.625, // 256-elem super-block: 84 B
             WeightFormat::Q3_K => 3.4375, // 256-elem super-block: 110 B
             WeightFormat::Q4_1 => 5.0, // 32-elem block: 20 B
@@ -172,7 +198,12 @@ impl WeightFormat {
     /// смещение среза считается в блоках, а не в элементах.
     pub fn block(self) -> Option<(usize, usize)> {
         match self {
-            WeightFormat::Plain(_) | WeightFormat::Int4 | WeightFormat::Nf4 => None,
+            // Nvfp4Rg16 блоком не режется: у него ДВЕ плоскости на строку
+            // (веса и скейлы), поэтому срезы — только по строкам.
+            WeightFormat::Plain(_)
+            | WeightFormat::Int4
+            | WeightFormat::Nf4
+            | WeightFormat::Nvfp4Rg16 => None,
             WeightFormat::Q4_0 => Some((32, 18)),
             WeightFormat::Q5_0 => Some((32, 22)),
             WeightFormat::Iq4Nl => Some((32, 18)),
@@ -208,8 +239,14 @@ impl WeightFormat {
     /// `Plain` — по ширине элемента. Одна формула на загрузчик, экспертный
     /// gemv и обобщённый GEMM.
     pub fn row_bytes(self, cols: usize) -> usize {
-        self.block_row_bytes(cols)
-            .unwrap_or_else(|| cols * self.dtype_bytes())
+        match self {
+            // Две плоскости строки: упакованные FP4 (cols/2) + скейлы E4M3
+            // (cols/16). Требование cols % 16 == 0 проверяется загрузчиком.
+            WeightFormat::Nvfp4Rg16 => cols.div_ceil(2) + cols.div_ceil(16),
+            _ => self
+                .block_row_bytes(cols)
+                .unwrap_or_else(|| cols * self.dtype_bytes()),
+        }
     }
 
     /// Ширина элемента для `Plain`-форматов (для квантованных — размер блока).
@@ -250,6 +287,7 @@ impl WeightFormat {
             WeightFormat::Iq4Xs => 10,
             WeightFormat::Mxfp4 => 11,
             WeightFormat::Nvfp4 => 12,
+            WeightFormat::Nvfp4Rg16 => 18,
             WeightFormat::Iq3Xxs => 13,
             WeightFormat::Q5_0 => 14,
             WeightFormat::Q5_1 => 15,
@@ -279,6 +317,7 @@ impl WeightFormat {
             15 => WeightFormat::Q5_1,
             16 => WeightFormat::Plain(Dtype::F16),
             17 => WeightFormat::Plain(Dtype::BF16),
+            18 => WeightFormat::Nvfp4Rg16,
             _ => return None,
         })
     }
@@ -296,6 +335,7 @@ impl WeightFormat {
             WeightFormat::Iq4Nl => "iq4_nl".into(),
             WeightFormat::Mxfp4 => "mxfp4".into(),
             WeightFormat::Nvfp4 => "nvfp4".into(),
+            WeightFormat::Nvfp4Rg16 => "nvfp4_rg16".into(),
             WeightFormat::Q2_K => "q2_k".into(),
             WeightFormat::Q3_K => "q3_k".into(),
             WeightFormat::Q4_1 => "q4_1".into(),

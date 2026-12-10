@@ -494,6 +494,13 @@ impl Qwen3Model {
                 crate::dtype::WeightFormat::Plain(crate::dtype::Dtype::F32)
             )
         {
+            // Сначала ПОТОКОВАЯ заливка (пик = device + блок): у Inkling это
+            // 201024×2304, и полная f32-копия на хосте+устройстве (3,7 ГБ)
+            // выбивала ION-кучу на телефонах. Бэкенд без потоковой заливки
+            // (CUDA/Metal) отвечает отказом — тогда прежний путь.
+            if let Ok(t) = backend.upload_weight_as_f32_streamed(tensor) {
+                return Ok(t);
+            }
             return upload_w(backend, &crate::weights_map::dequant_f32(tensor), shape);
         }
         match tensor.format {
@@ -503,7 +510,8 @@ impl Qwen3Model {
             | crate::dtype::WeightFormat::Q6_K
             | crate::dtype::WeightFormat::Q5_K
             | crate::dtype::WeightFormat::Q5_0
-            | crate::dtype::WeightFormat::Iq4Xs => {
+            | crate::dtype::WeightFormat::Iq4Xs
+            | crate::dtype::WeightFormat::Nvfp4Rg16 => {
                 backend.from_quantized(tensor.raw(), shape, tensor.format)
             }
             _ => upload_w(backend, &crate::weights_map::dequant_f32(tensor), shape),

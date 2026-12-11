@@ -3568,6 +3568,67 @@ impl Backend for CudaBackend {
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
 
+    /// Декод-GEMV по весам ModelOpt NVFP4 (`nvfp4_rg16`, fmt 18): блок на
+    /// выходную строку, потоки — по 16-элементным блокам строки. Веса уже
+    /// лежат в device-памяти упакованными (`from_quantized`), `gs` — скаляр
+    /// глобального скейла (для экспертов — свой на эксперта).
+    fn mul_vec_nvfp4(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        y: &Tensor,
+        global_scale: f32,
+    ) -> Result<(), BackendError> {
+        let Some(p) = w.as_cuda_generic_packed() else {
+            return Err(BackendError::UnsupportedFormat(
+                "mul_vec_nvfp4: веса не в packed-представлении".into(),
+            ));
+        };
+        if p.fmt != 18 {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "mul_vec_nvfp4: fmt {} вместо 18 (nvfp4_rg16)",
+                p.fmt
+            )));
+        }
+        let k = x.numel();
+        let n = y.numel();
+        // 32 веса на итерацию: uint4 (16 Б) по весам + u16 по скейлам.
+        // Строка из k весов = 9k/16 байт; 16-байтное выравнивание строки
+        // требует k % 256 == 0 (все формы Qwen4: 512/1024/2048/4096).
+        if !k.is_multiple_of(256) {
+            return Err(BackendError::Shape(format!(
+                "mul_vec_nvfp4: k={k} не кратен 256 (16-байтные загрузки строки)"
+            )));
+        }
+        let want_rb = crate::dtype::WeightFormat::Nvfp4Rg16.row_bytes(k);
+        if p.row_bytes != want_rb {
+            return Err(BackendError::Shape(format!(
+                "mul_vec_nvfp4: row_bytes {} != {want_rb} для k={k}",
+                p.row_bytes
+            )));
+        }
+        let f = self.function("gemv_nvfp4_rg16_f32")?;
+        // Один варп на строку: 8 варпов в блоке, сетка по строкам.
+        const WARPS_PER_BLOCK: usize = 8;
+        let grid = n.div_ceil(WARPS_PER_BLOCK);
+        let block = 32 * WARPS_PER_BLOCK;
+        let cfg = LaunchConfig {
+            grid_dim: (grid as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (n32, k32, rb32) = (n as i32, k as i32, p.row_bytes as i32);
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        la.arg(&p.data);
+        la.arg(y.as_cuda());
+        la.arg(&n32);
+        la.arg(&k32);
+        la.arg(&rb32);
+        la.arg(&global_scale);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
     fn glu(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         let (rows, d) = (x.shape()[0], x.shape()[1] / 2);
         let n = rows * d;

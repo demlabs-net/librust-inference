@@ -55,6 +55,9 @@ fn main() {
     let committed_ptx = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/cuda/kernels.ptx");
 
     println!("cargo:rerun-if-changed=src/cuda/kernels.cu");
+    // Ядра разложены по доменам (src/cuda/kernels/*.cu.inc) и включаются
+    // мастером как один TU: правка любого домена обязана пересобирать PTX.
+    println!("cargo:rerun-if-changed=src/cuda/kernels");
     println!("cargo:rerun-if-changed=src/cuda/kernels.ptx");
     println!("cargo:rerun-if-env-changed=NVCC");
 

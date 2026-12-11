@@ -2841,6 +2841,26 @@ pub trait Backend: Send + Sync {
     /// Column-wise scale: X (rows, D) · w (D,) → Y (rows, D).
     fn mul_vec(&self, x: &Tensor, w: &Tensor, y: &Tensor) -> Result<(), BackendError>;
 
+    /// Декод-GEMV по весам ModelOpt NVFP4 (`WeightFormat::Nvfp4Rg16`):
+    /// `y[n] = gs · W[n,k] · x[k]`, W — упакованные строки
+    /// [k/2 байт E2M1][k/16 байт скейлов E4M3], `gs` — per-tensor global scale.
+    ///
+    /// Скаляр глобального скейла сюда передаётся явно: он НЕ входит в байты
+    /// строки (иначе E4M3-скейлы пришлось бы переквантовать — потеря точности
+    /// относительно чекпойнта). Для экспертов банк зовёт это на эксперта со
+    /// своим gs[e].
+    fn mul_vec_nvfp4(
+        &self,
+        _x: &Tensor,
+        _w: &Tensor,
+        _y: &Tensor,
+        _global_scale: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "mul_vec_nvfp4: бэкенд не умеет декод по nvfp4_rg16".into(),
+        ))
+    }
+
     /// Сумма групп подряд идущих строк: X (rows, D) → Y (rows/groups, D),
     /// `y[i] = Σ_{c<groups} x[i*groups + c]`. Опора hyper-connections
     /// qwen4exp: остаточный поток — hc строк [hc, dim] на токен, свёртка

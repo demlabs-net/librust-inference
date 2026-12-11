@@ -1,0 +1,384 @@
+// ── 14_gdn ──
+// ─────────────── GDN (gated delta net) ───────────────
+// Три операции qwen35 до этого исполнялись дефолтными CPU-реализациями
+// Backend (to_cpu_f32 → хост-циклы → from_cpu_f32) на КАЖДОМ слое: у 27B
+// 48 GDN-слоёв из 64, и профиль дал 97 мс из 142 мс на токен (68 %) только
+// на них. Семантика повторяет CPU-эталон (см. backend.rs).
+
+// Гейты: BA [T, 2Hv] → g = softplus(alpha + dt_bias)·a, beta = sigmoid(beta_raw).
+extern "C" __global__ void gdn_gates_f32(const float* __restrict__ ba,
+                                         const float* __restrict__ dt_bias,
+                                         const float* __restrict__ a,
+                                         float* __restrict__ g,
+                                         float* __restrict__ b,
+                                         int n, int h) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int hh = i % h;
+    const float x = ba[i] + dt_bias[hh];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    g[i] = sp * a[hh];
+    b[i] = 1.0f / (1.0f + expf(-ba[n + i]));
+}
+
+// conv1d (k) + SiLU по каналам + сдвиг свёрточного стейта (k-1).
+// Bulk-вариант предыдущего: B строк за ОДИН запуск (grid.z = строка),
+// состояние свёртки стопкой [b, c, K−1]. Нужен пакетному шагу: по-слотовые
+// мелкие ядра стоили 164 мс из 170 мс шага (см. docs/plugin-platform-plan.md,
+// раздел bulk-пакета).
+extern "C" __global__ void gdn_conv_silu_rows_f32(const float* __restrict__ x,
+                                                  const float* __restrict__ w,
+                                                  const float* __restrict__ state,
+                                                  float* __restrict__ y,
+                                                  float* __restrict__ ns,
+                                                  int c, int k) {
+    const int row = blockIdx.z;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= c) return;
+    const float* wch = w + (size_t)ch * k;
+    const float* st = state + (size_t)row * c * (k - 1) + (size_t)ch * (k - 1);
+    const float xr = x[(size_t)row * c + ch];
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        const float v = (j < k - 1) ? st[j] : xr;
+        acc += wch[j] * v;
+    }
+    y[(size_t)row * c + ch] = acc / (1.0f + expf(-acc));
+    float* nsch = ns + (size_t)row * c * (k - 1) + (size_t)ch * (k - 1);
+    for (int j = 0; j < k - 1; ++j) {
+        nsch[j] = (j + 1 < k - 1) ? st[j + 1] : xr;
+    }
+}
+
+extern "C" __global__ void gdn_conv_silu_f32(const float* __restrict__ x,
+                                             const float* __restrict__ w,
+                                             const float* __restrict__ state,
+                                             float* __restrict__ y,
+                                             float* __restrict__ ns,
+                                             int c, int k) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= c) return;
+    const float* wch = w + (size_t)ch * k;
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        const float v = (j < k - 1) ? state[(size_t)ch * (k - 1) + j] : x[ch];
+        acc += wch[j] * v;
+    }
+    y[ch] = acc / (1.0f + expf(-acc));
+    float* nsch = ns + (size_t)ch * (k - 1);
+    for (int j = 0; j < k - 1; ++j) {
+        nsch[j] = (j + 1 < k - 1) ? state[(size_t)ch * (k - 1) + j + 1] : x[ch];
+    }
+}
+
+// L2-нормировка сегментов длины hd (первый 2·qk выходa conv).
+extern "C" __global__ void gdn_l2norm_seg_f32(float* __restrict__ y, float eps,
+                                              int hd) {
+    extern __shared__ float ssum[];
+    const int seg = blockIdx.x;
+    float* row = y + (size_t)seg * hd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) acc += row[i] * row[i];
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(ssum[0] + eps);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) row[i] *= inv;
+}
+
+// GDN causal depthwise conv для префилла (t>1): y[t,c] = Σ_j w[c,j]·at(c,t+j),
+// at(c,p) = p < K−1 ? state[c·(K−1)+p] : x[(p−(K−1))·C + c]. Один поток на
+// (t, c). Раньше этой операции не было на CUDA — дефолтный Backend гонял
+// 37 МБ на слой через хост (23 мс/слой из 48, весь префилл упирался в это).
+extern "C" __global__ void gdn_conv_seq_f32(const float* __restrict__ x,
+                                            const float* __restrict__ w,
+                                            const float* __restrict__ state,
+                                            float* __restrict__ y,
+                                            int t, int c, int k) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= t * c) return;
+    int tt = idx / c;
+    int ch = idx - tt * c;
+    const float* wch = w + (size_t)ch * k;
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        int p = tt + j;
+        float v = (p < k - 1) ? state[(size_t)ch * (k - 1) + p]
+                              : x[(size_t)(p - (k - 1)) * c + ch];
+        acc += wch[j] * v;
+    }
+    y[idx] = acc;
+}
+
+// Новый conv-стейт = последние K−1 входов окна.
+extern "C" __global__ void gdn_conv_state_f32(const float* __restrict__ x,
+                                              const float* __restrict__ state,
+                                              float* __restrict__ ns,
+                                              int t, int c, int k) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= c * (k - 1)) return;
+    int ch = idx / (k - 1);
+    int j = idx - ch * (k - 1);
+    int p = t + j;
+    ns[idx] = (p < k - 1) ? state[(size_t)ch * (k - 1) + p]
+                          : x[(size_t)(p - (k - 1)) * c + ch];
+}
+
+// L2-нормировка out-of-place (префилл): y = x / sqrt(Σx² + eps) по отрезкам
+// длины hd. Та же редукция и тот же 1/sqrtf, что у in-place версии.
+extern "C" __global__ void gdn_l2norm_out_f32(const float* __restrict__ x,
+                                              float* __restrict__ y,
+                                              float eps, int hd) {
+    extern __shared__ float ssum[];
+    const int seg = blockIdx.x;
+    const float* row = x + (size_t)seg * hd;
+    float* out = y + (size_t)seg * hd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) acc += row[i] * row[i];
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(ssum[0] + eps);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) out[i] = row[i] * inv;
+}
+
+// Gated delta rule для S=128: state [Hv,128,128] (транспонирован как в ggml),
+// один token-блок 16 токенов в shared один раз на блок. Схема повторяет
+// Metal gdn_delta_rule_chunk_f32: s *= e^g; delta = (v − s·k)·β;
+// s += k·delta; out = s·q/√S. Строка стейта — warp (lane = 0..31,
+// элементы lane + e·32), строки блока — threadIdx.y.
+#define GDN_S 128
+#define GDN_C 16
+#define GDN_ROWS 16
+extern "C" __global__ void gdn_delta_rule_chunk_f32(
+    const float* __restrict__ Q, const float* __restrict__ Kx,
+    const float* __restrict__ V, const float* __restrict__ G,
+    const float* __restrict__ B, float* __restrict__ STATE,
+    float* __restrict__ OUT, int T, int Hk, int Hv) {
+    __shared__ float kt[GDN_C * GDN_S];
+    __shared__ float qt[GDN_C * GDN_S];
+    __shared__ float gb[2 * GDN_C];
+    const int lane = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + lane;
+    const int h = blockIdx.y;
+    const int row = blockIdx.x * GDN_ROWS + ty;
+    if (h >= Hv || row >= GDN_S) return;
+    const int hk = h % Hk;
+    const float scale = 1.0f / sqrtf((float)GDN_S);
+    float* srow = STATE + ((size_t)h * GDN_S + row) * GDN_S;
+    float ls0 = srow[lane], ls1 = srow[lane + 32], ls2 = srow[lane + 64],
+          ls3 = srow[lane + 96];
+    for (int t0 = 0; t0 < T; t0 += GDN_C) {
+        const int c = min(GDN_C, T - t0);
+        for (int i = tid; i < GDN_C * GDN_S; i += 32 * GDN_ROWS) {
+            const int tt = i / GDN_S, rest = i % GDN_S;
+            const int l = rest % 32, ee = rest / 32;
+            const int off = tt * GDN_S + l + ee * 32;
+            if (tt < c) {
+                kt[off] = Kx[((size_t)(t0 + tt) * Hk + hk) * GDN_S + ee * 32 + l];
+                qt[off] = Q[((size_t)(t0 + tt) * Hk + hk) * GDN_S + ee * 32 + l];
+            } else {
+                kt[off] = 0.0f;
+                qt[off] = 0.0f;
+            }
+        }
+        if (tid < GDN_C) {
+            gb[tid] = (tid < c) ? G[(t0 + tid) * Hv + h] : 0.0f;
+            gb[GDN_C + tid] = (tid < c) ? B[(t0 + tid) * Hv + h] : 0.0f;
+        }
+        __syncthreads();
+        for (int tt = 0; tt < c; ++tt) {
+            const float eg = expf(gb[tt]);
+            const float beta = gb[GDN_C + tt];
+            const int tb = tt * GDN_S;
+            ls0 *= eg; ls1 *= eg; ls2 *= eg; ls3 *= eg;
+            float kv = ls0 * kt[tb + lane] + ls1 * kt[tb + lane + 32] +
+                       ls2 * kt[tb + lane + 64] + ls3 * kt[tb + lane + 96];
+            for (int off = 16; off > 0; off >>= 1)
+                kv += __shfl_down_sync(0xffffffffu, kv, off);
+            kv = __shfl_sync(0xffffffffu, kv, 0);
+            const float delta =
+                (V[((size_t)(t0 + tt) * Hv + h) * GDN_S + row] - kv) * beta;
+            ls0 += kt[tb + lane] * delta;
+            ls1 += kt[tb + lane + 32] * delta;
+            ls2 += kt[tb + lane + 64] * delta;
+            ls3 += kt[tb + lane + 96] * delta;
+            float y = ls0 * qt[tb + lane] + ls1 * qt[tb + lane + 32] +
+                      ls2 * qt[tb + lane + 64] + ls3 * qt[tb + lane + 96];
+            for (int off = 16; off > 0; off >>= 1)
+                y += __shfl_down_sync(0xffffffffu, y, off);
+            if (lane == 0)
+                OUT[((size_t)(t0 + tt) * Hv + h) * GDN_S + row] = y * scale;
+        }
+        __syncthreads();
+    }
+    srow[lane] = ls0;
+    srow[lane + 32] = ls1;
+    srow[lane + 64] = ls2;
+    srow[lane + 96] = ls3;
+}
+
+// Bulk-вариант delta-rule: B слотов за ОДИН запуск (grid.z = слот).
+// Входы — ОДИН пакетный буфер QKV [b, cq]: q/k/v берутся срезами по
+// смещениям (q_off/k_off/v_off), шаг строки — in_stride. Стейты слотов
+// передаются массивом указателей (как grouped-GEMM): у слотов свои тензоры,
+// переделывать владельца состояния не нужно, а по-слотовые запуски исчезают.
+extern "C" __global__ void gdn_delta_rule_slots_f32(
+    const float* __restrict__ QKV, int q_off, int k_off, int v_off,
+    int in_stride, const float* __restrict__ G, const float* __restrict__ B,
+    float* __restrict__ OUT, int out_stride,
+    const float* const* __restrict__ STATES, int T, int Hk, int Hv) {
+    __shared__ float kt[GDN_C * GDN_S];
+    __shared__ float qt[GDN_C * GDN_S];
+    __shared__ float gb[2 * GDN_C];
+    const int slot = blockIdx.z;
+    const int lane = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + lane;
+    const int h = blockIdx.y;
+    const int row = blockIdx.x * GDN_ROWS + ty;
+    if (h >= Hv || row >= GDN_S) return;
+    const float* Qs = QKV + q_off + (size_t)slot * in_stride;
+    const float* Ks = QKV + k_off + (size_t)slot * in_stride;
+    const float* Vs = QKV + v_off + (size_t)slot * in_stride;
+    const float* Gs = G + (size_t)slot * T * Hv;
+    const float* Bs = B + (size_t)slot * T * Hv;
+    float* Os = OUT + (size_t)slot * out_stride;
+    const int hk = h % Hk;
+    const float scale = 1.0f / sqrtf((float)GDN_S);
+    float* srow = const_cast<float*>(STATES[slot]) + ((size_t)h * GDN_S + row) * GDN_S;
+    float ls0 = srow[lane], ls1 = srow[lane + 32], ls2 = srow[lane + 64],
+          ls3 = srow[lane + 96];
+    for (int t0 = 0; t0 < T; t0 += GDN_C) {
+        const int c = min(GDN_C, T - t0);
+        for (int i = tid; i < GDN_C * GDN_S; i += 32 * GDN_ROWS) {
+            const int tt = i / GDN_S, rest = i % GDN_S;
+            const int l = rest % 32, ee = rest / 32;
+            const int off = tt * GDN_S + l + ee * 32;
+            if (tt < c) {
+                kt[off] = Ks[(size_t)(t0 + tt) * in_stride + hk * GDN_S + ee * 32 + l];
+                qt[off] = Qs[(size_t)(t0 + tt) * in_stride + hk * GDN_S + ee * 32 + l];
+            } else {
+                kt[off] = 0.0f;
+                qt[off] = 0.0f;
+            }
+        }
+        if (tid < GDN_C) {
+            gb[tid] = (tid < c) ? Gs[(t0 + tid) * Hv + h] : 0.0f;
+            gb[GDN_C + tid] = (tid < c) ? Bs[(t0 + tid) * Hv + h] : 0.0f;
+        }
+        __syncthreads();
+        for (int tt = 0; tt < c; ++tt) {
+            const float eg = expf(gb[tt]);
+            const float beta = gb[GDN_C + tt];
+            const int tb = tt * GDN_S;
+            ls0 *= eg; ls1 *= eg; ls2 *= eg; ls3 *= eg;
+            float kv = ls0 * kt[tb + lane] + ls1 * kt[tb + lane + 32] +
+                       ls2 * kt[tb + lane + 64] + ls3 * kt[tb + lane + 96];
+            for (int off = 16; off > 0; off >>= 1)
+                kv += __shfl_down_sync(0xffffffffu, kv, off);
+            kv = __shfl_sync(0xffffffffu, kv, 0);
+            const float delta =
+                (Vs[(size_t)(t0 + tt) * in_stride + h * GDN_S + row] - kv) * beta;
+            ls0 += kt[tb + lane] * delta;
+            ls1 += kt[tb + lane + 32] * delta;
+            ls2 += kt[tb + lane + 64] * delta;
+            ls3 += kt[tb + lane + 96] * delta;
+            float y = ls0 * qt[tb + lane] + ls1 * qt[tb + lane + 32] +
+                      ls2 * qt[tb + lane + 64] + ls3 * qt[tb + lane + 96];
+            for (int off = 16; off > 0; off >>= 1)
+                y += __shfl_down_sync(0xffffffffu, y, off);
+            if (lane == 0)
+                Os[(size_t)(t0 + tt) * out_stride + h * GDN_S + row] = y * scale;
+        }
+        __syncthreads();
+    }
+    srow[lane] = ls0;
+    srow[lane + 32] = ls1;
+    srow[lane + 64] = ls2;
+    srow[lane + 96] = ls3;
+}
+
+// conv+silu по строкам пакета; состояние свёртки каждого слота — НА МЕСТЕ
+// (массив указателей, как в delta-rule выше).
+extern "C" __global__ void gdn_conv_silu_slots_f32(const float* __restrict__ x,
+                                                   const float* __restrict__ w,
+                                                   const float* const* __restrict__ STATES,
+                                                   float* __restrict__ y,
+                                                   int c, int k) {
+    const int slot = blockIdx.z;
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= c) return;
+    const float* wch = w + (size_t)ch * k;
+    float* st = const_cast<float*>(STATES[slot]) + (size_t)ch * (k - 1);
+    const float xr = x[(size_t)slot * c + ch];
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        const float v = (j < k - 1) ? st[j] : xr;
+        acc += wch[j] * v;
+    }
+    y[(size_t)slot * c + ch] = acc / (1.0f + expf(-acc));
+    for (int j = 0; j < k - 1; ++j) {
+        st[j] = (j + 1 < k - 1) ? st[j + 1] : xr;
+    }
+}
+
+// L2-нормировка по строкам: каждая строка — `segs` отрезков длины hd.
+extern "C" __global__ void gdn_l2norm_rows_f32(const float* __restrict__ x,
+                                               float* __restrict__ y,
+                                               int hd, int segs, int stride,
+                                               float eps) {
+    extern __shared__ float ssum[];
+    const int row = blockIdx.y;
+    const int seg = blockIdx.x;
+    if (seg >= segs) return;
+    const size_t base = (size_t)row * stride + (size_t)seg * hd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float v = x[base + i];
+        acc += v * v;
+    }
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(ssum[0] + eps);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) y[base + i] = x[base + i] * inv;
+}
+
+// Гейтовая RMS-норма GDN: y = x·inv·w·silu(z), inv = 1/√(mean(x²)+eps) по
+// отрезкам hd. Один блок на строку (hd ≤ 1024).
+extern "C" __global__ void gdn_norm_gated_f32(const float* __restrict__ x,
+                                              const float* __restrict__ z,
+                                              const float* __restrict__ w,
+                                              float* __restrict__ y, int hd,
+                                              float eps) {
+    extern __shared__ float ssum[];
+    const size_t base = (size_t)blockIdx.x * hd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float v = x[base + i];
+        acc += v * v;
+    }
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(ssum[0] / (float)hd + eps);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float zz = z[base + i];
+        y[base + i] = x[base + i] * inv * w[i] * (zz / (1.0f + expf(-zz)));
+    }
+}
+

@@ -1,0 +1,383 @@
+//! CUDA backend (`cuda` feature, Phase 3) — cudarc over the CUDA driver API,
+//! our own PTX kernels.
+//!
+//! Kernels live in `src/cuda/kernels.cu`, compiled by `build.rs` to one PTX
+//! per target: compute_86 (legacy fallback), compute_120 (RTX 5090) and
+//! compute_121 (GB10 / DGX Spark). `CudaBackend::new` loads the file that
+//! matches the device's compute capability. The committed `kernels.ptx`
+//! (compute_86) is the fallback/source of truth for hosts without nvcc; its
+//! PTX JITs upward, so such a host still runs.
+//!
+//! First-iteration scope: the memory-transfer + elementwise + naive-GEMM
+//! surface (correctness over speed). The remaining contract methods return
+//! [`BackendError::Kernel`] "not implemented yet" — they fill in iteratively
+//! (the CPU reference + golden vectors are the acceptance oracle).
+//!
+//! Determinism: kernel reductions iterate in ascending order (same
+//! convention as the CPU reference backend).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use cudarc::cublas::safe::GemmConfig;
+use cudarc::cublas::sys::cublasOperation_t;
+use cudarc::cublas::{CudaBlas, safe::Gemm};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+};
+use cudarc::nvrtc::Ptx;
+
+use crate::backend::{Backend, GdnBatchGeom, Tensor};
+use crate::error::BackendError;
+
+/// Elementwise op codes — mirror `elementwise_f32` switch in kernels.cu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+enum ElemOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    AddScalar = 4,
+    Scale = 5,
+    Sqrt = 6,
+    Log = 7,
+    MaxScalar = 8,
+    Relu = 9,
+    LeakyReluClip = 10,
+    Sigmoid = 11,
+    Tanh = 12,
+    Silu = 13,
+    GeluTanh = 14,
+    GeluErf = 15,
+    SwooshL = 16,
+    SwooshR = 17,
+}
+
+/// The GEMM A-operand for the quantized-int8 kernels (the activation
+/// dtype is configurable — fp32 stays f32, fp16/bf16 get a half-width cast).
+enum KernA<'a> {
+    F32(&'a Tensor),
+    F16(cudarc::driver::CudaSlice<half::f16>),
+    BF16(cudarc::driver::CudaSlice<half::bf16>),
+}
+
+fn map_err(e: impl std::fmt::Display) -> BackendError {
+    let s = e.to_string();
+    if s.to_lowercase().contains("out of memory") {
+        BackendError::OutOfMemory(s)
+    } else {
+        BackendError::native(e)
+    }
+}
+
+/// J7: never panic on a poisoned pool/cache mutex. A thread panicking while
+/// it holds one of these locks (e.g. mid-GEMM in the TTS top-up thread)
+/// poisons it; a second panic on the next take() would abort the whole
+/// process (panic across the GStreamer FFI boundary). The guarded data is
+/// always in a usable state — the lock is never held across a fallible
+/// operation — so recovering the guard degrades the pool instead of killing
+/// the bridge.
+fn lock_poison_resilient<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Pooled CUDA buffer (Phase 3.5b): owns a `CudaSlice<f32>` and returns it
+/// to the backend's size-keyed pool when the last `Arc` reference drops —
+/// inference allocates hundreds of temporaries per token, so avoiding
+/// `cuMemAlloc` per op is a launch-budget win.
+/// Счётчики пула (диагностика QWEN35_POOL_STATS): промах = cudaMalloc.
+static POOL_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static POOL_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Debug)]
+pub struct CudaBuffer {
+    slice: Option<CudaSlice<f32>>,
+    pool: Option<Arc<Mutex<HashMap<usize, Vec<CudaSlice<f32>>>>>>,
+}
+
+impl CudaBuffer {
+    pub(crate) fn as_slice(&self) -> &CudaSlice<f32> {
+        self.slice.as_ref().expect("CudaBuffer empty")
+    }
+
+    pub(crate) fn as_slice_mut(&mut self) -> &mut CudaSlice<f32> {
+        self.slice.as_mut().expect("CudaBuffer empty")
+    }
+}
+
+impl Drop for CudaBuffer {
+    fn drop(&mut self) {
+        if let (Some(s), Some(pool)) = (self.slice.take(), &self.pool) {
+            let mut pool = lock_poison_resilient(pool);
+            let bucket = pool.entry(s.len()).or_default();
+            // Cap the pool per bucket AND by byte size: without the byte
+            // cap, grown KV buffers (~16 MB+ per cache row) returned by
+            // KvCache::shrink_to_init pile up in unique-size buckets and
+            // never free (18 GB of dead KV after a few calls — the live
+            // VRAM creep). Small hot buffers (activations, cpart) stay.
+            const MAX_POOL_BYTES: usize = 8 * 1024 * 1024;
+            // Мелкие буферы (активации, строки пакета) в шаге живут десятками
+            // одновременно: при капе 8 девятый запрос размера 1024 уходил в
+            // cudaMalloc, а тот синхронизирует устройство. Замер пакетного
+            // шага: по-слотовая секция 21 мс при B=2 против 3.8 при B=1 —
+            // это была не арифметика, а промахи пула.
+            // 2 МБ: сюда попадает scratch внимания (b·tq·nh·nchunks·nwarps·34
+            // f32 — на 27B это сотни КБ на слой) и прочие рабочие буферы слоя.
+            // Кап по классу размера: промах = alloc (на живой очереди это
+            // ожидание), а в по-слотовом цикле внимания одновременно живут
+            // десятки буферов одного размера. Замер с QWEN35_POOL_STATS:
+            // 5-8 % промахов при капах 32/8 — как раз они и съедали
+            // по-слотовую секцию пакетного шага.
+            const SMALL_BYTES: usize = 64 * 1024;
+            const MEDIUM_BYTES: usize = 2 * 1024 * 1024;
+            let cap = if s.len() * 4 <= SMALL_BYTES {
+                256
+            } else if s.len() * 4 <= MEDIUM_BYTES {
+                64
+            } else {
+                8
+            };
+            if bucket.len() < cap && s.len() * 4 <= MAX_POOL_BYTES {
+                bucket.push(s);
+            }
+            // else: drop — the cudaMalloc'd memory is released.
+        }
+    }
+}
+
+/// Pool-cap helper shared by the f32 / f16 / bf16 scratch pools (A1): same
+/// per-bucket and byte limits as [`CudaBuffer`]'s Drop, parameterized by the
+/// element size so a 2-byte type gets a byte-fair cap (32 MB of f16 elements
+/// would otherwise be the f32-equivalent of 8 MB).
+fn push_capped<T>(
+    pool: &Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<T>>>>>,
+    sl: cudarc::driver::CudaSlice<T>,
+    elem_bytes: usize,
+) {
+    const MAX_POOL_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_PER_BUCKET: usize = 8;
+    let mut pool = lock_poison_resilient(pool);
+    let bucket = pool.entry(sl.len()).or_default();
+    if bucket.len() < MAX_PER_BUCKET && sl.len() * elem_bytes <= MAX_POOL_BYTES {
+        bucket.push(sl);
+    }
+}
+
+/// CUDA backend over the own PTX kernels. One device, one stream, one
+/// module; `&dyn Backend` consumers never touch this type.
+pub struct CudaBackend {
+    /// Owns the CUDA context — the stream/module borrow it, so this field
+    /// must outlive them (kept for lifetime, not read directly).
+    #[allow(dead_code)]
+    dev: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    module: Arc<CudaModule>,
+    functions: Mutex<HashMap<&'static str, CudaFunction>>,
+    /// Счётчик запусков кернелов (норма плана: ≤8 ядер на посещение слоя).
+    /// Считается в [`CudaBackend::launcher`] — единственной точке создания
+    /// launcher'а; сбрасывается [`CudaBackend::reset_launch_count`].
+    launches: std::sync::atomic::AtomicU64,
+    /// Size-keyed buffer pool (elements) — see [`CudaBuffer`].
+    pool: Arc<Mutex<HashMap<usize, Vec<CudaSlice<f32>>>>>,
+    /// cuBLAS handle, lazily created on the first GEMM (Phase 3.5). If cuBLAS
+    /// is unavailable (missing libcublas), GEMMs fall back to the naive PTX
+    /// kernel — logged once, never fatal.
+    cublas: Mutex<Option<Arc<CudaBlas>>>,
+    /// fp16 scratch pool (activations cast for fp16/bf16-weight GEMMs).
+    pool_f16: Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<half::f16>>>>>,
+    /// bf16 scratch pool (activations cast for the bf16 activation axis).
+    pool_bf16: Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<half::bf16>>>>>,
+    /// Большой bf16-скретч под раскладку квантового веса (prefill через
+    /// tensor cores): 178 МБ на матрицу 5120×17408, поэтому он живёт одним
+    /// буфером «не меньше нужного», а не в пуле мелких (тот режет 8 МБ).
+    bf16_scratch: Mutex<Option<cudarc::driver::CudaSlice<half::bf16>>>,
+    /// Скретчи префилл-внимания на cuBLAS: score/выход головы (f32) и
+    /// Q/вероятности (f16). Растут по требованию, один буфер на каждый тип.
+    attn_f32: Mutex<Option<cudarc::driver::CudaSlice<f32>>>,
+    attn_f16: Mutex<Option<cudarc::driver::CudaSlice<half::f16>>>,
+    /// Activation compute dtype for GEMM A-operands (the plan's activation
+    /// axis — `set_activation_dtype`; 0=f32, 1=f16, 2=bf16).
+    activation: std::sync::atomic::AtomicU8,
+}
+
+impl CudaBackend {
+    pub fn new(ordinal: usize) -> Result<Self, BackendError> {
+        let dev = CudaContext::new(ordinal).map_err(map_err)?;
+        let stream = dev.default_stream();
+        // The PTX is embedded at compile time (include_str!): reading it from
+        // the OUT_DIR path at runtime would break on any other machine — the
+        // container has no such path (CUDA_ERROR_FILE_NOT_FOUND).
+        //
+        // One PTX per Blackwell target: SM121 is GB10/DGX Spark, SM120 is the
+        // RTX 5090 fleet. Older cards keep the committed compute_86 build; a
+        // newer card than SM121 JITs the SM121 PTX upward.
+        let (major, minor) = dev.compute_capability().map_err(map_err)?;
+        let ptx_src = if major > 12 || (major == 12 && minor >= 1) {
+            include_str!(concat!(env!("OUT_DIR"), "/kernels_sm121.ptx"))
+        } else if major == 12 {
+            include_str!(concat!(env!("OUT_DIR"), "/kernels_sm120.ptx"))
+        } else {
+            include_str!(concat!(env!("OUT_DIR"), "/kernels_sm86.ptx"))
+        };
+        let ptx = Ptx::from_src(ptx_src);
+        let module = dev.load_module(ptx).map_err(map_err)?;
+        Ok(Self {
+            dev,
+            stream,
+            module,
+            functions: Mutex::new(HashMap::new()),
+            pool: Arc::new(Mutex::new(HashMap::new())),
+            cublas: Mutex::new(None),
+            pool_f16: Arc::new(Mutex::new(HashMap::new())),
+            pool_bf16: Arc::new(Mutex::new(HashMap::new())),
+            bf16_scratch: Mutex::new(None),
+            attn_f32: Mutex::new(None),
+            attn_f16: Mutex::new(None),
+            activation: std::sync::atomic::AtomicU8::new(0),
+            launches: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn activation_dtype(&self) -> crate::dtype::Dtype {
+        match self.activation.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => crate::dtype::Dtype::F16,
+            2 => crate::dtype::Dtype::BF16,
+            _ => crate::dtype::Dtype::F32,
+        }
+    }
+
+    /// Block until all queued work on the backend stream completes.
+    pub fn synchronize(&self) -> Result<(), BackendError> {
+        self.stream.synchronize().map_err(map_err)
+    }
+
+    fn take_pooled(&self, n: usize) -> Result<CudaSlice<f32>, BackendError> {
+        let mut pool = lock_poison_resilient(&self.pool);
+        if let Some(bucket) = pool.get_mut(&n)
+            && let Some(s) = bucket.pop()
+        {
+            POOL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(s);
+        }
+        POOL_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("QWEN35_POOL_STATS").is_some() {
+            let m = POOL_MISSES.load(std::sync::atomic::Ordering::Relaxed);
+            if m.is_multiple_of(256) {
+                let h = POOL_HITS.load(std::sync::atomic::Ordering::Relaxed);
+                eprintln!("POOL: промахов {m} из {} ({} элементов)", h + m, n);
+            }
+        }
+        self.stream.alloc_zeros::<f32>(n).map_err(map_err)
+    }
+
+    /// Единственная точка создания launcher'а: считает запуски кернелов
+    /// (норма ≤8 на посещение из ревью О5) и отдаёт builder стрима.
+    fn launcher<'a>(&'a self, f: &'a CudaFunction) -> cudarc::driver::LaunchArgs<'a> {
+        self.launches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.stream.launch_builder(f)
+    }
+
+    /// Сколько кернелов запущено с последнего сброса (все опы бэкенда).
+    pub fn launch_count(&self) -> u64 {
+        self.launches.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Сбросить счётчик — замер «ядер на посещение»: reset → один вызов
+    /// forward-опа/посещения → launch_count.
+    pub fn reset_launch_count(&self) {
+        self.launches.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn function(&self, name: &'static str) -> Result<CudaFunction, BackendError> {
+        let mut cache = lock_poison_resilient(&self.functions);
+        if let Some(f) = cache.get(name) {
+            return Ok(f.clone());
+        }
+        let f = self.module.load_function(name).map_err(map_err)?;
+        cache.insert(name, f.clone());
+        Ok(f)
+    }
+
+}
+
+/// Источник квантованного веса для bf16-раскладки (prefill через tensor
+/// cores): раскладчик зависит от формата, GEMM общий.
+enum PackedBf16Src<'a> {
+    /// Q4_K / Q6_K (GGUF-блоки 144/210 Б на 256 весов).
+    K {
+        name: &'a str,
+        bpack: &'a cudarc::driver::CudaSlice<u8>,
+    },
+    /// Q8_0 в нашей kb-major упаковке (32 i8 на блок + масштаб на блок).
+    I8 {
+        data: &'a cudarc::driver::CudaSlice<i8>,
+        wscale: &'a cudarc::driver::CudaSlice<f32>,
+    },
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#[cfg(test)]
+
+
+
+#[cfg(test)]
+mod tests;
+
+#[macro_use]
+mod attn;
+#[macro_use]
+mod conv;
+#[macro_use]
+mod elementwise;
+#[macro_use]
+mod embedding;
+#[macro_use]
+mod gdn;
+#[macro_use]
+mod gemm;
+#[macro_use]
+mod gemm_internals;
+#[macro_use]
+mod inkling;
+#[macro_use]
+mod rope;
+#[macro_use]
+mod slicing;
+#[macro_use]
+mod topk;
+#[macro_use]
+mod upload;
+#[macro_use]
+mod vecops;
+
+impl Backend for CudaBackend {
+    cuda_backend_attn!();
+    cuda_backend_conv!();
+    cuda_backend_elementwise!();
+    cuda_backend_embedding!();
+    cuda_backend_gdn!();
+    cuda_backend_gemm!();
+    cuda_backend_inkling!();
+    cuda_backend_rope!();
+    cuda_backend_slicing!();
+    cuda_backend_topk!();
+    cuda_backend_upload!();
+    cuda_backend_vecops!();
+}
+
+#[cfg(test)]
+mod tests;

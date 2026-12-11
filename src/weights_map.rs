@@ -5235,7 +5235,15 @@ mod tests {
     /// был бы пропущен баг IQ3_S до появления внешней фикстуры).
     #[test]
     fn iq3_xxs_device_tables_match_host() {
-        let cu = include_str!("cuda/kernels.cu");
+        // Ядра разложены по доменам (src/cuda/kernels/*.cu.inc, мастер
+        // включает их как один TU): таблицы ищем по ВСЕМ исходникам, а не по
+        // одному файлу — иначе тест ломается от переноса ядра в другой домен.
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cuda");
+        let mut cu = std::fs::read_to_string(format!("{root}/kernels.cu")).unwrap();
+        for e in std::fs::read_dir(format!("{root}/kernels")).unwrap() {
+            cu.push_str(&std::fs::read_to_string(e.unwrap().path()).unwrap());
+        }
+        let cu = cu.as_str();
         let grab = |name: &str, n: usize| -> Vec<u64> {
             let start = cu
                 .find(&format!("{}[{}]", name, n))

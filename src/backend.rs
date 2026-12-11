@@ -964,8 +964,33 @@ pub struct GdnBatchGeom {
 pub trait Backend: Send + Sync {
     /// Allocate a zero-initialized tensor of `shape`.
     fn zeros(&self, shape: Vec<usize>) -> Result<Tensor, BackendError>;
+
+    /// Аллокация, ГАРАНТИРОВАННО заполненная нулями. Нужна там, где буфер
+    /// читается до полной записи (KV-кэш, состояния свёрток, аккумуляторы).
+    /// Дефолт — `zeros` (у бэкендов, которые и так обнуляют, это одно и то же);
+    /// OpenCL переопределяет: у него `zeros` — «память под полностью
+    /// перезаписываемый выход» без запуска ядра зануления.
+    fn zeros_clean(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        self.zeros(shape)
+    }
     /// Upload host data (row-major) into a new tensor.
     fn from_cpu_f32(&self, data: &[f32], shape: Vec<usize>) -> Result<Tensor, BackendError>;
+
+    /// Залить КВАНТОВАННЫЙ тензор как f32 ПОТОКОВО, блоками строк: пик
+    /// памяти = device-тензор + один блок на хосте, без полной f32-копии.
+    ///
+    /// Нужен для `token_embd.weight` (201024×2304): двойная f32-копия — это
+    /// 3,7 ГБ, и на телефоне с 5–6 ГБ она выбивала ION-кучу (паника ядра
+    /// `ion_oom_notifier`). Дефолт — честный отказ: бэкенд, который не умеет
+    /// потоковую заливку, получает старый путь через `dequant_f32`.
+    fn upload_weight_as_f32_streamed(
+        &self,
+        _t: &crate::weights_map::WeightTensor<'_>,
+    ) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "upload_weight_as_f32_streamed: бэкенд не умеет потоковую заливку".into(),
+        ))
+    }
 
     /// Upload fp16 data (GEMM weight storage; activations stay fp32).
     /// Default: convert to f32 and behave like `from_cpu_f32` (CPU reference,
@@ -2190,6 +2215,21 @@ pub trait Backend: Send + Sync {
         self.from_cpu_f32(&f, shape)
     }
 
+    /// Загрузить квантованный тензор СЫРЫМИ байтами в РОДНОМ row-major
+    /// порядке — для операций, читающих строки по одной (gather эмбеддингов,
+    /// `embedding_quant`). Отличие от [`Self::from_quantized`]: тот вправе
+    /// переложить суперблоки под GEMM (kb-major), после чего построчный доступ
+    /// невозможен. Дефолт — обычный `from_quantized` (CPU/Metal/OpenCL хранят
+    /// row-major и так).
+    fn from_quantized_rowmajor(
+        &self,
+        data: &[u8],
+        shape: Vec<usize>,
+        format: crate::dtype::WeightFormat,
+    ) -> Result<Tensor, BackendError> {
+        self.from_quantized(data, shape, format)
+    }
+
     /// Transpose a 2D tensor (row-major (M,N) → (N,M)). Default: host
     /// round-trip — only the LoRA trainer uses it, on tiny tensors, so the
     /// Metal/CUDA backends inherit this without a kernel.
@@ -2309,6 +2349,15 @@ pub trait Backend: Send + Sync {
     fn relu(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;
     fn leaky_relu_clip(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;
     fn sigmoid(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;
+
+    /// `y = x · sigmoid(gate)` — гейт внимания Inkling одним проходом.
+    /// Дефолт — два шага (sigmoid во временный, потом mul); бэкенд с ядром
+    /// переопределяет, экономя запуск и буфер на КАЖДОЕ посещение.
+    fn sigmoid_mul(&self, x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        let tmp = self.zeros(x.shape().to_vec())?;
+        self.sigmoid(gate, &tmp)?;
+        self.mul(x, &tmp, y)
+    }
     fn tanh(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;
     fn silu(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;
     /// Fused SwiGLU gate, row-major per-row gate|up halves: X is (rows, 2·ffn),
@@ -2844,6 +2893,30 @@ pub trait Backend: Send + Sync {
     /// задан), затем v · t/max(‖v‖, t) — норма головы длины `dim`.
     /// `scale: None` — клип без per-channel множителя (K-путь эталона).
     /// Формы: x [T, heads·dim]; scale [heads·dim] или None; выход [T, heads·dim].
+    ///
+    /// 08.12: вариант со СМЕЩЕНИЕМ СТОЛБЦА — для слитных проекций (q‖rel,
+    /// k‖v), чтобы не заводить вид-тензоры (у OpenCL нет вида со смещением,
+    /// а наивный `clCreateSubBuffer` ломает владение буфером в пуле).
+    /// Дефолт: `off == 0` делегирует в обычный клип; `off != 0` — честный
+    /// отказ (GPU-бэкенд не считает на CPU). Реализация — в OpenCL.
+    fn inkling_clip_heads_off(
+        &self,
+        x: &Tensor,
+        scale: Option<&Tensor>,
+        heads: usize,
+        dim: usize,
+        t: f32,
+        off: usize,
+    ) -> Result<Tensor, BackendError> {
+        let _ = off;
+        if off != 0 {
+            return Err(BackendError::UnsupportedFormat(
+                "inkling_clip_heads_off: смещение столбца не реализовано на этом бэкенде".into(),
+            ));
+        }
+        self.inkling_clip_heads(x, scale, heads, dim, t)
+    }
+
     fn inkling_clip_heads(
         &self,
         x: &Tensor,
@@ -3297,6 +3370,22 @@ pub trait Backend: Send + Sync {
     /// Quantized KV formats quantize on write here; fused attention
     /// dequantizes inline on read (per-component KV config).
     fn kv_update(&self, dst: &Tensor, src: &Tensor, pos: usize) -> Result<(), BackendError>;
+
+    /// Запись ПАРЫ KV одним опом: у Inkling K и V всегда пишутся вместе в
+    /// одном визите, и два запуска ядра подряд стоят лишние ~5 мс у Adreno.
+    /// Дефолт — два отдельных `kv_update` (поведение идентично).
+    #[allow(clippy::too_many_arguments)]
+    fn kv_update2(
+        &self,
+        dst_k: &Tensor,
+        dst_v: &Tensor,
+        src_k: &Tensor,
+        src_v: &Tensor,
+        pos: usize,
+    ) -> Result<(), BackendError> {
+        self.kv_update(dst_k, src_k, pos)?;
+        self.kv_update(dst_v, src_v, pos)
+    }
 
     /// Пакетный шаг (слоты): строка `row` приёмника DST (1, cap, D) ← SRC
     /// (1, 1, D). Сборка строк разных слотов в один батч-тензор.

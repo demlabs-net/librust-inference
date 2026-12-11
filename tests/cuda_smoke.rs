@@ -1158,6 +1158,102 @@ fn cuda_inkling_device_load_real_gguf() {
     eprintln!("IQ3_S на CUDA: логиты конечны, argmax последнего токена = {amax}");
 }
 
+/// Шард [0,hi) на CUDA vs полная модель (passes=1) в одном процессе:
+/// изолирует `load_device_range`/`forward_segment` от бэкенда. Гейт
+/// `INFER_INKLING_TEST_GGUF`, `SHARD_HI` (по умолчанию 4).
+#[test]
+fn cuda_shard_selfcheck_real() {
+    let Ok(path) = std::env::var("INFER_INKLING_TEST_GGUF") else {
+        eprintln!("INFER_INKLING_TEST_GGUF не задан — пропуск");
+        return;
+    };
+    let hi: usize = std::env::var("SHARD_HI")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let Some(gpu) = make_gpu() else { return };
+    use rust_inference::plugins::inkling::InklingConfig;
+    use rust_inference::plugins::inkling::device::{
+        DeviceState, InklingDevice, load_device, load_device_range,
+    };
+    let f = std::fs::File::open(&path).unwrap();
+    let buf = unsafe { memmap2::Mmap::map(&f).unwrap() };
+    let file = rust_inference::gguf::parse(&buf).unwrap();
+    let cfg = InklingConfig::from_gguf(&file).unwrap();
+    let wm = rust_inference::weights_map::WeightsMap::from_gguf(&file).unwrap();
+    // ids как у узла конвейера: манифест оракула, INKLING_PROMPT_IDX/TRUNC
+    let ids: Vec<u32> = match std::env::var("INKLING_PIPELINE_MANIFEST") {
+        Ok(mp) => {
+            let pidx: usize = std::env::var("INKLING_PROMPT_IDX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let trunc: usize = std::env::var("INKLING_TRUNC")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(usize::MAX);
+            let line = std::fs::read_to_string(&mp)
+                .expect("манифест")
+                .lines()
+                .nth(pidx)
+                .expect("промпт")
+                .to_string();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            v["prompt_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap() as u32)
+                .take(trunc)
+                .collect()
+        }
+        Err(_) => vec![3u32, 17, 40, 5, 88, 12, 44, 2],
+    };
+    let t = ids.len();
+    let e = cfg.embedding_length as usize;
+    // эталон: полная модель, один проход, вход посещения №hi
+    let dwf = load_device(&gpu, &cfg, &wm).unwrap();
+    let mut mf = InklingDevice::new(&gpu, cfg.clone(), dwf).unwrap();
+    mf.set_passes(1);
+    let mut sf = DeviceState::new(&gpu, &cfg, mf.n_visits() as usize, t + 2).unwrap();
+    let mut inputs = Vec::new();
+    {
+        let emb = gpu.zeros(vec![t, e]).unwrap();
+        gpu.embedding(&ids, &mf.w.embed, &emb).unwrap();
+        let mut cur = gpu.zeros(vec![t, e]).unwrap();
+        gpu.rmsnorm(&emb, &mf.w.embed_norm, &cur, cfg.rms_eps)
+            .unwrap();
+        for il in 0..cfg.block_count as usize {
+            let xv = gpu.to_cpu_f32(&cur).unwrap();
+            inputs.extend_from_slice(&xv[(t - 1) * e..t * e]);
+            cur = mf.visit(&mut sf, il, il, 0, &cur, t, 0, None).unwrap();
+        }
+    }
+    // шард
+    let dws = load_device_range(&gpu, &cfg, &wm, 0, hi).unwrap();
+    let mut ms = InklingDevice::shard(&gpu, cfg.clone(), dws, 0, hi).unwrap();
+    ms.set_passes(1);
+    let mut ss = DeviceState::new(&gpu, &cfg, ms.n_visits() as usize, t + 2).unwrap();
+    let emb = gpu.zeros(vec![t, e]).unwrap();
+    gpu.embedding(&ids, &ms.w.embed, &emb).unwrap();
+    let cur = gpu.zeros(vec![t, e]).unwrap();
+    gpu.rmsnorm(&emb, &ms.w.embed_norm, &cur, cfg.rms_eps)
+        .unwrap();
+    let out = ms.forward_segment(&mut ss, &cur, 0, t, &[]).unwrap();
+    let ov = gpu.to_cpu_f32(&out).unwrap();
+    let got = &ov[(t - 1) * e..t * e];
+    let want = &inputs[hi * e..(hi + 1) * e];
+    let d = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    let ng = got.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let nw = want.iter().map(|x| x * x).sum::<f32>().sqrt();
+    eprintln!("CUDA шард [0,{hi}) vs полная: max|Δ|={d:.3e} (|h| {ng:.3}/{nw:.3})");
+    assert!(d < 1e-2, "CUDA шард расходится: {d}");
+}
+
 /// Замер нормы на БОЕВОЙ модели (k=8 экспертов на токен): decode-шаг,
 /// ядра на посещение. Гейт `INFER_INKLING_TEST_GGUF`.
 #[test]
@@ -1979,9 +2075,14 @@ fn cuda_inkling_attn_chain_real_dims() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     eprintln!("attn chain real: Δmax = {worst:.4e} | |y|gpu={ng:.3} |y|cpu={nc:.3}");
+    // Абсолютный порог 1e-2 на цепочке с |y|≈67k — это 1.5e-7 ОТНОСИТЕЛЬНОЙ
+    // ошибки, т.е. ровно шум порядка суммирования f32: на sm_120 JIT даёт
+    // Δ=9.6e-3, на sm_121 (GB10) — 2.0e-2 при том же PTX. Порог держим
+    // относительным: логическая ошибка даёт O(1), а не 1e-7.
+    let tol = 1e-6 * ng.max(1.0);
     assert!(
-        worst < 1e-2,
-        "attn chain real: Δ = {worst} (|y| {ng} vs {nc})"
+        worst < tol,
+        "attn chain real: Δ = {worst} > tol {tol:.3e} (|y| {ng} vs {nc})"
     );
 }
 

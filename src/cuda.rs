@@ -1400,6 +1400,58 @@ impl Backend for CudaBackend {
         }
     }
 
+    /// Квантованный тензор СЫРЫМИ row-major байтами (`CudaPacked`).
+    ///
+    /// Нужен там, где строки читаются по одной: gather эмбеддингов
+    /// (`embedding_quant`). Обычный `from_quantized` для Q4_K/Q6_K/Q8_0
+    /// перекладывает суперблоки в kb-major под GEMM — построчный доступ
+    /// после этого неверен.
+    fn from_quantized_rowmajor(
+        &self,
+        data: &[u8],
+        shape: Vec<usize>,
+        format: crate::dtype::WeightFormat,
+    ) -> Result<Tensor, BackendError> {
+        let fmt = match format {
+            crate::dtype::WeightFormat::Plain(_) => {
+                return self.from_quantized(data, shape, format);
+            }
+            crate::dtype::WeightFormat::Nvfp4Rg16 => {
+                // У формата ДВЕ плоскости в строке: gather по строкам — своё
+                // ядро (появится с MoE-путём), в общий deq_elem он не влезает.
+                return Err(BackendError::UnsupportedFormat(
+                    "from_quantized_rowmajor: nvfp4_rg16 — плоскостной формат, нужен отдельный gather"
+                        .into(),
+                ));
+            }
+            f => f.quant_fmt_code().ok_or_else(|| {
+                BackendError::UnsupportedFormat(format!(
+                    "from_quantized_rowmajor: {f:?} без кода deq_elem"
+                ))
+            })?,
+        };
+        if shape.len() < 2 {
+            return Err(BackendError::Shape(format!(
+                "from_quantized_rowmajor: форма {shape:?} не матрица"
+            )));
+        }
+        let cols: usize = shape[1..].iter().product();
+        let row_bytes = format.row_bytes(cols);
+        let rows: usize = shape[0];
+        if data.len() != rows * row_bytes {
+            return Err(BackendError::Shape(format!(
+                "from_quantized_rowmajor {format:?}: {} байт для {rows}×{cols} (ждали {})",
+                data.len(),
+                rows * row_bytes
+            )));
+        }
+        let slice = self
+            .stream
+            .clone_htod(data)
+            .map_err(|e| BackendError::Kernel(format!("from_quantized_rowmajor: {e}")))?;
+        Ok(Tensor::from_cuda_packed(slice, fmt, row_bytes, shape))
+    }
+
     fn from_cpu_f16(&self, data: &[half::f16], shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
         if data.len() != n {
@@ -2907,6 +2959,50 @@ impl Backend for CudaBackend {
         }
     }
 
+    /// Gather строк КВАНТОВАННОЙ таблицы: упакованные строки деквантуются
+    /// ядром `embedding_q_f32` (row-major, fmt — код `deq_elem`). Таблица
+    /// обязана быть загружена через `from_quantized_rowmajor` — у kb-major
+    /// раскладки построчный доступ неверен. Для f32/bf16/f16 — обычный
+    /// `embedding`.
+    fn embedding_quant(&self, idx: &[u32], table: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        let Some(packed) = table.as_cuda_generic_packed() else {
+            return self.embedding(idx, table, y);
+        };
+        if packed.fmt == 18 {
+            return Err(BackendError::UnsupportedFormat(
+                "embedding_quant: fmt 18 (nvfp4_rg16) — плоскостной gather не реализован".into(),
+            ));
+        }
+        let rows = table.shape()[0];
+        if let Some(&bad) = idx.iter().find(|&&i| i as usize >= rows) {
+            return Err(BackendError::Shape(format!(
+                "embedding_quant: index {bad} >= rows {rows}"
+            )));
+        }
+        let n = idx.len();
+        let d = *y.shape().last().unwrap_or(&0);
+        if y.shape().first().copied().unwrap_or(0) != n {
+            return Err(BackendError::Shape(format!(
+                "embedding_quant: y {:?} для {n} токенов",
+                y.shape()
+            )));
+        }
+        let idx_dev = self.stream.clone_htod(idx).map_err(map_err)?;
+        let f = self.function("embedding_q_f32")?;
+        let cfg = LaunchConfig::for_num_elems((n * d) as u32);
+        let (n32, d32) = (n as i32, d as i32);
+        let (fmt32, rb32) = (packed.fmt as i32, packed.row_bytes as i32);
+        let mut la = self.launcher(&f);
+        la.arg(&idx_dev);
+        la.arg(&packed.data);
+        la.arg(y.as_cuda());
+        la.arg(&n32);
+        la.arg(&d32);
+        la.arg(&fmt32);
+        la.arg(&rb32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
     fn rope(
         &self,
         x: &Tensor,
@@ -4021,8 +4117,30 @@ impl Backend for CudaBackend {
         dim: usize,
         t: f32,
     ) -> Result<Tensor, BackendError> {
+        self.inkling_clip_heads_off(x, scale, heads, dim, t, 0)
+    }
+
+    /// Клип со смещением столбца (слитная проекция q‖rel): вход [rows, xstride],
+    /// окно головы начинается с `off`, выход всегда [rows, heads·dim].
+    /// Тот же контракт, что у OpenCL-реализации.
+    fn inkling_clip_heads_off(
+        &self,
+        x: &Tensor,
+        scale: Option<&Tensor>,
+        heads: usize,
+        dim: usize,
+        t: f32,
+        off: usize,
+    ) -> Result<Tensor, BackendError> {
         let rows = x.shape()[0];
-        let y = self.zeros(x.shape().to_vec())?;
+        let xstride = *x.shape().last().unwrap_or(&0);
+        if off >= xstride || off + heads * dim > xstride {
+            return Err(BackendError::Shape(format!(
+                "inkling_clip_heads_off: окно [{off}, {off}+{}) вне входа шириной {xstride}",
+                heads * dim
+            )));
+        }
+        let y = self.zeros(vec![rows, heads * dim])?;
         let f = self.function("inkling_clip_heads_f32")?;
         let block = 256usize.min(dim.next_power_of_two().max(32));
         let cfg = LaunchConfig {
@@ -4037,10 +4155,12 @@ impl Backend for CudaBackend {
             None => la.arg(&0u64),
         };
         la.arg(y.as_cuda_mut());
-        let (h32, d32) = (heads as i32, dim as i32);
+        let (h32, d32, xs32, off32) = (heads as i32, dim as i32, xstride as i32, off as i32);
         la.arg(&h32);
         la.arg(&d32);
         la.arg(&t);
+        la.arg(&xs32);
+        la.arg(&off32);
         unsafe { la.launch(cfg) }.map_err(map_err)?;
         Ok(y)
     }

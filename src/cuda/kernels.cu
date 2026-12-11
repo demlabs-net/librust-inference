@@ -4310,20 +4310,24 @@ extern "C" __global__ void inkling_route_f32(
 
 // L2-клип по головам (QK-клип Inkling): v = x·scale (None — без множителя),
 // затем v·t/max(‖v‖,t) внутри головы длины dim. Один блок на голову строки.
+// Вход может быть ШИРЕ выхода: окно головы начинается со `xoff` в строке
+// длиной `xstride` (слитная проекция q‖rel — без вид-тензоров со смещением).
+// Выход всегда [rows, heads·dim].
 extern "C" __global__ void inkling_clip_heads_f32(
     const float* __restrict__ x,
     const float* __restrict__ scale,
     float* __restrict__ y,
-    int heads, int dim, float t)
+    int heads, int dim, float t, int xstride, int xoff)
 {
     extern __shared__ float shclip[];
     int row = blockIdx.x / heads;
     int hh = blockIdx.x % heads;
-    const size_t base = (size_t)row * heads * dim + hh * dim;
+    const size_t ibase = (size_t)row * xstride + (size_t)hh * dim + (size_t)xoff;
+    const size_t obase = (size_t)row * heads * dim + (size_t)hh * dim;
     const int off = hh * dim;
     float acc = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = x[base + i] * (scale ? scale[off + i] : 1.0f);
+        float v = x[ibase + i] * (scale ? scale[off + i] : 1.0f);
         acc += v * v;
     }
     shclip[threadIdx.x] = acc;
@@ -4334,7 +4338,7 @@ extern "C" __global__ void inkling_clip_heads_f32(
     }
     const float f = t / fmaxf(sqrtf(shclip[0]), t);
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        y[base + i] = x[base + i] * (scale ? scale[off + i] : 1.0f) * f;
+        y[obase + i] = x[ibase + i] * (scale ? scale[off + i] : 1.0f) * f;
     }
 }
 
@@ -4847,6 +4851,24 @@ extern "C" __global__ void gemm_rows_q_f32(
     __shared__ float sh[32];
     acc = block_reduce_sum(acc, sh);
     if (threadIdx.x == 0) c[(size_t)row * (size_t)n + col] = acc;
+}
+
+// Gather строк КВАНТОВАННОЙ таблицы эмбеддингов: y[r, j] = deq(row idx[r], j).
+// Таблица держится row-major (from_quantized_rowmajor), fmt — код deq_elem.
+// Поток на выходной элемент: строки таблицы читаются как есть, без перекладки
+// суперблоков (та же геометрия, что у gemm_rows_q).
+extern "C" __global__ void embedding_q_f32(
+    const unsigned int* __restrict__ idx,
+    const unsigned char* __restrict__ table,
+    float* __restrict__ y,
+    int rows_out, int d, int fmt, int row_bytes)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows_out * d) return;
+    int r = i / d;
+    int j = i - r * d;
+    const unsigned char* row = table + (size_t)idx[r] * (size_t)row_bytes;
+    y[i] = deq_elem(row, j, fmt);
 }
 
 // y[t, r] = Σ_i a[row0+t, i] · deq(w, id·N + r, i); w — плоский [E·N, K].

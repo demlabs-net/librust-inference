@@ -2861,6 +2861,27 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Банковый декод-GEMV MoE по `nvfp4_rg16` (Qwen4):
+    /// `y[row] = Σ_t top_w[t] · gs[id_t] · bank[id_t, row, :] · x`.
+    /// `bank` — упакованные строки `[E·rows, k]`, `ids`/`top_w` — выход
+    /// роутера (f32 `[top]`), `gs` — `[E]` глобальных скейлов. Один запуск на
+    /// весь топ: поэкспертный путь стоил 6 мкс на вызов × 960 вызовов/токен.
+    fn moe_experts_mv_nvfp4(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _ids: &Tensor,
+        _top_w: &Tensor,
+        _gs: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _top: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_experts_mv_nvfp4: бэкенд не умеет банковый декод nvfp4_rg16".into(),
+        ))
+    }
+
     /// Сумма групп подряд идущих строк: X (rows, D) → Y (rows/groups, D),
     /// `y[i] = Σ_{c<groups} x[i*groups + c]`. Опора hyper-connections
     /// qwen4exp: остаточный поток — hc строк [hc, dim] на токен, свёртка

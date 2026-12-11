@@ -354,6 +354,8 @@ mod gemm_internals;
 #[macro_use]
 mod inkling;
 #[macro_use]
+mod moe_nvfp4;
+#[macro_use]
 mod rope;
 #[macro_use]
 mod slicing;
@@ -372,6 +374,7 @@ impl Backend for CudaBackend {
     cuda_backend_gdn!();
     cuda_backend_gemm!();
     cuda_backend_inkling!();
+    cuda_backend_moe_nvfp4!();
     cuda_backend_rope!();
     cuda_backend_slicing!();
     cuda_backend_topk!();

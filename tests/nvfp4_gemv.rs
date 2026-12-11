@@ -107,7 +107,114 @@ fn gemv_nvfp4_matches_cpu_reference() {
 /// на вызов. Печатает ГБ/с — ворота M1.3 (≥80% полосы HBM) меряются этим
 /// числом на конкретной машине; тест не падает от «медленно», чтобы не
 /// зависеть от GPU в CI.
-/// Полоса декод-GEMV. Три замера:
+/// Банковый MoE-декод: один запуск на топ-8 экспертов против поэкспертного
+/// эталона (деквант банка + f32 dot), плюс замер времени на форму слоя.
+#[test]
+fn moe_experts_mv_matches_per_expert_reference() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let (e_count, rows, k, top) = (16usize, 64usize, 2048usize, 8usize);
+    let rb = k / 2 + k / 16;
+    let mut packed = Vec::with_capacity(e_count * rows * rb);
+    for e in 0..e_count {
+        packed.extend(make_packed(rows, k, 500 + e as u64));
+    }
+    let bank = gpu
+        .from_quantized(
+            &packed,
+            vec![e_count * rows, k],
+            WeightFormat::Nvfp4Rg16,
+        )
+        .unwrap();
+    let x: Vec<f32> = (0..k)
+        .map(|i| ((i * 29 + 7) % 97) as f32 / 48.0 - 1.0)
+        .collect();
+    let ids_v: Vec<f32> = vec![3.0, 7.0, 1.0, 15.0, 0.0, 5.0, 9.0, 12.0];
+    let tw_v: Vec<f32> = (0..top).map(|t| 0.1 + 0.01 * t as f32).collect();
+    let gs_v: Vec<f32> = (0..e_count).map(|e| 1.0e-4 * (1.0 + e as f32 * 0.25)).collect();
+
+    let xt = gpu.from_cpu_f32(&x, vec![k]).unwrap();
+    let idt = gpu.from_cpu_f32(&ids_v, vec![top]).unwrap();
+    let twt = gpu.from_cpu_f32(&tw_v, vec![top]).unwrap();
+    let gst = gpu.from_cpu_f32(&gs_v, vec![e_count]).unwrap();
+    let yt = gpu.zeros(vec![rows]).unwrap();
+    gpu.moe_experts_mv_nvfp4(&xt, &bank, &idt, &twt, &gst, &yt, rows, top)
+        .unwrap();
+    let got = gpu.to_cpu_f32(&yt).unwrap();
+
+    let mut want = vec![0f32; rows];
+    for t in 0..top {
+        let e = ids_v[t] as usize;
+        let w = dequant_nvfp4_rg16(&packed[e * rows * rb..(e + 1) * rows * rb], rows, k, gs_v[e]);
+        for r in 0..rows {
+            let mut acc = 0f32;
+            for i in 0..k {
+                acc += w[r * k + i] * x[i];
+            }
+            want[r] += tw_v[t] * acc;
+        }
+    }
+    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    eprintln!("moe mv: Δmax {worst:.3e} при |y|max {scale:.3e} (отн {:.2e})", worst / scale);
+    assert!(worst / scale < 1e-4, "moe mv: Δ {worst:.3e} при |y| {scale:.3e}");
+}
+
+/// Полоса/латентность банкового MoE-декода на форме слоя Qwen4
+/// (rows=512, k=2048, топ-8): один запуск против 8 поэкспертных.
+#[test]
+fn moe_experts_mv_bandwidth() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let (e_count, rows, k, top) = (64usize, 512usize, 2048usize, 8usize);
+    let rb = k / 2 + k / 16;
+    let mut packed = Vec::with_capacity(e_count * rows * rb);
+    for e in 0..e_count {
+        packed.extend(make_packed(rows, k, 9000 + e as u64));
+    }
+    let bank = gpu
+        .from_quantized(&packed, vec![e_count * rows, k], WeightFormat::Nvfp4Rg16)
+        .unwrap();
+    let x: Vec<f32> = vec![0.01; k];
+    let ids_v: Vec<f32> = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let tw_v: Vec<f32> = vec![0.125; top];
+    let gs_v: Vec<f32> = vec![1e-4; e_count];
+    let xt = gpu.from_cpu_f32(&x, vec![k]).unwrap();
+    let idt = gpu.from_cpu_f32(&ids_v, vec![top]).unwrap();
+    let twt = gpu.from_cpu_f32(&tw_v, vec![top]).unwrap();
+    let gst = gpu.from_cpu_f32(&gs_v, vec![e_count]).unwrap();
+    let yt = gpu.zeros(vec![rows]).unwrap();
+    for _ in 0..20 {
+        gpu.moe_experts_mv_nvfp4(&xt, &bank, &idt, &twt, &gst, &yt, rows, top)
+            .unwrap();
+    }
+    gpu.synchronize().unwrap();
+    let mut best_us = f64::MAX;
+    for _round in 0..3 {
+        let iters = 300;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            gpu.moe_experts_mv_nvfp4(&xt, &bank, &idt, &twt, &gst, &yt, rows, top)
+                .unwrap();
+        }
+        gpu.synchronize().unwrap();
+        best_us = best_us.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+    }
+    let bytes = (top * rows * rb) as f64;
+    eprintln!(
+        "moe mv {rows}x{k} top{top}: {best_us:.2} мкс/запуск, {:.1} ГБ/с по выбранным экспертам",
+        bytes / (best_us * 1e3)
+    );
+    assert!(best_us < 5000.0, "запуск {best_us:.1} мкс — ядро не работает?");
+}
 /// * латентность вызова на форме эксперта (512×2048, 576 КиБ) — она задаёт
 ///   потолок «960 GEMV на токен» и мотивирует групповой MoE-путь (M1.5);
 /// * стриминг из DRAM: 256 разных матриц (144 МиБ > L2 любого из наших GPU),

@@ -348,6 +348,118 @@ void f32_experts_gemm_dev(__global const uchar* W,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+// ---- Декод (t == 1): одна work-item на (группа, строка), 8 аккумуляторов,
+// без барьеров и локальной редукции. Форма бенча 14.12 (iq3_row8a):
+// 0,594-0,686 мс/МБ на всех GPU; включается INKLING_MOE_ROW=1.
+__kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
+                                   __global const uchar* W,
+                                   __global const int* E2S,
+                                   __global const int* GEXP, __global const int* GTOK,
+                                   __global const int* GPAIR, __global const int* GN,
+                                   __global const float* X, __global float* Y,
+                                   const int out_rows, const int K, const int bpr,
+                                   const int row0, const int n_rows, const long row_bytes,
+                                   const int n_groups)
+{
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_groups * n_rows) return;
+    const int g = gid / n_rows;
+    const int rr = gid - g * n_rows;
+    const int e = GEXP[g];
+    const int es = (E2S != 0) ? E2S[e] : e;
+    const int tt = GTOK[g * MAXTOK];
+    const __global float* xp = X + (size_t)tt * (size_t)K;
+    const __global uchar* rp = W + ((size_t)es * (size_t)out_rows +
+                                    (size_t)(row0 + rr)) * (size_t)row_bytes;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int b = 0; b < bpr; ++b) {
+        const __global uchar* blk = rp + b * 110;
+        const float d = f16f_e((uint)blk[0] | ((uint)blk[1] << 8));
+        const __global uchar* qs = blk + 2;
+        const __global uchar* qh = blk + 66;
+        const __global uchar* sg = blk + 74;
+        const __global uchar* sc = blk + 106;
+        const int pb = b << 8;
+        for (int g64 = 0; g64 < 4; ++g64) {
+            const float sc0 = 1.0f + 2.0f * (float)(sc[g64] & 0xF);
+            const float sc1 = 1.0f + 2.0f * (float)(sc[g64] >> 4);
+            for (int hf = 0; hf < 2; ++hf) {
+                const float db = d * (hf ? sc1 : sc0);
+                const uint hqv = (uint)qh[2 * g64 + hf];
+                for (int l = 0; l < 4; ++l) {
+                    const uint i0 = (uint)qs[g64 * 16 + hf * 8 + 2 * l];
+                    const uint i1 = (uint)qs[g64 * 16 + hf * 8 + 2 * l + 1];
+                    const ulong g0 = IQ3S_GRID[i0 | ((hqv << (8 - 2 * l)) & 256u)];
+                    const ulong g1 = IQ3S_GRID[i1 | ((hqv << (7 - 2 * l)) & 256u)];
+                    const uint s = (uint)sg[g64 * 8 + hf * 4 + l];
+                    const int base = pb + g64 * 64 + hf * 32 + l * 8;
+                    a0 += db * (float)((g0      ) & 0xFFu) * (((s    ) & 1u) ? -1.0f : 1.0f) * xp[base + 0];
+                    a1 += db * (float)((g0 >>  8) & 0xFFu) * (((s >> 1) & 1u) ? -1.0f : 1.0f) * xp[base + 1];
+                    a2 += db * (float)((g0 >> 16) & 0xFFu) * (((s >> 2) & 1u) ? -1.0f : 1.0f) * xp[base + 2];
+                    a3 += db * (float)((g0 >> 24) & 0xFFu) * (((s >> 3) & 1u) ? -1.0f : 1.0f) * xp[base + 3];
+                    a4 += db * (float)((g1      ) & 0xFFu) * (((s >> 4) & 1u) ? -1.0f : 1.0f) * xp[base + 4];
+                    a5 += db * (float)((g1 >>  8) & 0xFFu) * (((s >> 5) & 1u) ? -1.0f : 1.0f) * xp[base + 5];
+                    a6 += db * (float)((g1 >> 16) & 0xFFu) * (((s >> 6) & 1u) ? -1.0f : 1.0f) * xp[base + 6];
+                    a7 += db * (float)((g1 >> 24) & 0xFFu) * (((s >> 7) & 1u) ? -1.0f : 1.0f) * xp[base + 7];
+                }
+            }
+        }
+    }
+    const int p = GPAIR[g * MAXTOK];
+    Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] =
+        ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+__kernel void iq4nl_experts_row_dev(__global const float* KVTAB,
+                                    __global const uchar* W,
+                                    __global const int* E2S,
+                                    __global const int* GEXP, __global const int* GTOK,
+                                    __global const int* GPAIR, __global const int* GN,
+                                    __global const float* X, __global float* Y,
+                                    const int out_rows, const int K, const int bpr,
+                                    const int row0, const int n_rows, const long row_bytes,
+                                    const int n_groups)
+{
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_groups * n_rows) return;
+    const int g = gid / n_rows;
+    const int rr = gid - g * n_rows;
+    const int e = GEXP[g];
+    const int es = (E2S != 0) ? E2S[e] : e;
+    const int tt = GTOK[g * MAXTOK];
+    const __global float* xp = X + (size_t)tt * (size_t)K;
+    const __global uchar* rp = W + ((size_t)es * (size_t)out_rows +
+                                    (size_t)(row0 + rr)) * (size_t)row_bytes;
+    const int ngroups = bpr * 4;   // по 8 весов в группе
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int gi = 0; gi < ngroups; ++gi) {
+        const int k0 = gi << 3;
+        const int blk = k0 >> 5;
+        const int j0 = k0 & 31;
+        const int high = (j0 >= 16) ? 1 : 0;
+        const int off = 2 + (j0 & 15);
+        const __global uchar* b = rp + blk * 18;
+        const float d = f16f_e((uint)b[0] | ((uint)b[1] << 8));
+        const uchar8 bb = vload8(0, b + off);
+        const uint8 b8 = (uint8)(bb.s0, bb.s1, bb.s2, bb.s3,
+                                 bb.s4, bb.s5, bb.s6, bb.s7);
+        const uint8 nib = high ? (b8 >> 4) : (b8 & 0xFu);
+        a0 += d * KVTAB[nib.s0] * xp[k0 + 0];
+        a1 += d * KVTAB[nib.s1] * xp[k0 + 1];
+        a2 += d * KVTAB[nib.s2] * xp[k0 + 2];
+        a3 += d * KVTAB[nib.s3] * xp[k0 + 3];
+        a4 += d * KVTAB[nib.s4] * xp[k0 + 4];
+        a5 += d * KVTAB[nib.s5] * xp[k0 + 5];
+        a6 += d * KVTAB[nib.s6] * xp[k0 + 6];
+        a7 += d * KVTAB[nib.s7] * xp[k0 + 7];
+    }
+    const int p = GPAIR[g * MAXTOK];
+    Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] =
+        ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
 "#;
 
 /// Запуск fused MoE по буферам VRAM: `w` — упакованные веса `[E·out_rows, K]`
@@ -440,7 +552,6 @@ pub fn experts_gemm_dev(
             plan.gexp.len()
         );
     }
-    let kern = o.kernel(prog, name)?;
     let gridb = if fmt == 3 {
         Some(o.buffer(IQ3S_GRID.as_slice(), false)?)
     } else {
@@ -484,12 +595,36 @@ pub fn experts_gemm_dev(
     args.push((std::mem::size_of::<i32>(), &r0 as *const _ as *const _));
     args.push((std::mem::size_of::<i32>(), &nr as *const _ as *const _));
     args.push((std::mem::size_of::<i64>(), &rb as *const _ as *const _));
-    o.set_args(kern, &args)?;
     // одна work-group на каждые ROWS строк, по группе экспертов на сетку Y.
     // 08.12: у down-ядра (IQ4_NL) свой шаг строк — ROWS_IQ4.
     let rows_eff = if fmt == 2 { rows_iq4 } else { rows };
     let groups = plan.gexp.len();
-    let res = o.run2d(kern, (n_rows.div_ceil(rows_eff)) * nt, groups, &[nt, 1]);
+    // Декод (все группы с одним токеном): плоская форма «work-item на
+    // (группа, строка)» без барьеров — бенч 14.12: 0,59-0,69 мс/МБ против
+    // 1,1-1,25 у группового на Adreno. Включается INKLING_MOE_ROW=1.
+    let row_mode = std::env::var("INKLING_MOE_ROW")
+        .map(|v| v != "0")
+        .unwrap_or(false);
+    let all_t1 = !plan.gn.is_empty() && plan.gn.iter().all(|&n| n <= 1);
+    let res = if row_mode && all_t1 && (fmt == 2 || fmt == 3) && n_rows > 0 {
+        let rname = if fmt == 3 {
+            "iq3s_experts_row_dev"
+        } else {
+            "iq4nl_experts_row_dev"
+        };
+        let rkern = o.kernel(prog, rname)?;
+        let ng = groups as i32;
+        args.push((std::mem::size_of::<i32>(), &ng as *const _ as *const _));
+        o.set_args(rkern, &args)?;
+        let local = 64usize;
+        let total = groups * n_rows;
+        let global = total.div_ceil(local) * local;
+        o.run(rkern, global, local)
+    } else {
+        let kern = o.kernel(prog, name)?;
+        o.set_args(kern, &args)?;
+        o.run2d(kern, (n_rows.div_ceil(rows_eff)) * nt, groups, &[nt, 1])
+    };
     // вспомогательные буферы и объекты принадлежат только этому вызову:
     // clRelease* после enqueue безопасны (команды удерживают объекты).
     // ПРОГРАММА И ЯДРО НЕ ОСВОБОЖДАЮТСЯ: оба живут в кэшах `Ocl` и

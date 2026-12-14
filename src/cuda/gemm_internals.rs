@@ -254,7 +254,7 @@ impl CudaBackend {
         };
         if m > 1 {
             // m>1: the tiled kernel — one block per (32 rows × 256 cols),
-            // grid.z=16 splits k into (16·m, n) partials combined by
+            // grid.z=S splits k into S·m·n partials combined by
             // gemm_i8_reduce (deterministic fixed-order reduction).
             // NOTE: the mma.sync tensor-core path was removed after the
             // sm_120 investigation (2026-08-25): the ptxas miscompiles the
@@ -263,11 +263,55 @@ impl CudaBackend {
             // tcgen05 is datacenter-only (sm_100a). The f32-accumulating
             // tiled kernel is the production path — it beats cuBLAS on all
             // measured shapes (1.06–3.4×).
-            let s16 = 16usize;
-            let cpart = self.take_pooled(s16 * m * n)?;
+            //
+            // Adaptive k-split: S=16 was tuned for small prefill batches
+            // (TTS/STT); for long-context prefill the 16·m·n partial buffer
+            // explodes (m=2100, n=8192 → 1.1 GiB per call, allocated
+            // fresh every GEMM outside the 8 MiB pool — tens of seconds of
+            // cudaMalloc/cudaFree + traffic). Now S shrinks with m·n: the
+            // partial budget stays within the pooled size, and when a single
+            // slice already saturates the grid (or S=1 by budget) the kernel
+            // writes C directly (no partial, no reduce).
+            let nsup = k >> 5;
+            let grid_y = m.div_ceil(32);
+            let base_blocks = grid_x * grid_y;
+            let target_blocks = 128usize;
+            let mut slices = target_blocks.div_ceil(base_blocks.max(1)).clamp(1, 16);
+            // Keep the partial buffer ≤ 6 MiB so it lives in the f32 pool
+            // (CudaBuffer MAX_POOL_BYTES 8 MiB).
+            let bytes_per_slice = m.saturating_mul(n).saturating_mul(4);
+            if bytes_per_slice > 0 {
+                let max_by_mem = (6 * 1024 * 1024) / bytes_per_slice;
+                slices = slices.min(max_by_mem.max(1));
+            }
+            slices = slices.min(nsup.max(1));
             let f = self.function(tiled_name)?;
+            let slices32 = slices as i32;
+            if slices == 1 {
+                let cfg = LaunchConfig {
+                    grid_dim: (grid_x as u32, grid_y as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut la = self.launcher(&f);
+                match &a_arg {
+                    KernA::F32(t) => la.arg(t.as_cuda()),
+                    KernA::F16(sl) => la.arg(sl),
+                    KernA::BF16(sl) => la.arg(sl),
+                };
+                la.arg(b);
+                la.arg(&*c);
+                la.arg(&m32);
+                la.arg(&k32);
+                la.arg(&n32);
+                la.arg(&slices32);
+                unsafe { la.launch(cfg) }.map_err(map_err)?;
+                self.pool_a_scratch(a_arg);
+                return Ok(());
+            }
+            let cpart = self.take_pooled(slices * m * n)?;
             let cfg = LaunchConfig {
-                grid_dim: (grid_x as u32, m.div_ceil(32) as u32, 16),
+                grid_dim: (grid_x as u32, grid_y as u32, slices as u32),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -282,9 +326,11 @@ impl CudaBackend {
             la.arg(&m32);
             la.arg(&k32);
             la.arg(&n32);
+            la.arg(&slices32);
             unsafe { la.launch(cfg) }.map_err(map_err)?;
-            let used = Self::tiled_used_slices(k, 5);
-            self.reduce_and_pool(cpart, c, m, n, used, 16 * m * n)?;
+            let nkz = nsup.div_ceil(slices);
+            let used = nsup.div_ceil(nkz.max(1)).max(1);
+            self.reduce_and_pool(cpart, c, m, n, used, slices * m * n)?;
             self.pool_a_scratch(a_arg);
             return Ok(());
         }

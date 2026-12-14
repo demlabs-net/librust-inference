@@ -852,3 +852,390 @@ fn gdn_stages_device_vs_host() {
     let r = rel(&gpu.to_cpu_f32(&ydev).unwrap(), &host.y);
     assert!(r < 5e-5, "gdn y {r:.2e}");
 }
+
+/// QSA sparse-путь при visible > (block_topk+1)·ratio−1: device-индексер
+/// (пул pooled-ключей + selection + разреженное внимание) против host-эталона
+/// `attention_forward` (та же формула qsa_mask).
+#[test]
+fn qsa_sparse_attn_matches_host() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("data/qwen4/blocks.json")).unwrap();
+    let m = &doc["model"];
+    let cfg = tiny_cfg(&doc);
+    let h = cfg.hidden;
+    let eps = cfg.eps;
+    let t = 12usize;
+    let mut s = 99u64;
+    let x: Vec<f32> = (0..t * h)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+        })
+        .collect();
+    let up = |v: &[f32], sh: Vec<usize>| gpu.from_cpu_f32(v, sh).unwrap();
+    let aj = &m["layers"][1]["attn"];
+    let (nh, nkv, hd, idx_heads, idx_dim) = (2usize, 1usize, 8usize, 1usize, 4usize);
+    let reorder_q = |src: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; nh * 2 * hd * h];
+        for head in 0..nh {
+            for d in 0..hd {
+                let sq = (head * 2 * hd + d) * h;
+                let sg = (head * 2 * hd + hd + d) * h;
+                let dq = (head * hd + d) * h;
+                let dg = (nh * hd + head * hd + d) * h;
+                out[dq..dq + h].copy_from_slice(&src[sq..sq + h]);
+                out[dg..dg + h].copy_from_slice(&src[sg..sg + h]);
+            }
+        }
+        out
+    };
+    let qn = f32s(aj, "q_norm");
+    let kn2 = f32s(aj, "k_norm");
+    let iq = f32s(aj, "index_q_ln");
+    let ik = f32s(aj, "index_k_ln");
+    let deva = DevAttn {
+        q_proj: up(&reorder_q(&f32s(aj, "q_proj")), vec![nh * 2 * hd, h]),
+        k_proj: up(&f32s(aj, "k_proj"), vec![nkv * hd, h]),
+        v_proj: up(&f32s(aj, "v_proj"), vec![nkv * hd, h]),
+        o_proj: up(&f32s(aj, "o_proj"), vec![h, nh * hd]),
+        q_norm: up(&qn, vec![hd]),
+        k_norm: up(&kn2, vec![hd]),
+        idx_qk: up(&f32s(aj, "index_qk_proj"), vec![(idx_heads + 1) * idx_dim, h]),
+        idx_q_ln: up(&iq, vec![idx_dim]),
+        idx_k_ln: up(&ik, vec![idx_dim]),
+        n_heads: nh,
+        n_kv: nkv,
+        hd,
+        idx_heads,
+        idx_dim,
+        partial: 0.5,
+        theta: 10000.0,
+    };
+    let mut model = DevModel {
+        cfg: cfg.clone(),
+        embed: up(&f32s(m, "embed"), vec![cfg.vocab, h]),
+        final_hc: DevHc {
+            norm: up(&vec![1.0f32; cfg.hc_count * h], vec![cfg.hc_count * h]),
+            down: up(&vec![0.0f32; 4 * cfg.hc_count * h], vec![4, cfg.hc_count * h]),
+            up: up(&vec![0.0f32; cfg.hc_count * h * 4], vec![cfg.hc_count * h, 4]),
+            inject: None,
+        },
+        layers: Vec::new(),
+        ngram: Qwen4Ngram::new(3, 2, 999, vec![1, 2, 3], vec![0, 0, 0, 0], vec![10, 10, 10, 10], 32, 2, 16)
+            .unwrap(),
+        ple_table: DevPleTable::F32(up(&vec![0.0f32; 8], vec![1, 8])),
+        lm_head: up(&vec![0.0f32; h], vec![1, h]),
+    };
+    let mut kv = rust_inference::nn::KvCache::new(
+        &gpu,
+        nkv,
+        hd,
+        rust_inference::dtype::KvFormat::F32,
+        rust_inference::dtype::KvFormat::F32,
+        10000.0,
+        None,
+    )
+    .unwrap();
+    let mut qsa = rust_inference::qwen4_qsa::DevQsaState::new(&gpu, idx_dim, 2).unwrap();
+    let xt = up(&x, vec![t, h]);
+    let ad = model
+        .attn_forward_state(&gpu, &deva, &xt, t, h, eps, Some(&mut kv), Some(&mut qsa))
+        .unwrap();
+    // Проверка состояния: 12 токенов ratio=2 → 6 полных блоков.
+    assert_eq!(qsa.nblocks, 6, "QSA pooled blocks");
+    let ah = rust_inference::qwen4_attn::attention_forward(
+        &AttnWeights {
+            q_proj: &f32s(aj, "q_proj"),
+            k_proj: &f32s(aj, "k_proj"),
+            v_proj: &f32s(aj, "v_proj"),
+            o_proj: &f32s(aj, "o_proj"),
+            q_norm: &qn,
+            k_norm: &kn2,
+            index_qk_proj: &f32s(aj, "index_qk_proj"),
+            index_q_ln: &iq,
+            index_k_ln: &ik,
+            n_heads: nh,
+            n_kv: nkv,
+            hd,
+            idx_heads,
+            idx_kv: 1,
+            idx_dim,
+            idx_budget: m["cfg"]["idx_budget"].as_u64().unwrap() as usize,
+            idx_ratio: m["cfg"]["idx_ratio"].as_u64().unwrap() as usize,
+            partial: 0.5,
+            theta: 10000.0,
+            eps,
+        },
+        &x,
+        t,
+        h,
+    );
+    let r = rel(&gpu.to_cpu_f32(&ad).unwrap(), &ah);
+    eprintln!("qsa sparse attn t={t}: rel {r:.2e}");
+    assert!(r < 5e-5, "qsa sparse attn rel {r:.2e}");
+
+    // Инкрементальный декод: префилл 5 токенов, затем по одному до 12 —
+    // проверяем границы блоков (partial → pooled) и переключение
+    // causal → sparse на visible=10.
+    let host_attn = |xx: &[f32], n: usize| -> Vec<f32> {
+        rust_inference::qwen4_attn::attention_forward(
+            &AttnWeights {
+                q_proj: &f32s(aj, "q_proj"),
+                k_proj: &f32s(aj, "k_proj"),
+                v_proj: &f32s(aj, "v_proj"),
+                o_proj: &f32s(aj, "o_proj"),
+                q_norm: &qn,
+                k_norm: &kn2,
+                index_qk_proj: &f32s(aj, "index_qk_proj"),
+                index_q_ln: &iq,
+                index_k_ln: &ik,
+                n_heads: nh,
+                n_kv: nkv,
+                hd,
+                idx_heads,
+                idx_kv: 1,
+                idx_dim,
+                idx_budget: m["cfg"]["idx_budget"].as_u64().unwrap() as usize,
+                idx_ratio: m["cfg"]["idx_ratio"].as_u64().unwrap() as usize,
+                partial: 0.5,
+                theta: 10000.0,
+                eps,
+            },
+            xx,
+            n,
+            h,
+        )
+    };
+    let mut kv2 = rust_inference::nn::KvCache::new(
+        &gpu,
+        nkv,
+        hd,
+        rust_inference::dtype::KvFormat::F32,
+        rust_inference::dtype::KvFormat::F32,
+        10000.0,
+        None,
+    )
+    .unwrap();
+    let mut qsa2 = rust_inference::qwen4_qsa::DevQsaState::new(&gpu, idx_dim, 2).unwrap();
+    let mut pos = 0usize;
+    let pre = 5usize;
+    let pre_out = model
+        .attn_forward_state(
+            &gpu,
+            &deva,
+            &up(&x[..pre * h], vec![pre, h]),
+            pre,
+            h,
+            eps,
+            Some(&mut kv2),
+            Some(&mut qsa2),
+        )
+        .unwrap();
+    let r = rel(&gpu.to_cpu_f32(&pre_out).unwrap(), &host_attn(&x[..pre * h], pre));
+    assert!(r < 5e-5, "qsa incremental prefill rel {r:.2e}");
+    assert_eq!(qsa2.nblocks, 2);
+    assert_eq!(qsa2.pending_rows, 1);
+    pos = pre;
+    while pos < t {
+        let row = &x[pos * h..(pos + 1) * h];
+        let out = model
+            .attn_forward_state(
+                &gpu,
+                &deva,
+                &up(row, vec![1, h]),
+                1,
+                h,
+                eps,
+                Some(&mut kv2),
+                Some(&mut qsa2),
+            )
+            .unwrap();
+        let ov = gpu.to_cpu_f32(&out).unwrap();
+        let hv = host_attn(&x[..(pos + 1) * h], pos + 1);
+        let r = rel(&ov, &hv[pos * h..(pos + 1) * h]);
+        assert!(r < 5e-5, "qsa incremental pos={pos} rel {r:.2e}");
+        pos += 1;
+    }
+    assert_eq!(qsa2.nblocks, 6);
+    assert_eq!(qsa2.pending_rows, 0);
+    eprintln!("qsa incremental decode: 12 позиций совпали");
+
+    // Больше одного query-чанка в sparse-ветке (chunk=256: t=300 → 256+44).
+    // С topk ≥ blocks sparse обязан совпасть с dense на том же входе.
+    model.cfg.idx_budget = 2000; // block_topk = 1000 > 150 блоков t=300
+    let t2 = 300usize;
+    let mut x2 = vec![0.0f32; t2 * h];
+    let mut s = 1234567u64;
+    for v in x2.iter_mut() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *v = ((s % 2001) as f32 - 1000.0) / 1000.0;
+    }
+    let xt2 = up(&x2, vec![t2, h]);
+    let run2 = |sparse: bool, dense: bool| -> Vec<f32> {
+        let mut kv3 = rust_inference::nn::KvCache::new(
+            &gpu,
+            nkv,
+            hd,
+            rust_inference::dtype::KvFormat::F32,
+            rust_inference::dtype::KvFormat::F32,
+            10000.0,
+            None,
+        )
+        .unwrap();
+        let mut q3 = rust_inference::qwen4_qsa::DevQsaState::new(&gpu, idx_dim, 2).unwrap();
+        q3.force_sparse = sparse;
+        q3.force_dense = dense;
+        let out = model
+            .attn_forward_state(&gpu, &deva, &xt2, t2, h, eps, Some(&mut kv3), Some(&mut q3))
+            .unwrap();
+        gpu.to_cpu_f32(&out).unwrap()
+    };
+    let out_d = run2(false, true);
+    let out_s = run2(true, false);
+    let r = rel(&out_s, &out_d);
+    eprintln!("qsa sparse vs dense t=300 (2 query chunks): rel {r:.2e}");
+    assert!(r < 5e-4, "qsa t=300 sparse vs dense rel {r:.2e}");
+}
+
+#[test]
+fn grouped_moe_gemm_matches_reference() {
+    use rust_inference::dtype::WeightFormat;
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let e_count = 3usize;
+    let rows = 64usize;
+    let k = 64usize;
+    let top_k = 2usize;
+    let t = 9usize;
+    // Веса: nibble = детерминированный узор, масштаб блока E4M3 = 1.0 (0x38).
+    let rb = WeightFormat::Nvfp4Rg16.row_bytes(k);
+    let mut bytes = vec![0u8; e_count * rows * rb];
+    for e in 0..e_count {
+        for r in 0..rows {
+            let base = (e * rows + r) * rb;
+            for j in 0..(k / 2) {
+                let lo = ((e * 7 + r * 3 + j * 5) % 16) as u8;
+                let hi = ((e * 5 + r * 11 + j * 13 + 7) % 16) as u8;
+                bytes[base + j] = lo | (hi << 4);
+            }
+            for b in 0..(k / 16) {
+                bytes[base + k / 2 + b] = 0x38; // E4M3 1.0
+            }
+        }
+    }
+    let e2m1 = |n: u8| -> f32 {
+        let mag = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(n & 7) as usize];
+        if n & 8 != 0 { -mag } else { mag }
+    };
+    let gs_v: Vec<f32> = (0..e_count).map(|e| 0.5 + 0.25 * e as f32).collect();
+    let bank = gpu
+        .from_quantized(&bytes, vec![e_count * rows, k], WeightFormat::Nvfp4Rg16)
+        .unwrap();
+    let gs_t = gpu.from_cpu_f32(&gs_v, vec![e_count]).unwrap();
+    // x [t, k]
+    let x: Vec<f32> = (0..t * k)
+        .map(|i| (((i * 37 + 11) % 101) as f32 - 50.0) / 37.0)
+        .collect();
+    let xt = gpu.from_cpu_f32(&x, vec![t, k]).unwrap();
+    // ids [t, top_k]: детерминированные, с повторами
+    let mut ids = vec![0usize; t * top_k];
+    for i in 0..ids.len() {
+        ids[i] = (i * 5 + i / 3) % e_count;
+    }
+    let mut counts = vec![0usize; e_count];
+    for &e in &ids {
+        counts[e] += 1;
+    }
+    let mut offs = vec![0f32; e_count + 1];
+    let mut acc = 0;
+    for e in 0..e_count {
+        offs[e] = acc as f32;
+        acc += counts[e];
+    }
+    offs[e_count] = acc as f32;
+    let mut cur: Vec<usize> = offs[..e_count].iter().map(|&v| v as usize).collect();
+    let mut slots = vec![0f32; ids.len()];
+    for (slot, &e) in ids.iter().enumerate() {
+        slots[cur[e]] = slot as f32;
+        cur[e] += 1;
+    }
+    let offs_t = gpu.from_cpu_f32(&offs, vec![e_count + 1]).unwrap();
+    let slots_t = gpu.from_cpu_f32(&slots, vec![ids.len()]).unwrap();
+    let total = t * top_k;
+    let max_tiles = counts.iter().copied().max().unwrap().div_ceil(64);
+    for (div_mode, div) in [(0usize, top_k), (1usize, 1usize)] {
+        let y = gpu.zeros(vec![total, rows]).unwrap();
+        // Для div=1 вход — матрица слотов [total, k] (для теста — те же x-строки,
+        // разложенные по слотам), для div=top_k — x токена slot/top_k.
+        let (ain, arows) = if div_mode == 0 {
+            (&xt, t)
+        } else {
+            let mut xa = vec![0f32; total * k];
+            for s in 0..total {
+                xa[s * k..(s + 1) * k].copy_from_slice(&x[(s / top_k) * k..(s / top_k + 1) * k]);
+            }
+            let at = gpu.from_cpu_f32(&xa, vec![total, k]).unwrap();
+            // держим at живым до конца проверки через Box? вернём владение
+            let y = y;
+            let arows = total;
+            // считаем и проверяем сразу
+            gpu.moe_grouped_gemm_nvfp4(
+                &at, &bank, &gs_t, &offs_t, &slots_t, &y, e_count, rows, div, max_tiles,
+            )
+            .unwrap();
+            let got = gpu.to_cpu_f32(&y).unwrap();
+            let mut worst = 0f32;
+            for slot in 0..total {
+                let tok = slot / top_k; // входная строка slot = x[slot/top_k]
+                let e = ids[slot];
+                for r in 0..rows {
+                    let base = (e * rows + r) * rb;
+                    let mut sum = 0f32;
+                    for d in 0..k {
+                        let byte = bytes[base + d / 2];
+                        let nib = if d % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                        let wv = e2m1(nib) * gs_v[e];
+                        sum += x[tok * k + d] * wv;
+                    }
+                    worst = worst.max((sum - got[slot * rows + r]).abs());
+                }
+            }
+            assert!(worst < 2e-4, "div=1 grouped MoE Δmax {worst}");
+            let _ = arows;
+            continue;
+        };
+        let _ = arows;
+        gpu.moe_grouped_gemm_nvfp4(
+            ain, &bank, &gs_t, &offs_t, &slots_t, &y, e_count, rows, div, max_tiles,
+        )
+        .unwrap();
+        let got = gpu.to_cpu_f32(&y).unwrap();
+        let mut worst = 0f32;
+        for slot in 0..total {
+            let tok = slot / top_k;
+            let e = ids[slot];
+            for r in 0..rows {
+                let base = (e * rows + r) * rb;
+                let mut sum = 0f32;
+                for d in 0..k {
+                    let byte = bytes[base + d / 2];
+                    let nib = if d % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                    let wv = e2m1(nib) * gs_v[e];
+                    sum += x[tok * k + d] * wv;
+                }
+                worst = worst.max((sum - got[slot * rows + r]).abs());
+            }
+        }
+        assert!(worst < 2e-4, "div={div} grouped MoE Δmax {worst}");
+    }
+}

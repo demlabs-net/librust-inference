@@ -243,32 +243,48 @@ fn load_ple_table(
             ngram.total_vocab
         ));
     }
-    let mut table = vec![0u8; total_rows * hd];
-    let mut off = 0usize;
+    // Таблица 20 ГиБ НЕ копируется в RAM/VRAM: держим mmap-сегменты
+    // NINFER-файла и собираем строки по ngram-id на хосте (page-cache
+    // вытесняемый; co-run с vLLM на 121 ГиБ unified просто не влезает с
+    // 20 ГиБ лишнего resident).
+    use crate::qwen4_device::HostPleShard;
+    let mut shards = Vec::with_capacity(ngram.shards);
     for s in 0..ngram.shards {
         let name = format!("{base}.shard_{s}.weight");
         let rows = rows_per_shard[s] as usize;
-        let len = rows * hd;
-        let bytes = n
-            .read_bytes(&name, 0, len as u64)
+        let segs = n
+            .raw_segments(&name)
             .map_err(|e| format!("{name}: {e}"))?;
-        if bytes.len() != len {
-            return Err(format!("{name}: {} байт вместо {len}", bytes.len()));
+        let seg_len: usize = segs.iter().map(|x| x.2).sum();
+        if seg_len != rows * hd {
+            return Err(format!(
+                "{name}: сегменты покрывают {seg_len} байт вместо {}",
+                rows * hd
+            ));
         }
-        table[off..off + len].copy_from_slice(&bytes);
-        off += len;
+        // Все сегменты шарда в одном томе (иначе берём первый map — при
+        // разбиении по томам нужно расширить HostPleShard; в артефакте один).
+        let map = segs
+            .first()
+            .map(|x| x.0.clone())
+            .ok_or_else(|| format!("{name}: пустые сегменты"))?;
+        if segs.iter().any(|x| !std::sync::Arc::ptr_eq(&x.0, &map)) {
+            return Err(format!("{name}: шард разбит между томами — не поддержано"));
+        }
+        let segments = segs.into_iter().map(|(_, off, len)| (off, len)).collect();
+        shards.push(HostPleShard { map, segments });
     }
-    let tbl = b
-        .from_cpu_f8e4m3(&table, vec![total_rows, hd])
-        .map_err(|e| be("ple_table", e))?;
-    drop(table);
     let scale_name = format!("{base}.weight_scale");
     let (ss, sf, sb) = dense_bytes(n, &scale_name)?;
     if ss != vec![1] || sf != "fp32" {
         return Err(format!("{scale_name}: {ss:?} {sf}, ждали [1] fp32"));
     }
     let scale = f32::from_le_bytes(sb[0..4].try_into().unwrap());
-    Ok(DevPleTable::Fp8 { table: tbl, scale })
+    Ok(DevPleTable::HostMmap {
+        shards,
+        head_dim: hd,
+        scale,
+    })
 }
 
 /// Загрузить всю модель Qwen4-35B-A3B из NINFER в device-структуры.

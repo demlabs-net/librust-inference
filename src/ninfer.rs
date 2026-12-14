@@ -30,6 +30,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -80,7 +81,7 @@ pub struct Range {
 /// Открытый контейнер: манифест + отображённые тома.
 pub struct Ninfer {
     /// Тома: [0] — сам контейнер, дальше `NINPRT`.
-    maps: Vec<Mmap>,
+    maps: Vec<Arc<Mmap>>,
     /// Границы payload томов в глобальных смещениях: начало каждого тома.
     starts: Vec<u64>,
     /// Смещение payload внутри файла тома (у контейнера > 0, у `NINPRT` 0).
@@ -186,7 +187,7 @@ impl Ninfer {
         // Тома. Первый — контейнер: payload начинается после манифеста
         // (выравнивание до 32, как в живом файле), дальше `files[]`.
         let base0 = align_up(json_end as u64, PAYLOAD_ALIGN);
-        let mut maps = vec![map];
+        let mut maps = vec![Arc::new(map)];
         let mut starts = vec![0u64];
         let mut bases = vec![base0];
         let files = manifest
@@ -222,7 +223,7 @@ impl Ninfer {
             };
             starts.push(prev_end);
             bases.push(part_base);
-            maps.push(m);
+            maps.push(Arc::new(m));
         }
 
         Ok(Self {
@@ -378,6 +379,27 @@ impl Ninfer {
         }
         if out.is_empty() {
             return Err(format!("bindings {name}: ни object, ни parts"));
+        }
+        Ok(out)
+    }
+
+    /// Сырые сегменты объекта в mmap-томах: (mmap, file_offset, len).
+    /// Для host-таблиц (PLE) — прямой доступ к файлу без копии всей таблицы
+    /// в RAM: страницы файла остаются page-cache (вытесняемыми) и не свопятся.
+    pub fn raw_segments(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(Arc<Mmap>, usize, usize)>, String> {
+        let obj = self
+            .object_by_name(name)
+            .ok_or_else(|| format!("bindings: нет {name}"))?;
+        let mut out = Vec::new();
+        for r in self.slice_ranges(obj)? {
+            out.push((
+                Arc::clone(&self.maps[r.volume]),
+                r.file_offset as usize,
+                r.len as usize,
+            ));
         }
         Ok(out)
     }

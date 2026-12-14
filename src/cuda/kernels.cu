@@ -34,3 +34,5 @@
 #include "kernels/17_nvfp4_moe.cu.inc"
 #include "kernels/18_nvfp4_gemm.cu.inc"
 #include "kernels/19_hc.cu.inc"
+#include "kernels/20_qsa.cu.inc"
+#include "kernels/21_moe_grouped.cu.inc"

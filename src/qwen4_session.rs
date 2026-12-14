@@ -15,9 +15,11 @@ use crate::dtype::KvFormat;
 use crate::error::BackendError;
 use crate::nn::KvCache;
 use crate::qwen4_device::{DevGdnState, DevModel, DevPleState, DevPleTable};
+use crate::qwen4_qsa::DevQsaState;
 
 pub struct DevSession {
     pub kv: Vec<Option<KvCache>>,
+    pub qsa: Vec<Option<DevQsaState>>,
     pub gdn: Vec<Option<DevGdnState>>,
     pub ple: Option<DevPleState>,
     pub tokens: Vec<u32>,
@@ -38,6 +40,7 @@ impl DevSession {
     ) -> Result<Self, BackendError> {
         let cfg = &model.cfg;
         let mut kv = Vec::with_capacity(cfg.n_layers);
+        let mut qsa = Vec::with_capacity(cfg.n_layers);
         let mut gdn = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             if cfg.is_full_attention(i) {
@@ -50,9 +53,11 @@ impl DevSession {
                     cfg.rope_theta as f32,
                     None,
                 )?));
+                qsa.push(Some(DevQsaState::new(b, cfg.idx_head_dim, cfg.idx_ratio)?));
                 gdn.push(None);
             } else {
                 kv.push(None);
+                qsa.push(None);
                 let conv_dim =
                     cfg.lin_k_heads * cfg.lin_k_dim * 2 + cfg.lin_v_heads * cfg.lin_v_dim;
                 gdn.push(Some(DevGdnState {
@@ -65,13 +70,14 @@ impl DevSession {
             let width = cfg.hc_count * cfg.hidden;
             let pad = (cfg.conv_k - 1) * cfg.ngram_size;
             Some(DevPleState {
-                ring: vec![0.0f32; pad * width],
+                ring: b.zeros(vec![pad, width])?,
             })
         } else {
             None
         };
         Ok(Self {
             kv,
+            qsa,
             gdn,
             ple,
             tokens: Vec::new(),
@@ -81,12 +87,132 @@ impl DevSession {
 
     /// Добавить токены (префилл или один шаг декода) и вернуть логиты
     /// последней позиции.
+    /// Префилл/декод с чанкованием длинного промпта (по умолчанию 2048
+    /// токенов): состояния (KV/QSA/GDN/PLE) несутся между чанками, активации
+    /// остаются ограниченными ~сотнями МБ (важно для 8K/128K/256K на 121 ГиБ
+    /// unified рядом с vLLM). `QWEN4_PREFILL_CHUNK` переопределяет размер.
     pub fn forward(
         &mut self,
         model: &DevModel,
         b: &dyn Backend,
         ids: &[u32],
     ) -> Result<Vec<f32>, BackendError> {
+        if ids.is_empty() {
+            return Err(BackendError::Shape("forward: пустой ids".into()));
+        }
+        let chunk = std::env::var("QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(2048usize);
+        let (logits, _) = self.forward_chunked(model, b, ids, chunk, &[])?;
+        Ok(logits)
+    }
+
+    /// Debug/тесты: форсировать sparse-ветку внимания на всех full-слоях
+    /// (паритет sparse vs dense при visible ≤ causal_limit).
+    pub fn set_qsa_force_sparse(&mut self, v: bool) {
+        for q in self.qsa.iter_mut().flatten() {
+            q.force_sparse = v;
+        }
+    }
+
+    pub fn set_qsa_force_dense(&mut self, v: bool) {
+        for q in self.qsa.iter_mut().flatten() {
+            q.force_dense = v;
+        }
+    }
+
+    /// Префилл с захватом DFlash-тапов: `tap_layers` — индексы слоёв, у
+    /// которых берётся `mixed` (вход attention после hyper-connection
+    /// микшера и PLE), [T, hidden] на каждый тап (как `next_layer_mix`
+    /// RadixArk: target_layer_ids + 1). Логиты — последней позиции.
+    pub fn forward_extract(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+    ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        let chunk = std::env::var("QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(2048usize);
+        self.forward_extract_chunked(model, b, ids, tap_layers, chunk)
+    }
+
+    /// То же с явным размером чанка (тесты: чанковый путь == цельный).
+    pub fn forward_extract_chunked(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+        chunk: usize,
+    ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        self.forward_chunked(model, b, ids, chunk.max(1), tap_layers)
+    }
+
+    fn forward_chunked(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        chunk: usize,
+        tap_layers: &[usize],
+    ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        if ids.is_empty() {
+            return Err(BackendError::Shape("forward: пустой ids".into()));
+        }
+        if let Some(&bad) = tap_layers.iter().find(|&&l| l >= model.layers.len()) {
+            return Err(BackendError::Shape(format!(
+                "forward_extract: слой {bad} >= {}",
+                model.layers.len()
+            )));
+        }
+        if tap_layers.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(BackendError::Shape(
+                "forward_extract: tap_layers должны строго возрастать".into(),
+            ));
+        }
+        let h = model.cfg.hidden;
+        let t_all = ids.len();
+        let mut extract: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
+        for _ in tap_layers {
+            extract.push(b.zeros(vec![t_all, h])?);
+        }
+        let mut last = Vec::new();
+        let mut start = 0usize;
+        while start < t_all {
+            let end = (start + chunk).min(t_all);
+            let t = end - start;
+            let (logits, taps) = self.forward_inner(
+                model,
+                b,
+                &ids[start..end],
+                end == t_all,
+                tap_layers,
+            )?;
+            for (li, tap) in taps.iter().enumerate() {
+                b.copy_range(tap, 0, &extract[li], start * h, t * h)?;
+            }
+            if end == t_all {
+                last = logits;
+            }
+            start = end;
+        }
+        Ok((last, extract))
+    }
+
+    fn forward_inner(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        want_logits: bool,
+        tap_layers: &[usize],
+    ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
         let t = ids.len();
         if t == 0 {
             return Err(BackendError::Shape("Qwen4Session::forward: пустой ввод".into()));
@@ -112,17 +238,10 @@ impl DevSession {
             };
         }
 
-        // ngram-id новых позиций (история — всё, что уже обработано)
-        let mut tokens_all = Vec::with_capacity(self.tokens.len() + t);
-        tokens_all.extend_from_slice(&self.tokens);
-        tokens_all.extend_from_slice(ids);
+        // ngram-id только новых позиций (хвост истории + ids; без пересчёта
+        // всей последовательности — чанковый префилл).
         let nheads = model.ngram.ngram_heads;
-        let nids: Vec<u32> = if t == 1 {
-            model.ngram.ids_last(&tokens_all)
-        } else {
-            let all = model.ngram.ids(&tokens_all);
-            all[pos0 * nheads..pos0 * nheads + t * nheads].to_vec()
-        };
+        let nids: Vec<u32> = model.ngram.ids_append(&self.tokens, ids);
 
         // эмбеддинг токенов → потоки [t, hc·h]
         let emb = {
@@ -158,6 +277,13 @@ impl DevSession {
                 b.scale(&e, &mut e2, *scale)?;
                 e2
             }
+            DevPleTable::HostMmap { .. } => {
+                let host = model
+                    .ple_table
+                    .gather_emb(&model.ngram, &nids)?
+                    .expect("HostMmap gather");
+                b.from_cpu_f32(&host, vec![t * nheads, hd])?
+            }
         };
         let ple_emb = ple_emb.view(vec![t, ple_dim]);
 
@@ -168,6 +294,8 @@ impl DevSession {
         }
 
         let mut x = x;
+        let mut tap_next = 0usize;
+        let mut taps: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
         for (i, layer) in model.layers.iter().enumerate() {
             if let Some(ple) = layer.ple.as_ref() {
                 let ple_add = model.ple_forward_state(
@@ -188,11 +316,24 @@ impl DevSession {
                 stage!(1);
             }
             let (mixed, inj) = model.hc(b, &layer.attn_hc, &x, t, h, hc, eps)?;
+            if tap_next < tap_layers.len() && tap_layers[tap_next] == i {
+                taps.push(mixed.clone());
+                tap_next += 1;
+            }
             stage!(2);
             let block = if let Some(g) = layer.gdn.as_ref() {
                 model.gdn_forward_state(b, g, &mixed, t, h, eps, self.gdn[i].as_mut())?
             } else if let Some(a) = layer.attn.as_ref() {
-                model.attn_forward_state(b, a, &mixed, t, h, eps, self.kv[i].as_mut())?
+                model.attn_forward_state(
+                    b,
+                    a,
+                    &mixed,
+                    t,
+                    h,
+                    eps,
+                    self.kv[i].as_mut(),
+                    self.qsa[i].as_mut(),
+                )?
             } else {
                 return Err(BackendError::Shape("слой без GDN и attention".into()));
             };
@@ -210,10 +351,15 @@ impl DevSession {
             x = model.inject(b, &x, &cls, &inj, t, h, hc)?;
             stage!(8);
         }
-        let (hidden, _) = model.hc(b, &model.final_hc, &x, t, h, hc, eps)?;
-        stage!(9);
-        let logits = model.logits_last(b, &hidden, t)?;
-        stage!(10);
+        let logits = if want_logits {
+            let (hidden, _) = model.hc(b, &model.final_hc, &x, t, h, hc, eps)?;
+            stage!(9);
+            let logits = model.logits_last(b, &hidden, t)?;
+            stage!(10);
+            logits
+        } else {
+            Vec::new()
+        };
         if prof {
             eprintln!(
                 "[prof t={t} pos={pos0}] emb {:.1} ple {:.1} hc_a {:.1} gdn {:.1} attn {:.1} inj_a {:.1} hc_m {:.1} moe {:.1} inj_m {:.1} final_hc {:.1} logits {:.1} мс",
@@ -222,9 +368,9 @@ impl DevSession {
                 p[10] * 1e3
             );
         }
-        self.tokens = tokens_all;
+        self.tokens.extend_from_slice(ids);
         self.pos += t;
-        Ok(logits)
+        Ok((logits, taps))
     }
 
     /// Жадная генерация `n` токенов после `ids` (eos — стоп).

@@ -1,0 +1,127 @@
+// Групповой prefill-GEMM MoE по банку ModelOpt NVFP4 (nvfp4_rg16):
+// для каждого эксперта e слоты slots[offs[e]..offs[e+1]) (slot = строка входа
+///выхода; входная строка = slot/div: для gate/up div=top_k → токен slot/top_k,
+// для down div=1 → свой слот-вход). Тайл 64 слотов × 64 выхода, BK=32;
+// веса эксперта читаются один раз на тайл слотов (вместо раза на токен).
+#define MOG_BM 64
+#define MOG_BN 64
+#define MOG_BK 32
+
+extern "C" __global__ void moe_grouped_gemm_nvfp4_rg16_f32(
+    const float* __restrict__ a,          // [m_in, k]
+    const unsigned char* __restrict__ w,  // bank [E, rows, row_bytes]
+    const float* __restrict__ gs,         // [E] per-expert global scales
+    const float* __restrict__ offs_f,     // [E+1] целые как f32
+    const float* __restrict__ slots_f,    // [total] id слотов по группам
+    float* __restrict__ c,                // [total, rows]
+    int e_count, int rows, int k, int row_bytes, int div, int max_tiles)
+{
+    const int e = blockIdx.y;
+    if (e >= e_count) return;
+    const int n0 = blockIdx.x * MOG_BN;
+    const int m_tile = blockIdx.z;
+    const int start = (int)offs_f[e];
+    const int end = (int)offs_f[e + 1];
+    const int n_e = end - start;
+    const int m0 = m_tile * MOG_BM;
+    if (m0 >= n_e) return;
+    const int nvalid = (n_e - m0 < MOG_BM) ? (n_e - m0) : MOG_BM;
+    // Шаг по k первый: [BK][BM/BN] — потоки читают Ws[kk][tx+16j] соседними
+    // банками (без 16-сторонних конфликтов старой [row][kk] раскладки).
+    __shared__ float As[MOG_BK][MOG_BM];
+    __shared__ float Ws[MOG_BK][MOG_BN];
+    const int tx = threadIdx.x & 15;
+    const int ty = threadIdx.x >> 4;
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    const float g = gs[e];
+    for (int k0 = 0; k0 < k; k0 += MOG_BK) {
+        for (int idx = threadIdx.x; idx < MOG_BM * MOG_BK; idx += blockDim.x) {
+            const int r = idx / MOG_BK;
+            const int j = idx - r * MOG_BK;
+            float v = 0.0f;
+            if (r < nvalid) {
+                const int slot = (int)__ldg(slots_f + start + m0 + r);
+                const int src_row = slot / div;
+                v = __ldg(a + (size_t)src_row * k + k0 + j);
+            }
+            As[j][r] = v;
+        }
+        for (int idx = threadIdx.x; idx < MOG_BN * 2; idx += blockDim.x) {
+            const int r = idx >> 1;
+            const int blk = idx & 1;
+            const int gn = n0 + r;
+            if (gn < rows) {
+                const unsigned char* base =
+                    w + ((size_t)e * rows + gn) * (size_t)row_bytes;
+                const unsigned char* sp = base + (size_t)(k >> 1);
+                const int b = (k0 >> 4) + blk;
+                const unsigned char* wp = base + 8 * b;
+                const unsigned int wlo =
+                    __ldg(reinterpret_cast<const unsigned int*>(wp));
+                const unsigned int whi =
+                    __ldg(reinterpret_cast<const unsigned int*>(wp + 4));
+                const unsigned long long w8 =
+                    (unsigned long long)wlo | ((unsigned long long)whi << 32);
+                const float s = fp8_e4m3_to_f32((unsigned int)sp[b]) * g;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const unsigned int byte = (unsigned int)(w8 >> (8 * j));
+                    Ws[blk * 16 + 2 * j][r] = e2m1_to_f32(byte & 0xF) * s;
+                    Ws[blk * 16 + 2 * j + 1][r] = e2m1_to_f32(byte >> 4) * s;
+                }
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) Ws[blk * 16 + j][r] = 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < MOG_BK; ++kk) {
+            float av[4], bv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) av[i] = As[kk][ty + i * 16];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) bv[j] = Ws[kk][tx + j * 16];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += av[i] * bv[j];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = ty + i * 16;
+        if (r >= nvalid) continue;
+        const int slot = (int)slots_f[start + m0 + r];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int gn = n0 + tx + j * 16;
+            if (gn < rows) c[(size_t)slot * rows + gn] = acc[i][j];
+        }
+    }
+}
+
+// Взвешенная сумма слотов экспертов обратно в строки токенов:
+// out[tok, col] = Σ_k wts[tok, k] · y[(tok·top_k + k), col].
+extern "C" __global__ void moe_slots_combine_f32(
+    const float* __restrict__ y,
+    const float* __restrict__ wts,
+    float* __restrict__ out,
+    int t, int top_k, int h)
+{
+    const size_t total = (size_t)t * h;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int tok = (int)(idx / h);
+    const int col = (int)(idx - (size_t)tok * h);
+    const float* yb = y + (size_t)tok * top_k * h;
+    const float* wb = wts + (size_t)tok * top_k;
+    float s = 0.0f;
+    for (int k = 0; k < top_k; ++k) s += wb[k] * yb[(size_t)k * h + col];
+    out[idx] = s;
+}

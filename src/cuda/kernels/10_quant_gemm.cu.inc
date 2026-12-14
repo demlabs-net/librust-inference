@@ -532,18 +532,18 @@ extern "C" __global__ void gemm_halfw_tiled_##ASUF##_##BSUF(                  \
     const AT* __restrict__ A,          /* (m, k) row-major activations */     \
     const BT* __restrict__ B,          /* kb-major (kb·n + col)·32 halves */  \
     float* __restrict__ Cpart,         /* (S·m, n) — grid.z k-slices */        \
-    int m, int k, int n)                                                      \
+    int m, int k, int n, int slices)                                           \
 {                                                                             \
     const int BM = 32;                                                        \
     const int BN = 256;                                                       \
     const int BP = BN + 1;                                                    \
-    __shared__ BT Bs[32 * BP];          /* T[j][col] — padded transpose */    \
-    __shared__ AT As[BM * 33];          /* A-tile: 32 rows × 32 cols + pad */ \
+    __shared__ float Bs[32 * BP];       /* T[j][col] — padded transpose */    \
+    __shared__ float As[BM * 33];       /* A-tile: 32 rows × 32 cols + pad */ \
     int tid = threadIdx.x;                                                    \
     int col0 = blockIdx.x * BN;                                               \
     int r0 = blockIdx.y * BM;                                                 \
     int nsup = k >> 5;                                                        \
-    int nkz = (nsup + 15) >> 4;     /* k-split: grid.z=16 multiplies grid */  \
+    int nkz = (nsup + slices - 1) / slices; /* adaptive k-split (grid.z) */   \
     int kb0 = blockIdx.z * nkz;                                               \
     if (kb0 >= nsup) return;                                                  \
     int kb1 = nsup < kb0 + nkz ? nsup : kb0 + nkz;                            \
@@ -559,18 +559,18 @@ extern "C" __global__ void gemm_halfw_tiled_##ASUF##_##BSUF(                  \
                 const BT* bh = (const BT*)&ub;                                \
                 _Pragma("unroll")                                             \
                 for (int i = 0; i < 8; ++i) {                                 \
-                    Bs[(v * 8 + i) * BP + tid] = bh[i];                       \
+                    Bs[(v * 8 + i) * BP + tid] = (float)bh[i];                \
                 }                                                             \
             }                                                                 \
         } else {                                                              \
             _Pragma("unroll")                                                 \
-            for (int j = 0; j < 32; ++j) Bs[j * BP + tid] = (BT)0;            \
+            for (int j = 0; j < 32; ++j) Bs[j * BP + tid] = 0.0f;             \
         }                                                                     \
         for (int i = tid; i < BM * 32; i += 256) {                            \
             int rr = i >> 5;                                                  \
             int r = r0 + rr;                                                  \
             As[rr * 33 + (i & 31)] =                                          \
-                r < m ? A[(size_t)r * k + kb * 32 + (i & 31)] : (AT)0;        \
+                r < m ? (float)A[(size_t)r * k + kb * 32 + (i & 31)] : 0.0f;   \
         }                                                                     \
         __syncthreads();                                                      \
         if (col0 + tid < n) {                                                 \
@@ -579,7 +579,7 @@ extern "C" __global__ void gemm_halfw_tiled_##ASUF##_##BSUF(                  \
                 float d = 0.0f;                                               \
                 _Pragma("unroll")                                             \
                 for (int j = 0; j < 32; ++j) {                                \
-                    d += (float)As[rr * 33 + j] * (float)Bs[j * BP + tid];    \
+                    d += As[rr * 33 + j] * Bs[j * BP + tid];                  \
                 }                                                             \
                 acc[rr] += d;                                                 \
             }                                                                 \

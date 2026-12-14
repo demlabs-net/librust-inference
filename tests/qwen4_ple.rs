@@ -103,6 +103,31 @@ fn ids_last_matches_full_ids_every_position() {
 }
 
 #[test]
+fn ids_append_matches_ids_for_splits() {
+    let (_doc, ng) = fixture();
+    let eos = ng.eos;
+    let seqs: Vec<Vec<u32>> = vec![
+        vec![3, 17, 41, 999, 5, 8],
+        vec![eos, 7, 11, eos, 2, 300, 4],
+        vec![9, eos, eos, 55, 66],
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        vec![400, 500, 600, eos, eos, eos, 777, eos],
+    ];
+    let mut checked = 0usize;
+    for toks in &seqs {
+        let full = ng.ids(toks);
+        for p in 0..=toks.len() {
+            let got = ng.ids_append(&toks[..p], &toks[p..]);
+            let want = &full[p * ng.ngram_heads..];
+            assert_eq!(got, want, "ids_append разошёлся на split={p} в {toks:?}");
+            checked += 1;
+        }
+    }
+    eprintln!("ids_append: {checked} разрезов совпали с ids()");
+    assert!(checked >= 20);
+}
+
+#[test]
 fn shard_layout_covers_table() {
     let (_doc, ng) = fixture();
     // 128 шардов по 1_250_028 строк из чекпойнта.

@@ -6,6 +6,21 @@
 macro_rules! cuda_backend_upload {
     () => {
 
+    /// Аллокация без возврата в пул (крупные/редкие чанки QSA: пул по точному
+    /// размеру накопил бы тысячи уникальных размеров при длинном декоде).
+    fn zeros_clean(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        let n: usize = shape.iter().product();
+        let slice = self
+            .stream
+            .alloc_zeros::<f32>(n)
+            .map_err(|e| BackendError::Kernel(format!("zeros_clean: {e}")))?;
+        let buf = Arc::new(CudaBuffer {
+            slice: Some(slice),
+            pool: None,
+        });
+        Ok(Tensor::from_cuda(buf, shape))
+    }
+
     fn zeros(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
         let mut s = self.take_pooled(n)?;
@@ -202,6 +217,95 @@ macro_rules! cuda_backend_upload {
             .clone_htod(data)
             .map_err(|e| BackendError::Kernel(format!("from_cpu_f8e4m3: {e}")))?;
         Ok(Tensor::from_cuda_packed(slice, 19, cols, shape))
+    }
+
+    /// Выделить packed-буфер без хост-данных (для пошаговой заливки PLE).
+    fn alloc_packed(
+        &self,
+        shape: Vec<usize>,
+        fmt: u32,
+        row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        if shape.is_empty() {
+            return Err(BackendError::Shape("alloc_packed: пустая форма".into()));
+        }
+        let cols: usize = shape[1..].iter().product();
+        let len = shape[0]
+            .checked_mul(row_bytes)
+            .ok_or_else(|| BackendError::Shape("alloc_packed: overflow".into()))?;
+        let _ = cols;
+        let slice = unsafe { self.stream.alloc::<u8>(len) }
+            .map_err(|e| BackendError::Kernel(format!("alloc_packed: {e}")))?;
+        Ok(Tensor::from_cuda_packed(slice, fmt, row_bytes, shape))
+    }
+
+    /// H2D-копия сырых байтов в packed-тензор по байтовому смещению.
+    fn copy_bytes_into(
+        &self,
+        dst: &Tensor,
+        byte_offset: usize,
+        data: &[u8],
+    ) -> Result<(), BackendError> {
+        let crate::backend::TensorInner::CudaPacked(p) = &dst.inner else {
+            return Err(BackendError::UnsupportedFormat(
+                "copy_bytes_into: тензор не CudaPacked".into(),
+            ));
+        };
+        if byte_offset + data.len() > p.data.len() {
+            return Err(BackendError::Shape(format!(
+                "copy_bytes_into: [{}..{}) за буфером {} Б",
+                byte_offset,
+                byte_offset + data.len(),
+                p.data.len()
+            )));
+        }
+        // Сырой H2D по указателю буфера (без &mut на CudaSlice).
+        use cudarc::driver::DevicePtr;
+        let (base, _sync) = p.data.device_ptr(&self.stream);
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                base + byte_offset as u64,
+                data,
+                self.stream.cu_stream(),
+            )
+        }
+        .map_err(map_err)?;
+        Ok(())
+    }
+
+    /// D2D-копия диапазона f32 (copy_into_f32 с CudaView-источником).
+    fn copy_range(
+        &self,
+        src: &Tensor,
+        src_off: usize,
+        dst: &Tensor,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        if src_off + n > src.numel() || dst_off + n > dst.numel() {
+            return Err(BackendError::Shape(format!(
+                "copy_range: [{src_off}..+{n}) / [{dst_off}..+{n}) вне {:?}/{:?}",
+                src.shape(),
+                dst.shape()
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        if n > i32::MAX as usize {
+            return Err(BackendError::Shape("copy_range: n > i32::MAX".into()));
+        }
+        let src_slice = src.as_cuda();
+        let view = src_slice.slice(src_off..src_off + n);
+        let f = self.function("copy_into_f32")?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let (off32, n32) = (dst_off as i32, n as i32);
+        let mut la = self.launcher(&f);
+        la.arg(&view);
+        la.arg(dst.as_cuda());
+        la.arg(&off32);
+        la.arg(&n32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
 
     fn from_quantized_rowmajor(

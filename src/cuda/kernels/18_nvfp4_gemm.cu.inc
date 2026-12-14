@@ -44,8 +44,13 @@ extern "C" __global__ void gemm_nvfp4_rg16_f32(
                 const unsigned char* base = w + (size_t)gn * row_bytes;
                 const unsigned char* sp = base + (size_t)(k >> 1);
                 const int b = (k0 >> 4) + blk;
+                const unsigned char* wp = base + 8 * b;
+                const unsigned int wlo =
+                    __ldg(reinterpret_cast<const unsigned int*>(wp));
+                const unsigned int whi =
+                    __ldg(reinterpret_cast<const unsigned int*>(wp + 4));
                 const unsigned long long w8 =
-                    *reinterpret_cast<const unsigned long long*>(base + 8 * b);
+                    (unsigned long long)wlo | ((unsigned long long)whi << 32);
                 const float s = fp8_e4m3_to_f32((unsigned int)sp[b]) * gs;
                 // 8 байт = 16 весов: байт j — элементы 2j (мл. ниббл) и 2j+1.
                 #pragma unroll

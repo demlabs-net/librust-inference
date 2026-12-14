@@ -15,7 +15,7 @@
 
 use crate::backend::{Backend, Tensor};
 use crate::error::BackendError;
-use crate::{qwen4::Qwen4Config, qwen4_ple::Qwen4Ngram};
+use crate::{qwen4::Qwen4Config, qwen4_ple::Qwen4Ngram, qwen4_qsa::DevQsaState};
 
 /// Гипер-связь на устройстве.
 pub struct DevHc {
@@ -74,7 +74,113 @@ pub struct DevAttn {
 /// Таблица PLE: малая фикстура — f32, реальная модель — FP8 E4M3 (+ skейл).
 pub enum DevPleTable {
     F32(Tensor),
+    /// Таблица целиком на устройстве (f8e4m3 + масштаб); для маленьких
+    /// моделей/тестов.
     Fp8 { table: Tensor, scale: f32 },
+    /// Большая PLE-таблица (20 ГиБ) остаётся в mmap NINFER-файла: строки
+    /// собираются на хосте по ngram-id (page-cache, вытесняемый; RAM не
+    /// занят 20 ГиБ — критично для co-run с vLLM на 121 ГиБ unified).
+    HostMmap {
+        shards: Vec<HostPleShard>,
+        head_dim: usize,
+        scale: f32,
+    },
+}
+
+pub struct HostPleShard {
+    pub map: std::sync::Arc<memmap2::Mmap>,
+    /// Сегменты объекта в файле (обычно один): (file_offset, len).
+    pub segments: Vec<(usize, usize)>,
+}
+
+impl DevPleTable {
+    /// Собрать PLE-эмбеддинги [len(ids), head_dim] f32 (с учётом scale).
+    /// F32/Fp8 — через device-gather, HostMmap — чтение строк из mmap.
+    pub fn gather_emb(
+        &self,
+        ngram: &Qwen4Ngram,
+        ids: &[u32],
+    ) -> Result<Option<Vec<f32>>, BackendError> {
+        let DevPleTable::HostMmap {
+            shards,
+            head_dim,
+            scale,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let hd = *head_dim;
+        let scale = *scale;
+        let decode = |ids: &[u32], out: &mut [f32]| -> Result<(), BackendError> {
+            for (i, &id) in ids.iter().enumerate() {
+                let (si, row) = ngram.locate(id);
+                let sh = shards.get(si).ok_or_else(|| {
+                    BackendError::Shape(format!("PLE: шард {si} вне {} шардов", shards.len()))
+                })?;
+                let mut byte_off = row * hd as u64;
+                let dst = i * hd;
+                let mut copied = 0usize;
+                while copied < hd {
+                    let mut rem = byte_off;
+                    let mut seg = None;
+                    for &(off, len) in &sh.segments {
+                        if rem < len as u64 {
+                            seg = Some((off + rem as usize, len - rem as usize));
+                            break;
+                        }
+                        rem -= len as u64;
+                    }
+                    let Some((start, avail)) = seg else {
+                        return Err(BackendError::Shape(format!(
+                            "PLE: строка {row} вне шарда {si} (offset {byte_off})"
+                        )));
+                    };
+                    let take = (hd - copied).min(avail);
+                    let bytes = &sh.map[start..start + take];
+                    for j in 0..take {
+                        out[dst + copied + j] = crate::weights_map::e4m3_to_f32(bytes[j]) * scale;
+                    }
+                    copied += take;
+                    byte_off += take as u64;
+                }
+            }
+            Ok(())
+        };
+        let total = ids.len() * hd;
+        // Префилл собирает десятки тысяч случайных строк из 20 ГиБ файла:
+        // один поток упирается в последовательные page-major-fault'ы (~3 с
+        // на 2100 токенов), потоки параллелят подкачку страниц.
+        let nthreads = if ids.len() >= 512 {
+            (ids.len() / 256).clamp(2, 16)
+        } else if ids.len() >= 2 {
+            ids.len().min(8)
+        } else {
+            1
+        };
+        if nthreads <= 1 {
+            let mut out = vec![0.0f32; total];
+            decode(ids, &mut out)?;
+            return Ok(Some(out));
+        }
+        let per = ids.len().div_ceil(nthreads);
+        let mut out = vec![0.0f32; total];
+        let mut err: Option<BackendError> = None;
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for (ic, oc) in ids.chunks(per).zip(out.chunks_mut(per * hd)) {
+                handles.push(sc.spawn(move || decode(ic, oc)));
+            }
+            for h in handles {
+                if let Err(e) = h.join().expect("PLE gather thread") {
+                    err = Some(e);
+                }
+            }
+        });
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(Some(out))
+    }
 }
 
 /// Эксперты MoE: малая фикстура — f32-матрицы на эксперта, реальная
@@ -133,9 +239,9 @@ pub struct DevGdnState {
 }
 
 /// Состояние PLE-conv: кольцо последних `pad = (k−1)·dil` строк normed
-/// (на хосте, [pad, hc·h] f32) — для t=1 декода и продолжения префилла.
+/// на устройстве ([pad, hc·h] f32) — conv и его история не уходят на хост.
 pub struct DevPleState {
-    pub ring: Vec<f32>,
+    pub ring: Tensor,
 }
 
 fn gemm_nt(b: &dyn Backend, x: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), BackendError> {
@@ -196,6 +302,13 @@ impl DevModel {
                 let mut e2 = b.zeros(vec![t * nheads, hd])?;
                 b.scale(&e, &mut e2, *scale)?;
                 e2
+            }
+            DevPleTable::HostMmap { .. } => {
+                let host = self
+                    .ple_table
+                    .gather_emb(&self.ngram, &ngram_ids)?
+                    .expect("HostMmap gather");
+                b.from_cpu_f32(&host, vec![t * nheads, hd])?
             }
         };
         // [t*nheads, hd] тот же буфер, но опы ниже ждут ФОРМУ [t, ple_dim]
@@ -386,48 +499,35 @@ impl DevModel {
         let pad = (k - 1) * dil;
         // conv1d_groups ждёт TIME-MAJOR [B, T, C]: слева pad строк истории
         // (кольцо предыдущих normed-строк; на старте — нули).
-        let nv = b.to_cpu_f32(&normed)?;
-        let ring: Vec<f32> = match st.as_ref() {
-            Some(s) => s.ring.clone(),
-            None => vec![0.0f32; pad * width],
-        };
-        let mut buf = vec![0.0f32; (t + pad) * width];
-        buf[..pad * width].copy_from_slice(&ring[..pad * width]);
-        buf[pad * width..].copy_from_slice(&nv);
-        let conv_in = b.from_cpu_f32(&buf, vec![1, t + pad, width])?;
+        // Весь conv на устройстве: история (ring) и новые normed-строки
+        // копируются в conv_in без D2H/H2D (префилл 2100 раньше гонял
+        // ~400 МБ host-кругов на слой).
+        let pad_rows = pad * width;
+        let mut conv_in = b.zeros(vec![1, t + pad, width])?;
+        if let Some(s) = st.as_deref() {
+            b.copy_range(&s.ring, 0, &conv_in, 0, pad_rows)?;
+        }
+        b.copy_range(&normed, 0, &conv_in, pad_rows, t * width)?;
         if let Some(s) = st.as_deref_mut() {
             if t >= pad {
-                s.ring.copy_from_slice(&nv[(t - pad) * width..]);
+                b.copy_range(&normed, (t - pad) * width, &s.ring, 0, pad_rows)?;
             } else {
-                s.ring.copy_within(t * width.., 0);
-                s.ring[(pad - t) * width..].copy_from_slice(&nv);
+                let mut nr = b.zeros(vec![pad, width])?;
+                let keep = (pad - t) * width;
+                if keep > 0 {
+                    b.copy_range(&s.ring, t * width, &nr, 0, keep)?;
+                }
+                b.copy_range(&normed, 0, &nr, keep, t * width)?;
+                s.ring = nr;
             }
         }
         let mut conv_out = b.zeros(vec![1, t, width])?;
         b.conv1d_groups(&conv_in, &w.conv, None, 1, 0, 0, dil, width, &mut conv_out)?;
         let mut conv_s = b.zeros(vec![1, t, width])?;
-        {
-            let cv = b.to_cpu_f32(&conv_out)?;
-            let mut buf = vec![0.0f32; cv.len()];
-            for i in 0..cv.len() {
-                let v = cv[i];
-                buf[i] = v / (1.0 + (-v).exp());
-            }
-            conv_s = b.from_cpu_f32(&buf, vec![1, t, width])?;
-        }
-        // out = gated + silu(conv) (conv в [1,width,t] → [t,width])
+        b.silu(&conv_out, &mut conv_s)?;
+        let conv_flat = conv_s.view_offset(vec![t, width], 0);
         let mut out = b.zeros(vec![t, width])?;
-        {
-            let gv = b.to_cpu_f32(&gated)?;
-            let cv = b.to_cpu_f32(&conv_s)?;
-            let mut buf = vec![0.0f32; t * width];
-            for r in 0..t {
-                for c in 0..width {
-                    buf[r * width + c] = gv[r * width + c] + cv[r * width + c];
-                }
-            }
-            out = b.from_cpu_f32(&buf, vec![t, width])?;
-        }
+        b.add(&gated, &conv_flat, &mut out)?;
         Ok(out)
     }
 
@@ -556,7 +656,7 @@ impl DevModel {
         h: usize,
         eps: f32,
     ) -> Result<Tensor, BackendError> {
-        self.attn_forward_state(b, w, x, t, h, eps, None)
+        self.attn_forward_state(b, w, x, t, h, eps, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -569,6 +669,7 @@ impl DevModel {
         h: usize,
         eps: f32,
         kv: Option<&mut crate::nn::KvCache>,
+        qsa: Option<&mut DevQsaState>,
     ) -> Result<Tensor, BackendError> {
         let nh = w.n_heads;
         let hd = w.hd;
@@ -639,46 +740,151 @@ impl DevModel {
         b.rope_head(&kn3, &ct, &st, &kr3, w.n_kv, rot)?;
         let kn = kr;
         if let Some(cache) = kv {
-            // QSA: для короткого контекста (visible ≤ (budget/ratio+1)·ratio−1)
-            // все блоки попадают в top-k → маска чисто каузальная.
             let block_topk = self.cfg.idx_budget / self.cfg.idx_ratio;
             let causal_limit = (block_topk + 1) * self.cfg.idx_ratio - 1;
             let tkv = kindex + t;
-            if tkv > causal_limit {
+            let mut qsa = qsa;
+            // Индексная проекция + пул QSA обновляется на любой длине (блоки
+            // копятся для будущих длинных шагов/декода).
+            let mut idx_opt: Option<Tensor> = None;
+            if let Some(qs) = qsa.as_deref_mut() {
+                let mut idx = b.zeros(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
+                gemm_nt(b, x, &w.idx_qk, &mut idx)?;
+                let mut ik = b.zeros(vec![t, w.idx_dim])?;
+                b.slice_last(&idx, &mut ik, w.idx_heads * w.idx_dim)?;
+                qs.update_pooled(
+                    b,
+                    &self.cfg,
+                    &ik,
+                    kindex,
+                    t,
+                    &w.idx_k_ln,
+                    w.idx_dim,
+                    hd,
+                    w.partial,
+                    w.theta,
+                )?;
+                idx_opt = Some(idx);
+            }
+            let force_sparse = qsa.as_deref().is_some_and(|q| q.force_sparse);
+            let force_dense = qsa.as_deref().is_some_and(|q| q.force_dense);
+            let sparse_mode = (tkv > causal_limit || force_sparse) && !force_dense;
+            if sparse_mode && qsa.is_none() {
                 return Err(BackendError::UnsupportedFormat(format!(
-                    "QSA sparse-маска для visible={tkv} > {causal_limit} не реализована (M2.cuda)"
+                    "QSA sparse: visible={tkv} > {causal_limit}, состояния индексера нет"
                 )));
             }
             // k/v — в кэш (f32→f16 на записи), attn читает весь префикс
             let k3 = kn.view(vec![1, t, w.n_kv * hd]);
             let v3 = vv.view(vec![1, t, w.n_kv * hd]);
             cache.update(b, &k3, &v3)?;
-            let q3 = qn.view(vec![1, t, nh * hd]);
-            let mask_t = if t > 1 {
-                let mut buf = vec![0.0f32; t * tkv];
-                for i in 0..t {
-                    for j in 0..tkv {
-                        if j > kindex + i {
-                            buf[i * tkv + j] = -1e9;
+            let o2: Tensor = if sparse_mode {
+                let qs = qsa.as_deref().unwrap();
+                let idx = idx_opt.expect("idx в sparse-режиме");
+                let ratio = self.cfg.idx_ratio;
+                let idx_dim = w.idx_dim;
+                // q индексера: норма по головам + RoPE абсолютных позиций
+                let mut iq = b.zeros(vec![t, w.idx_heads * idx_dim])?;
+                b.slice_last(&idx, &mut iq, 0)?;
+                let iq_ln_owned;
+                let iq_ln: &Tensor = if w.idx_q_ln.numel() == w.idx_heads * idx_dim {
+                    &w.idx_q_ln
+                } else {
+                    let v = b.to_cpu_f32(&w.idx_q_ln)?;
+                    let mut full = vec![0.0f32; w.idx_heads * idx_dim];
+                    for hh in 0..w.idx_heads {
+                        full[hh * idx_dim..(hh + 1) * idx_dim].copy_from_slice(&v);
+                    }
+                    iq_ln_owned = b.from_cpu_f32(&full, vec![w.idx_heads * idx_dim])?;
+                    &iq_ln_owned
+                };
+                let mut iqn = b.zeros(vec![t, w.idx_heads * idx_dim])?;
+                norm_grouped(b, &iq, iq_ln, &mut iqn, idx_dim, eps, true)?;
+                let iqn3 = iqn.view_restricted(vec![1, t, w.idx_heads * idx_dim]);
+                let mut iqr = b.zeros(vec![t, w.idx_heads * idx_dim])?;
+                let iqr3 = iqr.view_restricted(vec![1, t, w.idx_heads * idx_dim]);
+                b.rope_head(&iqn3, &ct, &st, &iqr3, w.idx_heads, rot)?;
+                let q_idx = iqr;
+                // выбор блоков и разреженное внимание по чанкам запросов
+                let mut out_sp = b.zeros(vec![t, nh * hd])?;
+                let chunk = 256usize.min(t.max(1));
+                let qw = w.idx_heads * idx_dim;
+                let nb_total = qs.nblocks;
+                for c0 in (0..t).step_by(chunk) {
+                    let c1 = (c0 + chunk).min(t);
+                    let c = c1 - c0;
+                    let pos0_abs = kindex + c0;
+                    let nb_use = ((pos0_abs + c) / ratio).min(nb_total);
+                    let q_chunk_owned;
+                    let q_chunk: &Tensor = if c0 == 0 && c == t {
+                        &q_idx
+                    } else {
+                        q_chunk_owned = b.zeros(vec![c, qw])?;
+                        b.copy_range(&q_idx, c0 * qw, &q_chunk_owned, 0, c * qw)?;
+                        &q_chunk_owned
+                    };
+                    let sel = b.zeros(vec![c, block_topk])?;
+                    if nb_use > 0 {
+                        let pooled_use = qs.pooled.view_restricted(vec![nb_use, idx_dim]);
+                        // Выровненный шаг строк пула, чтобы размер буфера
+                        // брался из пула и не аллоцировался на каждый токен.
+                        let nb_alloc = nb_use.div_ceil(256) * 256;
+                        let scores = b.zeros(vec![c, nb_alloc])?;
+                        b.qsa_scores(
+                            q_chunk,
+                            &pooled_use,
+                            &scores,
+                            nb_use,
+                            w.idx_heads,
+                            idx_dim,
+                            1.0 / (idx_dim as f32).sqrt(),
+                        )?;
+                        b.qsa_select(&scores, nb_use, &sel, pos0_abs, ratio, block_topk)?;
+                    }
+                    b.qsa_attn(
+                        &qn,
+                        cache.k_ref(),
+                        cache.v_ref(),
+                        &sel,
+                        &mut out_sp,
+                        c0,
+                        pos0_abs,
+                        ratio,
+                        block_topk,
+                        nh,
+                        w.n_kv,
+                        hd,
+                    )?;
+                }
+                out_sp
+            } else {
+                let q3 = qn.view(vec![1, t, nh * hd]);
+                let mask_t = if t > 1 {
+                    let mut buf = vec![0.0f32; t * tkv];
+                    for i in 0..t {
+                        for j in 0..tkv {
+                            if j > kindex + i {
+                                buf[i * tkv + j] = -1e9;
+                            }
                         }
                     }
-                }
-                Some(b.from_cpu_f32(&buf, vec![t, tkv])?)
-            } else {
-                None
+                    Some(b.from_cpu_f32(&buf, vec![t, tkv])?)
+                } else {
+                    None
+                };
+                let mut o = b.zeros(vec![1, t, nh * hd])?;
+                b.attn_ar(
+                    &q3,
+                    &cache.view(),
+                    &cache.view_v(),
+                    mask_t.as_ref(),
+                    &mut o,
+                    nh,
+                    w.n_kv,
+                    hd,
+                )?;
+                o.view(vec![t, nh * hd])
             };
-            let mut o = b.zeros(vec![1, t, nh * hd])?;
-            b.attn_ar(
-                &q3,
-                &cache.view(),
-                &cache.view_v(),
-                mask_t.as_ref(),
-                &mut o,
-                nh,
-                w.n_kv,
-                hd,
-            )?;
-            let o2 = o.view(vec![t, nh * hd]);
             let mut sig = b.zeros(vec![t, nh * hd])?;
             b.sigmoid(&gate, &mut sig)?;
             let mut gated = b.zeros(vec![t, nh * hd])?;
@@ -908,39 +1114,97 @@ impl DevModel {
                 up_gs,
                 down_gs,
             } => {
-                // Роутер на устройстве (ids/weights f32 [t, top]) и слот-ядра:
-                // нет host-синхронизаций на слой, silu — поэкспертно.
+                // Роутер на устройстве (ids/weights f32 [t, top]).
                 let mut ids = b.zeros(vec![t, w.top_k])?;
                 let mut wts = b.zeros(vec![t, w.top_k])?;
                 b.moe_route(&logits, &ids, &wts, w.top_k, true, 1.0)?;
-                for r in 0..t {
-                    let xr = b.row_view(x, t, h, r)?; // [1,1,h]
-                    let ids_r = b.row_view(&ids, t, w.top_k, r)?;
-                    let mut gate_y = b.zeros(vec![w.top_k, inter])?;
-                    b.moe_experts_mv_nvfp4_slots(
-                        &xr, gate, &ids_r, gate_gs, &mut gate_y, inter, w.top_k,
+                if t * w.top_k >= e_count * 16 {
+                    // Prefill: группируем слоты по экспертам и гоняем
+                    // тайловый GEMM — веса эксперта читаются раз на тайл
+                    // слотов, а не на каждый токен (прежний путь читал
+                    // ~14 МБ/токен → 1.2 ТБ на 2100 токенов).
+                    let ids_v = b.to_cpu_f32(&ids)?;
+                    let total = t * w.top_k;
+                    let mut counts = vec![0usize; e_count];
+                    for &id in &ids_v {
+                        let e = id as usize;
+                        if e >= e_count {
+                            return Err(BackendError::Shape(format!(
+                                "moe: id эксперта {e} >= {e_count}"
+                            )));
+                        }
+                        counts[e] += 1;
+                    }
+                    let mut offs_f = vec![0.0f32; e_count + 1];
+                    let mut acc = 0usize;
+                    for e in 0..e_count {
+                        offs_f[e] = acc as f32;
+                        acc += counts[e];
+                    }
+                    offs_f[e_count] = acc as f32;
+                    let mut cur: Vec<usize> =
+                        offs_f[..e_count].iter().map(|&v| v as usize).collect();
+                    let mut slots_f = vec![0.0f32; total];
+                    for (slot, &id) in ids_v.iter().enumerate() {
+                        let e = id as usize;
+                        slots_f[cur[e]] = slot as f32;
+                        cur[e] += 1;
+                    }
+                    let max_n = counts.iter().copied().max().unwrap_or(0);
+                    let max_tiles = max_n.div_ceil(64).max(1);
+                    let offs_t = b.from_cpu_f32(&offs_f, vec![e_count + 1])?;
+                    let slots_t = b.from_cpu_f32(&slots_f, vec![total])?;
+                    let mut gate_y = b.zeros(vec![total, inter])?;
+                    b.moe_grouped_gemm_nvfp4(
+                        x, gate, gate_gs, &offs_t, &slots_t, &gate_y, e_count, inter,
+                        w.top_k, max_tiles,
                     )?;
-                    let mut up_y = b.zeros(vec![w.top_k, inter])?;
-                    b.moe_experts_mv_nvfp4_slots(
-                        &xr, up, &ids_r, up_gs, &mut up_y, inter, w.top_k,
+                    let mut up_y = b.zeros(vec![total, inter])?;
+                    b.moe_grouped_gemm_nvfp4(
+                        x, up, up_gs, &offs_t, &slots_t, &up_y, e_count, inter,
+                        w.top_k, max_tiles,
                     )?;
-                    let mut sg = b.zeros(vec![w.top_k, inter])?;
+                    let mut sg = b.zeros(vec![total, inter])?;
                     b.silu(&gate_y, &mut sg)?;
-                    let mut act = b.zeros(vec![w.top_k, inter])?;
+                    let mut act = b.zeros(vec![total, inter])?;
                     b.mul(&sg, &up_y, &mut act)?;
-                    let mut down_y = b.zeros(vec![w.top_k, h])?;
-                    b.moe_experts_mv_nvfp4_slots_multi(
-                        &act, down, &ids_r, down_gs, &mut down_y, h, w.top_k,
+                    let mut down_y = b.zeros(vec![total, h])?;
+                    b.moe_grouped_gemm_nvfp4(
+                        &act, down, down_gs, &offs_t, &slots_t, &down_y, e_count, h, 1,
+                        max_tiles,
                     )?;
-                    let wts_r = b.row_view(&wts, t, w.top_k, r)?;
-                    let acc = b.inkling_moe_acc(
-                        &down_y,
-                        &wts_r.view(vec![1, w.top_k]),
-                        1,
-                        w.top_k,
-                        h,
-                    )?;
-                    b.row_write(&routed, &acc.view(vec![1, 1, h]), r)?;
+                    let routed_v = routed.view_restricted(vec![t, h]);
+                    b.moe_slots_combine(&down_y, &wts, &routed_v, t, w.top_k, h)?;
+                } else {
+                    for r in 0..t {
+                        let xr = b.row_view(x, t, h, r)?; // [1,1,h]
+                        let ids_r = b.row_view(&ids, t, w.top_k, r)?;
+                        let mut gate_y = b.zeros(vec![w.top_k, inter])?;
+                        b.moe_experts_mv_nvfp4_slots(
+                            &xr, gate, &ids_r, gate_gs, &mut gate_y, inter, w.top_k,
+                        )?;
+                        let mut up_y = b.zeros(vec![w.top_k, inter])?;
+                        b.moe_experts_mv_nvfp4_slots(
+                            &xr, up, &ids_r, up_gs, &mut up_y, inter, w.top_k,
+                        )?;
+                        let mut sg = b.zeros(vec![w.top_k, inter])?;
+                        b.silu(&gate_y, &mut sg)?;
+                        let mut act = b.zeros(vec![w.top_k, inter])?;
+                        b.mul(&sg, &up_y, &mut act)?;
+                        let mut down_y = b.zeros(vec![w.top_k, h])?;
+                        b.moe_experts_mv_nvfp4_slots_multi(
+                            &act, down, &ids_r, down_gs, &mut down_y, h, w.top_k,
+                        )?;
+                        let wts_r = b.row_view(&wts, t, w.top_k, r)?;
+                        let acc = b.inkling_moe_acc(
+                            &down_y,
+                            &wts_r.view(vec![1, w.top_k]),
+                            1,
+                            w.top_k,
+                            h,
+                        )?;
+                        b.row_write(&routed, &acc.view(vec![1, 1, h]), r)?;
+                    }
                 }
             }
         }

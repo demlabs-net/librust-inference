@@ -79,12 +79,17 @@ fn greedy_short_cases_match_oracle() {
             .iter()
             .find(|c| c["id"].as_str() == Some(*cid))
             .unwrap_or_else(|| panic!("нет кейса {cid}"));
-        let ids: Vec<u32> = case["prompt_token_ids"]
+        let mut ids: Vec<u32> = case["prompt_token_ids"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_u64().unwrap() as u32)
             .collect();
+        if let Ok(ns) = std::env::var("QWEN4_PROMPT_TRUNC") {
+            if let Ok(n) = ns.parse::<usize>() {
+                ids.truncate(n);
+            }
+        }
         let want_tokens: Vec<String> = case["tokens"]
             .as_array()
             .unwrap()

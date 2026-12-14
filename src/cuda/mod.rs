@@ -110,7 +110,7 @@ impl Drop for CudaBuffer {
     fn drop(&mut self) {
         if let (Some(s), Some(pool)) = (self.slice.take(), &self.pool) {
             let mut pool = lock_poison_resilient(pool);
-            let bucket = pool.entry(s.len()).or_default();
+            let key = s.len();
             // Cap the pool per bucket AND by byte size: without the byte
             // cap, grown KV buffers (~16 MB+ per cache row) returned by
             // KvCache::shrink_to_init pile up in unique-size buckets and
@@ -131,15 +131,35 @@ impl Drop for CudaBuffer {
             // по-слотовую секцию пакетного шага.
             const SMALL_BYTES: usize = 64 * 1024;
             const MEDIUM_BYTES: usize = 2 * 1024 * 1024;
+            const BIG_BYTES: usize = 8 * 1024 * 1024;
+            // Prefill-активации Qwen4 (t=2100..8246) — десятки-сотни МиБ:
+            // без удержания в пуле каждый слой делает cudaMalloc+memset+free
+            // на каждый временный тензор (десятки секунд на префилл). Держим
+            // большие буферы до общего бюджета 2 ГиБ (рядом с vLLM на 121 ГиБ
+            // unified остаётся ~20 ГиБ; peek-активации в этот бюджет влезают).
+            const POOL_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
             let cap = if s.len() * 4 <= SMALL_BYTES {
                 256
             } else if s.len() * 4 <= MEDIUM_BYTES {
                 64
-            } else {
+            } else if s.len() * 4 <= BIG_BYTES {
                 8
+            } else {
+                4
             };
-            if bucket.len() < cap && s.len() * 4 <= MAX_POOL_BYTES {
-                bucket.push(s);
+            let bytes = key * 4;
+            let cur_len = pool.get(&key).map(|v| v.len()).unwrap_or(0);
+            let keep = cur_len < cap
+                && (bytes <= BIG_BYTES || {
+                    let total: usize = pool
+                        .values()
+                        .flat_map(|v| v.iter())
+                        .map(|x| x.len() * 4)
+                        .sum();
+                    total + bytes <= POOL_BUDGET_BYTES
+                });
+            if keep {
+                pool.entry(key).or_default().push(s);
             }
             // else: drop — the cudaMalloc'd memory is released.
         }

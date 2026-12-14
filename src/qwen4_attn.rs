@@ -48,6 +48,35 @@ pub fn rope_tables_at(
     (cos, sin)
 }
 
+/// Полуширинная таблица cos/sin `[n, half]` для позиций `pos0 + i·stride`
+/// (half = rotary/2). Нужна pooled-ключам QSA (позиции начал блоков с шагом
+/// ratio) и любым выборкам позиций.
+pub fn rope_half_table(
+    pos0: usize,
+    stride: usize,
+    n: usize,
+    head_dim: usize,
+    partial: f32,
+    theta: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let rotary = ((head_dim as f32) * partial) as usize;
+    let half = rotary / 2;
+    let inv_freq: Vec<f32> = (0..half)
+        .map(|i| ((theta) as f32).powf(-((2 * i) as f32) / rotary as f32))
+        .collect();
+    let mut cos = vec![0.0f32; n * half];
+    let mut sin = vec![0.0f32; n * half];
+    for r in 0..n {
+        let pos = pos0 + r * stride;
+        for j in 0..half {
+            let f = pos as f32 * inv_freq[j];
+            cos[r * half + j] = f.cos();
+            sin[r * half + j] = f.sin();
+        }
+    }
+    (cos, sin)
+}
+
 /// Частичный RoPE внутри головы длины `hd`: вращаются первые `rot = cos.len()`
 /// каналов (rotate_half, половинный стиль).
 pub fn rope_head(x: &mut [f32], cos: &[f32], sin: &[f32], hd: usize) {

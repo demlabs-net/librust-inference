@@ -383,6 +383,77 @@ extern "C" __global__ void gdn_norm_gated_f32(const float* __restrict__ x,
 }
 
 
+// Prefill-вариант gated delta rule: состояние головы [s, s] живёт в shared
+// памяти блока (16 строк × s) на всю последовательность t — глобальный трафик
+// состояния всего 2×s² на голову вместо O(t·s²). Блок = 16 строк состояния
+// одной головы, 128 потоков = 8 потоков на строку (каждый свой срез d с шагом
+// 8, суммы kv/o свёртываются shfl_xor внутри 8-полосной группы). Требует
+// s == vdim и s % 16 == 0.
+extern "C" __global__ void gdn_delta_rule_rpt_shared_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int t, int hk, int hv, int s)
+{
+    const int ROWS = 16;
+    const int h = blockIdx.x;
+    const int j0 = blockIdx.y * ROWS;
+    const int tid = threadIdx.x;
+    extern __shared__ float sh[];
+    float* sS = sh;                 // [ROWS, s]
+    float* qs = sS + ROWS * s;      // [s]
+    float* ks = qs + s;             // [s]
+    float* gs = ks + s;             // [1]
+    float* bs = gs + 1;             // [1]
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const float qscale = rsqrtf((float)s);
+    float* st_g = state + (size_t)h * s * s + (size_t)j0 * s;
+    for (int i = tid; i < ROWS * s; i += blockDim.x) sS[i] = st_g[i];
+    const int lane_in_row = tid & 7;
+    const int rlocal = tid >> 3;
+    if (rlocal >= ROWS) return;
+    float* Srow = sS + rlocal * s;
+    const int j = j0 + rlocal;
+    for (int tt = 0; tt < t; ++tt) {
+        for (int d = tid; d < s; d += blockDim.x) {
+            qs[d] = q[(size_t)(tt * hk + hq) * s + d] * qscale;
+            ks[d] = k[(size_t)(tt * hk + hq) * s + d];
+        }
+        if (tid == 0) {
+            gs[0] = g[tt * hv + h];
+            bs[0] = beta[tt * hv + h];
+        }
+        __syncthreads();
+        const float eg = expf(gs[0]);
+        const float b = bs[0];
+        float kv = 0.0f;
+        for (int d = lane_in_row; d < s; d += 8) kv += Srow[d] * ks[d];
+        kv *= eg;
+        kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 4);
+        const float vv = v[((size_t)tt * hv + h) * s + j];
+        const float delta = (vv - kv) * b;
+        float o = 0.0f;
+        for (int d = lane_in_row; d < s; d += 8) {
+            const float sv = Srow[d] * eg + delta * ks[d];
+            Srow[d] = sv;
+            o += sv * qs[d];
+        }
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        o += __shfl_xor_sync(0xffffffffu, o, 4);
+        if (lane_in_row == 0) out[((size_t)tt * hv + h) * s + j] = o;
+        __syncthreads();
+    }
+    for (int i = tid; i < ROWS * s; i += blockDim.x) st_g[i] = sS[i];
+}
+
 // Gated delta rule Qwen4 (repeat_interleave): v-голова h берёт q/k-голову
 // h / (hv/hk) — в отличие от ggml-ядра (h % hk) это НЕ одна и та же
 // перестановка при hv != hk, поэтому отдельное ядро. Состояние — транспонированное

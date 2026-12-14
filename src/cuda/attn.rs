@@ -726,6 +726,218 @@ macro_rules! cuda_backend_attn {
         ))
     }
 
+    /// Детерминированный top-k блоков QSA (radix-select порога).
+    fn qsa_scores(
+        &self,
+        q: &Tensor,
+        pooled: &Tensor,
+        scores: &Tensor,
+        nb: usize,
+        heads: usize,
+        idx_dim: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        let (rows, qw) = (q.shape()[0], q.shape()[1]);
+        let (prows, pdim) = (pooled.shape()[0], pooled.shape()[1]);
+        let (srows, sb) = (scores.shape()[0], scores.shape()[1]);
+        if rows != srows || qw != heads * idx_dim || pdim != idx_dim {
+            return Err(BackendError::Shape(format!(
+                "qsa_scores: q {:?}, pooled {:?}, scores {:?}, heads={heads}, idx_dim={idx_dim}",
+                q.shape(),
+                pooled.shape(),
+                scores.shape()
+            )));
+        }
+        if nb > prows || nb > sb || heads == 0 || idx_dim == 0 {
+            return Err(BackendError::Shape(format!(
+                "qsa_scores: nb={nb} > pooled {prows}/stride {sb}, heads={heads}, idx_dim={idx_dim}"
+            )));
+        }
+        if nb == 0 || rows == 0 {
+            return Ok(());
+        }
+        if rows > 65535 {
+            return Err(BackendError::Shape(format!(
+                "qsa_scores: rows={rows} > 65535 (grid.y)"
+            )));
+        }
+        let f = self.function("qsa_scores_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (nb.div_ceil(8) as u32, rows as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (nb32, sb32, h32, d32) = (nb as i32, sb as i32, heads as i32, idx_dim as i32);
+        let mut la = self.launcher(&f);
+        la.arg(q.as_cuda());
+        la.arg(pooled.as_cuda());
+        la.arg(scores.as_cuda());
+        la.arg(&nb32);
+        la.arg(&sb32);
+        la.arg(&h32);
+        la.arg(&d32);
+        la.arg(&scale);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    fn qsa_select(
+        &self,
+        scores: &Tensor,
+        nb: usize,
+        sel: &Tensor,
+        pos0_abs: usize,
+        ratio: usize,
+        topk: usize,
+    ) -> Result<(), BackendError> {
+        let (rows, sb) = (scores.shape()[0], scores.shape()[1]);
+        if sel.shape() != [rows, topk] {
+            return Err(BackendError::Shape(format!(
+                "qsa_select: sel {:?} не ({rows}, {topk})",
+                sel.shape()
+            )));
+        }
+        if ratio == 0 || topk == 0 || nb == 0 || nb > sb {
+            return Err(BackendError::Shape(format!(
+                "qsa_select: ratio={ratio}, topk={topk}, nb={nb}, stride={sb}"
+            )));
+        }
+        if rows > 65535 {
+            return Err(BackendError::Shape(format!(
+                "qsa_select: rows={rows} > 65535 (grid.x)"
+            )));
+        }
+        let f = self.function("qsa_select_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (nb32, sb32, pos32, r32, k32) =
+            (nb as i32, sb as i32, pos0_abs as i32, ratio as i32, topk as i32);
+        let mut la = self.launcher(&f);
+        la.arg(scores.as_cuda());
+        la.arg(sel.as_cuda());
+        la.arg(&nb32);
+        la.arg(&sb32);
+        la.arg(&pos32);
+        la.arg(&r32);
+        la.arg(&k32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    /// Разреженное внимание QSA по выбранным блокам KV-кэша (f32/f16).
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attn(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        sel: &Tensor,
+        out: &Tensor,
+        row0: usize,
+        pos0_abs: usize,
+        ratio: usize,
+        topk: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+    ) -> Result<(), BackendError> {
+        if nh == 0 || nkv == 0 || nh % nkv != 0 || hd == 0 || hd > 256 {
+            return Err(BackendError::Shape(format!(
+                "qsa_attn: геометрия nh={nh} nkv={nkv} hd={hd}"
+            )));
+        }
+        let rows = sel.shape()[0];
+        if sel.shape()[1] != topk {
+            return Err(BackendError::Shape(format!(
+                "qsa_attn: sel {:?} не (rows, {topk})",
+                sel.shape()
+            )));
+        }
+        let qdim = nh * hd;
+        let kvdim = nkv * hd;
+        if q.shape()[1] != qdim
+            || out.shape()[0] < row0 + rows
+            || out.shape()[1] != qdim
+            || k.shape()[2] != kvdim
+            || v.shape()[2] != kvdim
+        {
+            return Err(BackendError::Shape(format!(
+                "qsa_attn: формы q {:?} out {:?} k {:?} v {:?} (nh·hd={qdim}, nkv·hd={kvdim}, row0={row0}, rows={rows})",
+                q.shape(),
+                out.shape(),
+                k.shape(),
+                v.shape()
+            )));
+        }
+        // Блок на (строка, голова); внутри — wph варпов делят выбранные
+        // блоки и сводят онлайн-softmax через shared. Для декода (rows=1)
+        // wph=8: было 1 варп на блок — память/латентность не прятались
+        // (3.9 мс/слой); префилл получает 2 варпа на голову.
+        let wph = if rows <= 4 {
+            8usize
+        } else if rows * nh < 64 {
+            4usize
+        } else {
+            2usize
+        };
+        if nh > 65535 {
+            return Err(BackendError::Shape(format!(
+                "qsa_attn: grid_y={nh} > 65535"
+            )));
+        }
+        let sh_bytes = if wph > 1 {
+            ((wph * hd + 2 * wph) * 4) as u32
+        } else {
+            0
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, nh as u32, 1),
+            block_dim: ((32 * wph) as u32, 1, 1),
+            shared_mem_bytes: sh_bytes,
+        };
+        let (r0, p0, rat, tk, nh32, nkv32, hd32) = (
+            row0 as i32,
+            pos0_abs as i32,
+            ratio as i32,
+            topk as i32,
+            nh as i32,
+            nkv as i32,
+            hd as i32,
+        );
+        macro_rules! launch_qsa {
+            ($fname:literal, $k:expr, $v:expr) => {{
+                let f = self.function($fname)?;
+                let mut la = self.launcher(&f);
+                la.arg(q.as_cuda());
+                la.arg($k);
+                la.arg($v);
+                la.arg(sel.as_cuda());
+                la.arg(out.as_cuda());
+                la.arg(&r0);
+                la.arg(&p0);
+                la.arg(&rat);
+                la.arg(&tk);
+                la.arg(&nh32);
+                la.arg(&nkv32);
+                la.arg(&hd32);
+                unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+            }};
+        }
+        match (&k.inner, &v.inner) {
+            (crate::backend::TensorInner::Cuda(_), crate::backend::TensorInner::Cuda(_)) => {
+                launch_qsa!("qsa_sparse_attn_f32", k.as_cuda(), v.as_cuda())
+            }
+            (
+                crate::backend::TensorInner::CudaF16(_),
+                crate::backend::TensorInner::CudaF16(_),
+            ) => launch_qsa!("qsa_sparse_attn_f16", k.as_cuda_f16(), v.as_cuda_f16()),
+            _ => Err(BackendError::UnsupportedFormat(
+                "qsa_attn: KV должен быть f32 или f16 (одинаково у K и V)".into(),
+            )),
+        }
+    }
+
     fn kv_update(&self, dst: &Tensor, src: &Tensor, pos: usize) -> Result<(), BackendError> {
         let (b, tq, d) = (src.shape()[0], src.shape()[1], src.shape()[2]);
         // K44: the q8_0 KV format stores one f32 scale per 32-element

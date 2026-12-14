@@ -206,6 +206,61 @@ impl Qwen4Ngram {
         out
     }
 
+    /// ngram-ids для ПРОДОЛЖЕНИЯ: `ids` для новых `tokens`, но с учётом
+    /// только хвоста `history` длины `ngram_size-1` (длиннее контекст для
+    /// n-грамм не нужен; окно с паддингом EOS слева даёт те же правила сброса
+    /// по EOS, что и `ids`, но O(len(tokens)) без пересчёта всей истории —
+    /// нужно для чанкового префилла длинных контекстов).
+    pub fn ids_append(&self, history: &[u32], tokens: &[u32]) -> Vec<u32> {
+        let ctx = self.ngram_size - 1;
+        let take = history.len().min(ctx);
+        let mut hist = Vec::with_capacity(ctx + tokens.len());
+        hist.extend(std::iter::repeat_n(self.eos, ctx - take));
+        hist.extend_from_slice(&history[history.len() - take..]);
+        hist.extend_from_slice(tokens);
+        let hlen = hist.len();
+        let mut prev_eos = vec![usize::MAX; hlen];
+        let mut last = usize::MAX;
+        for (p, &tk) in hist.iter().enumerate() {
+            prev_eos[p] = last;
+            if tk == self.eos {
+                last = p;
+            }
+        }
+        let mut out = Vec::with_capacity(tokens.len() * self.ngram_heads);
+        let mut shifted = [0u32; 8];
+        for t in 0..tokens.len() {
+            let ht = ctx + t;
+            let seg_start = if prev_eos[ht] == usize::MAX {
+                0
+            } else {
+                prev_eos[ht] + 1
+            };
+            for s in 0..self.ngram_size {
+                shifted[s] = if ht - s >= seg_start {
+                    hist[ht - s]
+                } else {
+                    self.eos
+                };
+            }
+            for ngram in 2..=self.ngram_size {
+                let mut mixed: i64 = 0;
+                for s in 0..ngram {
+                    let term = (shifted[s] as i64).wrapping_mul(self.multipliers[s]);
+                    mixed = if s == 0 { term } else { mixed ^ term };
+                }
+                let start = (ngram - 2) * self.heads_per_ngram;
+                for h in 0..self.heads_per_ngram {
+                    let i = start + h;
+                    let m = self.vocab_sizes[i];
+                    let r = mixed.rem_euclid(m);
+                    out.push((r + self.offsets[i]) as u32);
+                }
+            }
+        }
+        out
+    }
+
     /// ngram-id только для ПОСЛЕДНЕЙ позиции `tokens` (декод): те же правила
     /// сброса по EOS, что и в `ids`, но O(ngram_size) вместо O(len).
     pub fn ids_last(&self, tokens: &[u32]) -> Vec<u32> {

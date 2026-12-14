@@ -482,13 +482,37 @@ macro_rules! cuda_backend_gdn {
         // (был to_cpu/from_cpu) для декода неприемлем.
         let st = self.zeros(vec![hv, vdim, kdim])?;
         self.scale(state, &st, 1.0)?;
+        let (t32, hk32, hv32, s32) = (t as i32, hk as i32, hv as i32, s as i32);
+        if vdim == s && s % 16 == 0 && s <= 512 {
+            // Shared-состояние: 16 строк на блок, состояние головы не
+            // перечитывается из глобала на каждом токене.
+            let f = self.function("gdn_delta_rule_rpt_shared_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (hv as u32, (s / 16) as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: ((16 * s + 2 * s + 2) * 4) as u32,
+            };
+            let mut la = self.launcher(&f);
+            la.arg(q.as_cuda());
+            la.arg(k.as_cuda());
+            la.arg(v.as_cuda());
+            la.arg(g.as_cuda());
+            la.arg(beta.as_cuda());
+            la.arg(st.as_cuda());
+            la.arg(out.as_cuda());
+            la.arg(&t32);
+            la.arg(&hk32);
+            la.arg(&hv32);
+            la.arg(&s32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
+            return Ok((out, st));
+        }
         let f = self.function("gdn_delta_rule_rpt_f32")?;
         let cfg = LaunchConfig {
             grid_dim: (hv as u32, 1, 1),
             block_dim: (vdim.min(256) as u32, 1, 1),
             shared_mem_bytes: ((2 * s + 2) * 4) as u32,
         };
-        let (t32, hk32, hv32, s32) = (t as i32, hk as i32, hv as i32, s as i32);
         let mut la = self.launcher(&f);
         la.arg(q.as_cuda());
         la.arg(k.as_cuda());

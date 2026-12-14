@@ -2717,6 +2717,32 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Выделить packed-тензор (fmt-код + row_bytes) без хост-копии: байты
+    /// пишутся частями через [`copy_bytes_into`]. Нужно PLE-таблице 20 ГиБ,
+    /// чтобы не держать в памяти хоста весь буфер сразу (co-run с vLLM).
+    fn alloc_packed(
+        &self,
+        _shape: Vec<usize>,
+        _fmt: u32,
+        _row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "alloc_packed: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Записать сырые байты в packed-тензор по смещению (H2D).
+    fn copy_bytes_into(
+        &self,
+        _dst: &Tensor,
+        _byte_offset: usize,
+        _data: &[u8],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "copy_bytes_into: бэкенд не умеет".into(),
+        ))
+    }
+
     /// Gather строк таблицы FP8 E4M3: y[r, :] = e4m3(table[idx[r], :]).
     fn embedding_f8(&self, _idx: &[u32], _table: &Tensor, _y: &Tensor) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedFormat(
@@ -2868,6 +2894,84 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), BackendError>;
 
     // ── row/vec products ──
+    /// D2D-копия диапазона f32-элементов: `dst[dst_off..dst_off+n) =
+    /// src[src_off..src_off+n)`. Нужна для чанков префилла (срезы строк
+    /// активаций/селекта QSA без host-круга).
+    fn copy_range(
+        &self,
+        _src: &Tensor,
+        _src_off: usize,
+        _dst: &Tensor,
+        _dst_off: usize,
+        _n: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "copy_range: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Оценки блоков QSA: `q` [rows, heads·idx_dim], `pooled` [nb, idx_dim] →
+    /// `scores` [rows, stride] f32: `(1/√idx_dim)·Σ_h relu(q_h·pooled_b)`
+    /// для b < nb (столбцы nb..stride не определены).
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_scores(
+        &self,
+        _q: &Tensor,
+        _pooled: &Tensor,
+        _scores: &Tensor,
+        _nb: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _scale: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "qsa_scores: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Детерминированный top-k блоков QSA: `scores` [rows, stride] f32
+    /// (значимы первые `nb` столбцов) → `sel` [rows, topk] f32 (индексы
+    /// блоков; для строки r видимы блоки `< (pos0_abs+r+1)/ratio`; если их
+    /// ≤ topk — идут подряд).
+    fn qsa_select(
+        &self,
+        _scores: &Tensor,
+        _nb: usize,
+        _sel: &Tensor,
+        _pos0_abs: usize,
+        _ratio: usize,
+        _topk: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "qsa_select: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Разреженное внимание QSA по выбранным блокам KV-кэша:
+    /// q/out — [T_total, nh·hd] f32 (пишутся строки `row0..row0+rows`),
+    /// k/v — KV-кэш [1, cap, nkv·hd] f32 или f16, sel — [rows, topk] f32,
+    /// pos0_abs — абсолютная позиция строки row0.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attn(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _sel: &Tensor,
+        _out: &Tensor,
+        _row0: usize,
+        _pos0_abs: usize,
+        _ratio: usize,
+        _topk: usize,
+        _nh: usize,
+        _nkv: usize,
+        _hd: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "qsa_attn: бэкенд не умеет".into(),
+        ))
+    }
+
     /// Row-wise scale: X (rows, D) · w (rows,) → Y (rows, D) (each row scaled
     /// by its scalar). Used for per-sample weights.
     fn mul_rows(&self, x: &Tensor, w: &Tensor, y: &Tensor) -> Result<(), BackendError>;
@@ -2980,6 +3084,44 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedFormat(
             "gemm_nvfp4: бэкенд не умеет префилл-GEMM по nvfp4_rg16".into(),
+        ))
+    }
+
+    /// Групповой prefill-GEMM по банку экспертов `nvfp4_rg16` (Qwen4 MoE):
+    /// для эксперта e слоты `slots[offs[e]..offs[e+1])` (целые в f32):
+    /// `c[slot, row] = gs[e] · a[slot/div, :] · bank[e,row,:]`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped_gemm_nvfp4(
+        &self,
+        _a: &Tensor,
+        _bank: &Tensor,
+        _gs: &Tensor,
+        _offs: &Tensor,
+        _slots: &Tensor,
+        _c: &Tensor,
+        _e_count: usize,
+        _rows: usize,
+        _div: usize,
+        _max_tiles: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_grouped_gemm_nvfp4: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Свернуть слоты экспертов MoE: `out[tok, col] = Σ_k wts[tok,k] ·
+    /// y[tok·top_k + k, col]`.
+    fn moe_slots_combine(
+        &self,
+        _y: &Tensor,
+        _wts: &Tensor,
+        _out: &Tensor,
+        _t: usize,
+        _top_k: usize,
+        _h: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_slots_combine: бэкенд не умеет".into(),
         ))
     }
 

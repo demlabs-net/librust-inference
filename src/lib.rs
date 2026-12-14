@@ -113,6 +113,7 @@ pub mod qwen4_gdn;
 pub mod qwen4_model;
 pub mod qwen4_ops;
 pub mod qwen4_ple;
+pub mod qwen4_qsa;
 pub mod qwen4_real;
 pub mod qwen4_session;
 pub mod rope;

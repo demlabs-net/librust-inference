@@ -185,3 +185,378 @@ fn device_logits_match_host_reference() {
     );
     gpu.synchronize().expect("synchronize");
 }
+
+/// Чанковый prefill_extract == цельный: логиты и все тапы совпадают
+/// (механизм сборки буферов тапов по чанкам, состояния сессии).
+#[test]
+fn device_taps_chunked_matches_full() {
+    let (Ok(np), Ok(op), Ok(td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_NINFER/QWEN4_ORACLE/QWEN4_TOKENIZER не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let _ = td;
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("short_ru"))
+        .unwrap();
+    let ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка весов");
+    let taps_layers = [20usize, 24, 28, 32, 36];
+    let run = |chunk: usize| -> (Vec<f32>, Vec<Vec<f32>>) {
+        let mut sess = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32)
+            .expect("сессия");
+        let (logits, taps) = sess
+            .forward_extract_chunked(&model, &gpu, &ids, &taps_layers, chunk)
+            .expect("forward_extract");
+        assert_eq!(taps.len(), taps_layers.len());
+        let tv: Vec<Vec<f32>> = taps.iter().map(|t| gpu.to_cpu_f32(t).unwrap()).collect();
+        for (i, t) in taps.iter().enumerate() {
+            assert_eq!(t.shape(), [ids.len(), cfg.hidden], "tap {i}");
+        }
+        (logits, tv)
+    };
+    let (l_full, t_full) = run(4096);
+    let (l_ch, t_ch) = run(7);
+    let rel = |a: &[f32], b: &[f32]| {
+        let s = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / s
+    };
+    let rl = rel(&l_ch, &l_full);
+    eprintln!("taps chunked vs full: logits rel {rl:.2e}");
+    assert!(rl < 5e-3, "logits chunked rel {rl:.2e}");
+    for (i, (a, b)) in t_ch.iter().zip(&t_full).enumerate() {
+        let r = rel(a, b);
+        eprintln!("  tap {} rel {r:.2e}", taps_layers[i]);
+        assert!(r < 5e-3, "tap {} rel {r:.2e}", taps_layers[i]);
+    }
+    // Тапы слоёв 20/24/28/32/36 — не нулевые и различаются между слоями.
+    let norm = |v: &[f32]| v.iter().fold(0f32, |a, x| a + x * x).sqrt();
+    assert!(norm(&t_full[0]) > 1.0, "tap 20 пуст");
+    assert!(rel(&t_full[0], &t_full[1]) > 1e-3, "тапы совпали");
+}
+
+/// Чанковый prefill на длинном промпте (>2051, пересечение causal→QSA
+/// sparse) == одному чанку по логитам (проверка QSA-состояния/GDN/PLE/KV
+/// на стыках чанков). Гейт: QWEN4_LONG_PARITY=1 (тяжёлый: ~2×prefill 2.1k).
+#[test]
+fn long_prefill_chunked_matches_single_chunk() {
+    if std::env::var("QWEN4_LONG_PARITY").is_err() {
+        eprintln!("QWEN4_LONG_PARITY не задан — пропуск");
+        return;
+    }
+    let (Ok(np), Ok(op), Ok(td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_NINFER/QWEN4_ORACLE/QWEN4_TOKENIZER не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let _ = td;
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("long_8k"))
+        .unwrap();
+    let mut ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    ids.truncate(std::env::var("QWEN4_LONG_PARITY_T")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2100usize));
+    let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка весов");
+    let run = |chunk: usize| -> Vec<f32> {
+        // F32 KV: сравнение чанков/веток должно мерять логику, а не шум
+        // квантизации f16 (он даёт проценты по логитам на длинном контексте).
+        let mut sess =
+            DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32).expect("сессия");
+        let (logits, _) = sess
+            .forward_extract_chunked(&model, &gpu, &ids, &[], chunk)
+            .expect("forward");
+        logits
+    };
+    let t0 = std::time::Instant::now();
+    let l_full = run(4096);
+    let tf = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    let l_512 = run(512);
+    let tc = t1.elapsed().as_secs_f64();
+    let l_2048 = run(2048);
+    let rel = |a: &[f32], b: &[f32]| {
+        let s = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / s
+    };
+    let r512 = rel(&l_512, &l_full);
+    let r2048 = rel(&l_2048, &l_full);
+    let argmax = |v: &[f32]| v.iter().enumerate().fold(0usize, |bi, (i, &x)| if x > v[bi] { i } else { bi });
+    eprintln!(
+        "long parity t={}: full {tf:.1}s, chunk512 {tc:.1}s; rel512 {r512:.2e}, rel2048 {r2048:.2e}; top1 {} {} {}",
+        ids.len(),
+        argmax(&l_full),
+        argmax(&l_512),
+        argmax(&l_2048)
+    );
+    assert!(r512 < 5e-3, "rel512 {r512:.2e}");
+    assert!(r2048 < 5e-3, "rel2048 {r2048:.2e}");
+    assert_eq!(argmax(&l_full), argmax(&l_512), "top1 full vs chunk512");
+    assert_eq!(argmax(&l_full), argmax(&l_2048), "top1 full vs chunk2048");
+}
+/// Паритет sparse-ветки vs dense на одинаковом входе (short_ru, 28 токенов,
+/// visible ≤ causal_limit): QSA-select должен выбрать все блоки, значит
+/// sparse-ядро обязано дать те же скрытые/логиты, что dense-ветка.
+#[test]
+fn qsa_force_sparse_matches_dense_short() {
+    let (Ok(np), Ok(op), Ok(_td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_* не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("short_ru"))
+        .unwrap();
+    let ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка весов");
+    let run = |sparse: bool| -> Vec<f32> {
+        let mut sess = DevSession::new(&model, &gpu).expect("сессия");
+        if sparse {
+            sess.set_qsa_force_sparse(true);
+        }
+        let (logits, _) = sess
+            .forward_extract_chunked(&model, &gpu, &ids, &[], 4096)
+            .expect("forward");
+        logits
+    };
+    let ld = run(false);
+    let ls = run(true);
+    let scale = ld.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+    let rel = ls
+        .iter()
+        .zip(&ld)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max)
+        / scale;
+    let argmax = |v: &[f32]| v.iter().enumerate().fold(0usize, |bi, (i, &x)| if x > v[bi] { i } else { bi });
+    eprintln!("sparse vs dense (t=28): rel {rel:.2e}, top1 {} vs {}", argmax(&ls), argmax(&ld));
+    assert!(rel < 5e-3, "sparse vs dense rel {rel:.2e}");
+    assert_eq!(argmax(&ls), argmax(&ld));
+}
+
+/// Чанковый sparse (chunk=512, force_sparse) vs цельный sparse на 2100 токенах:
+/// изолирует чанковый перенос состояний/QSA от разницы веток dense/sparse.
+#[test]
+fn long_force_sparse_chunked_matches_full() {
+    if std::env::var("QWEN4_LONG_PARITY").is_err() {
+        eprintln!("QWEN4_LONG_PARITY не задан — пропуск");
+        return;
+    }
+    let (Ok(np), Ok(op), Ok(_td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_* не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("long_8k"))
+        .unwrap();
+    let mut ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    ids.truncate(
+        std::env::var("QWEN4_LONG_PARITY_T")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2100usize),
+    );
+    let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка весов");
+    let run = |chunk: usize, force_sparse: bool| -> Vec<f32> {
+        let mut sess = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32)
+            .expect("сессия");
+        if force_sparse {
+            sess.set_qsa_force_sparse(true);
+        }
+        let (logits, _) = sess
+            .forward_extract_chunked(&model, &gpu, &ids, &[], chunk)
+            .expect("forward");
+        logits
+    };
+    let l_full = run(4096, true);
+    let l_512 = run(512, true);
+    let l_2048 = run(2048, true);
+    let rel = |a: &[f32], b: &[f32]| {
+        let s = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / s
+    };
+    let r512 = rel(&l_512, &l_full);
+    let r2048 = rel(&l_2048, &l_full);
+    eprintln!(
+        "force_sparse long chunk parity t={}: rel512 {r512:.2e}, rel2048 {r2048:.2e}",
+        ids.len()
+    );
+    assert!(r512 < 5e-3, "rel512 {r512:.2e}");
+    assert!(r2048 < 5e-3, "rel2048 {r2048:.2e}");
+}
+/// Диагностика ветки QSA: dense vs force_sparse и чанки на длинах из
+/// QWEN4_QSA_SCAN (список через запятую; иначе пропуск).
+#[test]
+fn qsa_branch_debug_scan() {
+    let Ok(scan) = std::env::var("QWEN4_QSA_SCAN") else {
+        eprintln!("QWEN4_QSA_SCAN не задан — пропуск");
+        return;
+    };
+    let lens: Vec<usize> = scan
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let (Ok(np), Ok(op), Ok(_td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_* не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("long_8k"))
+        .unwrap();
+    let all_ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка весов");
+    let rel = |a: &[f32], b: &[f32]| {
+        let s = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-30);
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / s
+    };
+    for len in lens {
+        let ids = &all_ids[..len];
+        let run = |chunk: usize, sparse: bool, dense: bool, kv32: bool| -> Vec<f32> {
+            let mut sess = if kv32 {
+                DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32).unwrap()
+            } else {
+                DevSession::new(&model, &gpu).unwrap()
+            };
+            if sparse {
+                sess.set_qsa_force_sparse(true);
+            }
+            if dense {
+                sess.set_qsa_force_dense(true);
+            }
+            let (logits, _) = sess
+                .forward_extract_chunked(&model, &gpu, ids, &[], chunk)
+                .expect("forward");
+            logits
+        };
+        let l_dense = run(8192, false, true, false);
+        let l_dense32 = run(8192, false, true, true);
+        let l_sparse = run(8192, true, false, false);
+        let l_sparse32 = run(8192, true, false, true);
+        let l_dense128 = run(128, false, true, false);
+        let l_dense128_rep = run(128, false, true, false);
+        let l_sparse128 = run(128, true, false, false);
+        let l_sparse32_128 = run(128, true, false, true);
+        eprintln!(
+            "len={len}: sparse-dense_f16 {:.2e}; sparse32-dense32 {:.2e}; sparse32_128-sparse32 {:.2e}; dense_f16-f32 {:.2e}; dense128-dense {:.2e}; dense128_rep {:.2e}",
+            rel(&l_sparse, &l_dense),
+            rel(&l_sparse32, &l_dense32),
+            rel(&l_sparse32_128, &l_sparse32),
+            rel(&l_dense32, &l_dense),
+            rel(&l_dense128, &l_dense),
+            rel(&l_dense128_rep, &l_dense128),
+        );
+    }
+}

@@ -413,6 +413,17 @@ impl<'a> InklingDevice<'a> {
             }
             let _ = std::fs::write(p, &bytes);
         }
+        // Профиль стадий сегмента в лог узла (INKLING_PROF=1, диагностика:
+        // синхронизация на границах стадий замедляет, это для замеров долей).
+        if prof::enabled() {
+            eprintln!(
+                "PROF сегмент [{}..{}) t={t} pos0={pos0}:\n{}",
+                self.lo,
+                self.hi,
+                prof::report()
+            );
+            prof::reset();
+        }
         Ok(cur)
     }
 

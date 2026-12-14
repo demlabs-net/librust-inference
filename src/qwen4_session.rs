@@ -190,6 +190,95 @@ impl DevSession {
         self.forward_chunked(model, b, ids, chunk.max(1), tap_layers)
     }
 
+    /// Префилл с оконным захватом тапов: хранит только последние `max_rows`
+    /// строк каждого тапа (DFlash2 sliding_window — иначе 128K промпт держит
+    /// 5×[T,2048] = гигабайты буферов).
+    pub fn forward_extract_windowed(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+        max_rows: usize,
+    ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        let chunk = std::env::var("QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(2048usize);
+        self.forward_extract_windowed_chunked(model, b, ids, tap_layers, chunk, max_rows)
+    }
+
+    pub fn forward_extract_windowed_chunked(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+        chunk: usize,
+        max_rows: usize,
+    ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        if ids.is_empty() {
+            return Err(BackendError::Shape("forward: пустой ids".into()));
+        }
+        if let Some(&bad) = tap_layers.iter().find(|&&l| l >= model.layers.len()) {
+            return Err(BackendError::Shape(format!(
+                "forward_extract: слой {bad} >= {}",
+                model.layers.len()
+            )));
+        }
+        if tap_layers.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(BackendError::Shape(
+                "forward_extract: tap_layers должны строго возрастать".into(),
+            ));
+        }
+        let chunk = chunk.max(1);
+        let h = model.cfg.hidden;
+        let t_all = ids.len();
+        let w = max_rows.max(1).min(t_all);
+        let tail_start = t_all - w;
+        let mut extract: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
+        for _ in tap_layers {
+            extract.push(b.zeros(vec![w, h])?);
+        }
+        let mut last = Vec::new();
+        let mut start = 0usize;
+        while start < t_all {
+            let end = (start + chunk).min(t_all);
+            let t = end - start;
+            let (logits, taps) = self.forward_inner(
+                model,
+                b,
+                &ids[start..end],
+                end == t_all,
+                tap_layers,
+            )?;
+            if end > tail_start {
+                let ov_start = start.max(tail_start);
+                let src_row0 = ov_start - start;
+                let dst_row0 = ov_start - tail_start;
+                let rows = end - ov_start;
+                for (li, tap) in taps.iter().enumerate() {
+                    extract[li] = b.copy_rows_into_off(
+                        tap,
+                        src_row0,
+                        rows,
+                        h,
+                        extract[li].clone(),
+                        dst_row0,
+                        0,
+                        h,
+                    )?;
+                }
+            }
+            if end == t_all {
+                last = logits;
+            }
+            start = end;
+        }
+        Ok((last, extract))
+    }
+
     fn forward_chunked(
         &mut self,
         model: &DevModel,

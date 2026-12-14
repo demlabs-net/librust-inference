@@ -75,6 +75,10 @@ pub struct DFlashModel {
     pub output_multiplier: f32,
     /// Кэш codebook'ов селектора на хосте (иначе 500 МиБ D2H на каждый draft).
     pub sel_cache: std::sync::OnceLock<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    /// Абсолютная позиция строки 0 кэша драфтера. При оконном контексте
+    /// (sliding_window < промпта) строки кэша начинаются не с позиции 0;
+    /// row_base + cache.pos == kctx_pos инвариант инжекта.
+    pub row_base: usize,
 }
 
 /// y = x·Wᵀ без копирования веса (Linear.forward требует владения Tensor;
@@ -286,6 +290,7 @@ impl DFlashModel {
             mask_token,
             output_multiplier: 1.0,
             sel_cache: std::sync::OnceLock::new(),
+            row_base: 0,
         })
     }
 
@@ -945,12 +950,45 @@ impl DFlashModel {
             // z-lab: cache_position = position_ids от get_seq_length()); на
             // первом шаге past_len=0 — запись с нуля, БЕЗ дыр.
             let past_len = self.caches[0].pos;
+            let kctx_pos = pos.saturating_sub(ctx);
+            if past_len == 0 {
+                self.row_base = kctx_pos;
+            } else if self.row_base + past_len != kctx_pos {
+                // Прямые вызовы diffuse вне инкрементального протокола —
+                // подгоняем базу, чтобы маска/записи остались согласованы.
+                self.row_base = kctx_pos.saturating_sub(past_len);
+            }
             // z-lab: position_ids окна = [start−ctx .. start+q); k_ctx — при
             // ФАКТИЧЕСКИХ позициях принятых токенов [pos−ctx .. pos), k_noise
             // и q при [pos .. pos+t). Раньше k_ctx крутили на [pos..pos+ctx)
             // — сдвиг rope на ctx поворачивал инжект (только хвост маски
             // видел контекст) — приёмка деградировала.
-            let kctx_pos = pos.saturating_sub(ctx);
+            // Скользящее окно драфтера (DFlash2 sliding_window=2048): маска
+            // по АБСОЛЮТНЫМ позициям (строка j кэша = row_base + j). Лог-блок
+            // видит последние `window` ключей; само блок-внимание двунаправлено.
+            let mask_t: Option<Tensor> = if let Some(w) = self.cfg.swa_window {
+                let tkv_mask = past_len + ctx + t;
+                let mut m = vec![0.0f32; t * tkv_mask];
+                let mut any = false;
+                for qi in 0..t {
+                    let qpos = pos + qi;
+                    let lo_abs = (qpos + 1).saturating_sub(w);
+                    let lo = lo_abs.saturating_sub(self.row_base).min(tkv_mask);
+                    if lo > 0 {
+                        any = true;
+                        for j in 0..lo {
+                            m[qi * tkv_mask + j] = -1e9;
+                        }
+                    }
+                }
+                if any {
+                    Some(backend.from_cpu_f32(&m, vec![t, tkv_mask])?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for (i, layer) in self.layers.iter().enumerate() {
                 if dbg && i == 0 {
                     eprintln!(
@@ -1065,7 +1103,7 @@ impl DFlashModel {
                     &q,
                     &ck,
                     &cv,
-                    None,
+                    mask_t.as_ref(),
                     &attn_out,
                     attn.n_heads,
                     attn.n_kv_heads,
@@ -1112,8 +1150,16 @@ impl DFlashModel {
     /// безусловно — inject_len БОЛЬШЕ текущего pos расширял кэш в
     /// незаписанную (нулевую) зону; truncate зажимает min-ом.
     pub fn truncate_caches(&mut self, inject_len: usize) {
+        if inject_len == 0 {
+            self.row_base = 0;
+            for c in &mut self.caches {
+                c.truncate(0);
+            }
+            return;
+        }
+        let rel = inject_len.saturating_sub(self.row_base);
         for c in &mut self.caches {
-            c.truncate(inject_len);
+            c.truncate(rel);
         }
     }
 
@@ -1432,15 +1478,28 @@ impl crate::spec::Drafter for DFlashDrafter {
         // (промпт — буферы, собранные блоками ядром copy_rows_f32).
         let d = *extract[0].shape().last().expect("extract: пустая форма");
         let t = extract[0].numel() / d;
-        let rows = n_accepted.min(t);
+        let accepted = n_accepted.min(t);
+        // Скользящее окно (DFlash2): храним только последние `window` принятых
+        // строк; старые не влияют на драфтер (маска окна в diffuse) и не жрут
+        // память на длинных промптах.
+        let max_ctx = self.model.cfg.swa_window.unwrap_or(usize::MAX).max(1);
+        let rows = accepted.min(max_ctx);
+        let src_row0 = accepted - rows;
         let n_layers = extract.len();
         // Конкат по последней оси ([T, 5D]) — ядром copy_rows_f32: строки
-        // слоёв ложатся в свои столбцы. Раньше каждый слой скачивался на
-        // хост и копировался в буфер вручную, потом всё заливалось обратно —
-        // на промпте 4k это 288 МБ вниз и 288 МБ вверх (секунды).
+        // слоёв ложатся в свои столбцы (токен-мажор).
         let mut features = _backend.zeros(vec![rows, n_layers * d])?;
         for (li, t_) in extract.iter().enumerate() {
-            features = _backend.copy_rows_into(t_, rows, d, features, 0, li * d, n_layers * d)?;
+            features = _backend.copy_rows_into_off(
+                t_,
+                src_row0,
+                rows,
+                d,
+                features,
+                0,
+                li * d,
+                n_layers * d,
+            )?;
         }
         self.features = Some(features);
         let _ = pos;

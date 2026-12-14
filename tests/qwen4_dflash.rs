@@ -154,18 +154,24 @@ fn dflash2_spec_greedy_short_matches_ar() {
     let tok = Tiktoken::from_dir(std::path::Path::new(&td)).expect("токенайзер");
     let raw = std::fs::read_to_string(&op).expect("oracle.json");
     let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case_id = std::env::var("QWEN4_CASE").unwrap_or_else(|_| "short_ru".to_string());
     let case = doc["cases"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["id"].as_str() == Some("short_ru"))
+        .find(|c| c["id"].as_str() == Some(case_id.as_str()))
         .unwrap();
-    let ids: Vec<u32> = case["prompt_token_ids"]
+    let mut ids: Vec<u32> = case["prompt_token_ids"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_u64().unwrap() as u32)
         .collect();
+    if let Ok(ns) = std::env::var("QWEN4_DFLASH_PROMPT_TRUNC") {
+        if let Ok(k) = ns.parse::<usize>() {
+            ids.truncate(k);
+        }
+    }
     let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка Qwen4");
     let dm = rust_inference::dflash::DFlashModel::load_safetensors(
         &gpu,

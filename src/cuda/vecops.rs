@@ -400,6 +400,86 @@ macro_rules! cuda_backend_vecops {
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
 
+    /// Построчная копия f32 с шагом dst (DFlash after_extract; на GPU без
+    /// CPU-круга — иначе 5×[T,D] шли D2H+H2D на каждый draft/префилл).
+    fn copy_rows_into(
+        &self,
+        src: &Tensor,
+        rows: usize,
+        cols: usize,
+        dst: Tensor,
+        dst_row0: usize,
+        dst_col0: usize,
+        dst_stride: usize,
+    ) -> Result<Tensor, BackendError> {
+        self.copy_rows_into_off(
+            src, 0, rows, cols, dst, dst_row0, dst_col0, dst_stride,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows_into_off(
+        &self,
+        src: &Tensor,
+        src_row0: usize,
+        rows: usize,
+        cols: usize,
+        dst: Tensor,
+        dst_row0: usize,
+        dst_col0: usize,
+        dst_stride: usize,
+    ) -> Result<Tensor, BackendError> {
+        if src.dtype() != crate::dtype::Dtype::F32
+            || dst.dtype() != crate::dtype::Dtype::F32
+            || !matches!(src.inner, crate::backend::TensorInner::Cuda(_))
+            || !matches!(dst.inner, crate::backend::TensorInner::Cuda(_))
+        {
+            return Err(BackendError::UnsupportedFormat(
+                "copy_rows_into_off: нужны CUDA f32 тензоры".into(),
+            ));
+        }
+        if rows == 0 || cols == 0 {
+            return Ok(dst);
+        }
+        let n = rows * cols;
+        let src_need = (src_row0 + rows) * cols;
+        if src_need > src.numel() {
+            return Err(BackendError::Shape(format!(
+                "copy_rows_into_off: src range {src_row0}+{rows}×{cols} > numel {}",
+                src.numel()
+            )));
+        }
+        if dst_col0 + cols > dst_stride
+            || (dst_row0 + rows - 1) * dst_stride + dst_col0 + cols > dst.numel()
+        {
+            return Err(BackendError::Shape(format!(
+                "copy_rows_into_off: dst {:?} вне {rows}×{cols} @({dst_row0},{dst_col0}) stride {dst_stride}",
+                dst.shape()
+            )));
+        }
+        let f = self.function("copy_rows_f32")?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let (sr32, r32, c32, dr32, dc32, ds32) = (
+            src_row0 as i32,
+            rows as i32,
+            cols as i32,
+            dst_row0 as i32,
+            dst_col0 as i32,
+            dst_stride as i32,
+        );
+        let mut la = self.launcher(&f);
+        la.arg(src.as_cuda());
+        la.arg(dst.as_cuda_mut());
+        la.arg(&sr32);
+        la.arg(&r32);
+        la.arg(&c32);
+        la.arg(&dr32);
+        la.arg(&dc32);
+        la.arg(&ds32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(dst)
+    }
+
     /// GPU top-k по строкам f32 [rows, vocab] (radix-select порога).
     fn topk_rows(
         &self,

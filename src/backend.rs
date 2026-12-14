@@ -2358,6 +2358,41 @@ pub trait Backend: Send + Sync {
         }
         self.from_cpu_f32(&dv, dst.shape().to_vec())
     }
+    /// Построчная копия f32 с исходным смещением `src_row0` (DFlash:
+    /// конкат слоёв из хвоста окна extract без полного CPU-круга).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows_into_off(
+        &self,
+        src: &Tensor,
+        src_row0: usize,
+        rows: usize,
+        cols: usize,
+        dst: Tensor,
+        dst_row0: usize,
+        dst_col0: usize,
+        dst_stride: usize,
+    ) -> Result<Tensor, BackendError> {
+        if src.dtype() != Dtype::F32 {
+            return Err(BackendError::UnsupportedFormat(
+                "copy_rows_into_off: только fp32".into(),
+            ));
+        }
+        let sv = self.to_cpu_f32(src)?;
+        let mut dv = self.to_cpu_f32(&dst)?;
+        for r in 0..rows {
+            let s0 = (src_row0 + r) * cols;
+            let d0 = (dst_row0 + r) * dst_stride + dst_col0;
+            if s0 + cols > sv.len() || d0 + cols > dv.len() {
+                return Err(BackendError::Shape(
+                    "copy_rows_into_off: выход за пределы буфера".into(),
+                ));
+            }
+            dv[d0..d0 + cols].copy_from_slice(&sv[s0..s0 + cols]);
+        }
+        self.from_cpu_f32(&dv, dst.shape().to_vec())
+            .map(|_| dst)
+    }
+
     fn add_bias(&self, x: &Tensor, bias: &Tensor, y: &Tensor) -> Result<(), BackendError>;
     fn sqrt(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;
     fn log(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError>;

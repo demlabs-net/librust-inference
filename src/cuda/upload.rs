@@ -392,6 +392,23 @@ macro_rules! cuda_backend_upload {
         Ok(Tensor::from_cuda_f16(s, shape))
     }
 
+    fn from_cpu_bf16_rows(
+        &self,
+        data: &[half::bf16],
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let n: usize = shape.iter().product();
+        if data.len() != n {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_bf16_rows: {} элементов для формы {shape:?}",
+                data.len()
+            )));
+        }
+        let mut s = unsafe { self.stream.alloc::<half::bf16>(n) }.map_err(map_err)?;
+        self.stream.memcpy_htod(data, &mut s).map_err(map_err)?;
+        Ok(Tensor::from_cuda_bf16_rows(s, shape))
+    }
+
     fn from_cpu_bf16(
         &self,
         data: &[half::bf16],
@@ -649,6 +666,10 @@ macro_rules! cuda_backend_upload {
                 } else {
                     Ok(raw.into_iter().map(f32::from).collect())
                 }
+            }
+            crate::backend::TensorInner::CudaBF16Rows(b) => {
+                let raw: Vec<half::bf16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                Ok(raw.into_iter().map(f32::from).collect())
             }
             crate::backend::TensorInner::CudaI8 { data, scale } => {
                 let raw: Vec<i8> = self.stream.clone_dtoh(data).map_err(map_err)?;

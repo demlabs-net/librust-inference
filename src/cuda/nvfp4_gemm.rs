@@ -138,11 +138,11 @@ macro_rules! cuda_backend_nvfp4_gemm {
         let f = self.function("moe_grouped_gemm_nvfp4_rg16_f32")?;
         let cfg = LaunchConfig {
             grid_dim: (
-                rows.div_ceil(64) as u32,
+                rows.div_ceil(128) as u32,
                 e_count as u32,
                 max_tiles as u32,
             ),
-            block_dim: (256, 1, 1),
+            block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
         let (e32, rows32, k32, rb32, div32, mt32) = (

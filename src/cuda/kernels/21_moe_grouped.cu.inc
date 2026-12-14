@@ -1,11 +1,14 @@
 // Групповой prefill-GEMM MoE по банку ModelOpt NVFP4 (nvfp4_rg16):
-// для каждого эксперта e слоты slots[offs[e]..offs[e+1]) (slot = строка входа
-///выхода; входная строка = slot/div: для gate/up div=top_k → токен slot/top_k,
-// для down div=1 → свой слот-вход). Тайл 64 слотов × 64 выхода, BK=32;
-// веса эксперта читаются один раз на тайл слотов (вместо раза на токен).
+// для каждого эксперта e слоты slots[offs[e]..offs[e+1]) (slot = строка входа/
+// выхода; входная строка = slot/div: для gate/up div=top_k → токен slot/top_k,
+// для down div=1 → свой слот-вход). Тайл 64 слотов × 128 выходов, BK=32;
+// 128 потоков (tx=0..15 по N, ty=0..7 по M), поток считает 8×8=64 выхода:
+// 4 FMA на shared-загрузку (против 2 у 4×4) и layout shared [row][BK+1]
+// (без банк-конфликтов, в отличие от прежнего [BK][row] с 32-way store).
 #define MOG_BM 64
-#define MOG_BN 64
+#define MOG_BN 128
 #define MOG_BK 32
+#define MOG_PAD 33
 
 extern "C" __global__ void moe_grouped_gemm_nvfp4_rg16_f32(
     const float* __restrict__ a,          // [m_in, k]
@@ -26,17 +29,15 @@ extern "C" __global__ void moe_grouped_gemm_nvfp4_rg16_f32(
     const int m0 = m_tile * MOG_BM;
     if (m0 >= n_e) return;
     const int nvalid = (n_e - m0 < MOG_BM) ? (n_e - m0) : MOG_BM;
-    // Шаг по k первый: [BK][BM/BN] — потоки читают Ws[kk][tx+16j] соседними
-    // банками (без 16-сторонних конфликтов старой [row][kk] раскладки).
-    __shared__ float As[MOG_BK][MOG_BM];
-    __shared__ float Ws[MOG_BK][MOG_BN];
+    __shared__ float As[MOG_BM][MOG_PAD];
+    __shared__ float Ws[MOG_BN][MOG_PAD];
     const int tx = threadIdx.x & 15;
     const int ty = threadIdx.x >> 4;
-    float acc[4][4];
+    float acc[8][8];
     #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 8; ++i)
         #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
     const float g = gs[e];
     for (int k0 = 0; k0 < k; k0 += MOG_BK) {
         for (int idx = threadIdx.x; idx < MOG_BM * MOG_BK; idx += blockDim.x) {
@@ -48,7 +49,7 @@ extern "C" __global__ void moe_grouped_gemm_nvfp4_rg16_f32(
                 const int src_row = slot / div;
                 v = __ldg(a + (size_t)src_row * k + k0 + j);
             }
-            As[j][r] = v;
+            As[r][j] = v;
         }
         for (int idx = threadIdx.x; idx < MOG_BN * 2; idx += blockDim.x) {
             const int r = idx >> 1;
@@ -70,36 +71,36 @@ extern "C" __global__ void moe_grouped_gemm_nvfp4_rg16_f32(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const unsigned int byte = (unsigned int)(w8 >> (8 * j));
-                    Ws[blk * 16 + 2 * j][r] = e2m1_to_f32(byte & 0xF) * s;
-                    Ws[blk * 16 + 2 * j + 1][r] = e2m1_to_f32(byte >> 4) * s;
+                    Ws[r][blk * 16 + 2 * j] = e2m1_to_f32(byte & 0xF) * s;
+                    Ws[r][blk * 16 + 2 * j + 1] = e2m1_to_f32(byte >> 4) * s;
                 }
             } else {
                 #pragma unroll
-                for (int j = 0; j < 16; ++j) Ws[blk * 16 + j][r] = 0.0f;
+                for (int j = 0; j < 16; ++j) Ws[r][blk * 16 + j] = 0.0f;
             }
         }
         __syncthreads();
         #pragma unroll
         for (int kk = 0; kk < MOG_BK; ++kk) {
-            float av[4], bv[4];
+            float av[8], bv[8];
             #pragma unroll
-            for (int i = 0; i < 4; ++i) av[i] = As[kk][ty + i * 16];
+            for (int i = 0; i < 8; ++i) av[i] = As[ty + i * 8][kk];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) bv[j] = Ws[kk][tx + j * 16];
+            for (int j = 0; j < 8; ++j) bv[j] = Ws[tx + j * 16][kk];
             #pragma unroll
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < 8; ++i)
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] += av[i] * bv[j];
+                for (int j = 0; j < 8; ++j) acc[i][j] += av[i] * bv[j];
         }
         __syncthreads();
     }
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int r = ty + i * 16;
+    for (int i = 0; i < 8; ++i) {
+        const int r = ty + i * 8;
         if (r >= nvalid) continue;
         const int slot = (int)slots_f[start + m0 + r];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 8; ++j) {
             const int gn = n0 + tx + j * 16;
             if (gn < rows) c[(size_t)slot * rows + gn] = acc[i][j];
         }

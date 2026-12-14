@@ -42,9 +42,14 @@ pub(crate) enum TensorInner {
     /// fp16 weight storage (GEMM operands only — activations stay fp32).
     #[cfg(feature = "cuda")]
     CudaF16(cudarc::driver::CudaSlice<half::f16>),
-    /// bf16 weight storage (GEMM operands only).
+    /// bf16 weight storage (GEMM operands only), kb-major layout for the
+    /// custom FFMA/GEMV kernels of the GGUF path.
     #[cfg(feature = "cuda")]
     CudaBF16(cudarc::driver::CudaSlice<half::bf16>),
+    /// bf16 weight storage in plain row-major layout: feeds cuBLAS bf16
+    /// tensor-core GEMMs (prefill/verify of the Qwen4 NINFER path).
+    #[cfg(feature = "cuda")]
+    CudaBF16Rows(cudarc::driver::CudaSlice<half::bf16>),
     /// int8 weights + per-channel fp32 scale (GEMM operands only).
     #[cfg(feature = "cuda")]
     CudaI8 {
@@ -205,6 +210,7 @@ impl Tensor {
             TensorInner::Cuda(_)
             | TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
+            | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
@@ -232,6 +238,7 @@ impl Tensor {
             TensorInner::Cuda(_)
             | TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
+            | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
@@ -356,6 +363,19 @@ impl Tensor {
     ) -> Self {
         Self {
             inner: TensorInner::CudaBF16(b),
+            shape,
+            dtype: Dtype::BF16,
+        }
+    }
+
+    /// bf16 tensor в row-major раскладке (cuBLAS bf16 GEMM).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_bf16_rows(
+        b: cudarc::driver::CudaSlice<half::bf16>,
+        shape: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: TensorInner::CudaBF16Rows(b),
             shape,
             dtype: Dtype::BF16,
         }
@@ -538,6 +558,7 @@ impl Tensor {
             TensorInner::Cuda(b) => b.as_slice(),
             TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
+            | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
@@ -564,6 +585,14 @@ impl Tensor {
         match &self.inner {
             TensorInner::CudaF16(b) => b,
             _ => panic!("as_cuda_f16() on a non-CudaF16 tensor"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn as_cuda_bf16_rows(&self) -> &cudarc::driver::CudaSlice<half::bf16> {
+        match &self.inner {
+            TensorInner::CudaBF16Rows(b) => b,
+            _ => panic!("as_cuda_bf16_rows() on a non-CudaBF16Rows tensor"),
         }
     }
 
@@ -606,6 +635,7 @@ impl Tensor {
             },
             TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
+            | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
@@ -1008,6 +1038,16 @@ pub trait Backend: Send + Sync {
     ) -> Result<Tensor, BackendError> {
         let f32s: Vec<f32> = data.iter().map(|h| f32::from(*h)).collect();
         self.from_cpu_f32(&f32s, shape)
+    }
+
+    /// bf16 веса в row-major (cuBLAS bf16 GEMM). Дефолт — как from_cpu_bf16
+    /// (CPU/Metal: f32-копия; раскладка для их GEMM не важна).
+    fn from_cpu_bf16_rows(
+        &self,
+        data: &[half::bf16],
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        self.from_cpu_bf16(data, shape)
     }
 
     /// Upload int8 weights with a per-channel fp32 scale (GEMM storage).

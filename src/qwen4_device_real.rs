@@ -107,7 +107,8 @@ fn load_gemm_bf16(
         return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
     }
     let v = to_bf16(&fmt, &bytes, name)?;
-    b.from_cpu_bf16(&v, shape).map_err(|e| be(name, e))
+    b.from_cpu_bf16_rows(&v, shape)
+        .map_err(|e| be(name, e))
 }
 
 /// f32-тензор (нормы, гейты, свёртки, `A_log`, `dt_bias`) с проверкой формы.
@@ -450,7 +451,7 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                 }
             }
             let q_proj = b
-                .from_cpu_bf16(&qr, vec![nh * 2 * hd, h])
+                .from_cpu_bf16_rows(&qr, vec![nh * 2 * hd, h])
                 .map_err(|e| be("q_proj", e))?;
             let k_proj = load_gemm_bf16(
                 b,

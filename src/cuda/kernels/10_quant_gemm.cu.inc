@@ -1290,6 +1290,53 @@ extern "C" __global__ void gemv_bf16_kb_multi_f32(
     }
 }
 
+// Row-major bf16 multi-token GEMV (Qwen4 NINFER): вес [n, k] лежит
+// построчно; warp — одна выходная строка, lane читает чанки по 8 bf16
+// (uint4, 32 lane = 512 Б подряд = полная коалесценция), x — f32 [m, k].
+extern "C" __global__ void gemv_bf16_rows_multi_f32(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ y,
+    int n, int k, int m, int row0)
+{
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const int nchunks = k >> 3;
+    const __nv_bfloat16* wrow = w + (size_t)row * (size_t)k;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int c = lane; c < nchunks; c += 32) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (size_t)c * 8);
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        float wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(bh[j]);
+        for (int t = 0; t < m; ++t) {
+            const float* xt = x + (size_t)(row0 + t) * (size_t)k + (size_t)c * 8;
+            const float4 x0 = *reinterpret_cast<const float4*>(xt);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+            const float* xf0 = reinterpret_cast<const float*>(&x0);
+            const float* xf1 = reinterpret_cast<const float*>(&x1);
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s += wf[j] * xf0[j] + wf[4 + j] * xf1[j];
+            acc[t] += s;
+        }
+    }
+    #pragma unroll
+    for (int t = 8; t > 0; --t) {
+        if (t > m) continue;
+        float a = acc[t - 1];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) y[(size_t)(row0 + t - 1) * (size_t)n + (size_t)row] = a;
+    }
+}
+
 extern "C" __global__ void gemv_f16_kb_multi_f32(
     const float* __restrict__ x,
     const __half* __restrict__ w,

@@ -795,7 +795,16 @@ impl DevModel {
             }
             let force_sparse = qsa.as_deref().is_some_and(|q| q.force_sparse);
             let force_dense = qsa.as_deref().is_some_and(|q| q.force_dense);
-            let sparse_mode = (tkv > causal_limit || force_sparse) && !force_dense;
+            // Префилл (t>1) с индексером идёт разреженным путём ВСЕГДА, а не
+            // только после causal_limit: dense-ветка для t≤2051 считала
+            // QSA-маску на CPU (O(t²·heads·idx_dim), 3.5 с на чанк 2048) и
+            // гоняла q/k/v через хост. При nb_use ≤ block_topk выбор возвращает
+            // все видимые блоки — результат тот же (паритет проверен тестом
+            // qsa_force_sparse_matches_dense_short).
+            let sparse_mode = !force_dense
+                && (tkv > causal_limit
+                    || force_sparse
+                    || (qsa.is_some() && t > 1));
             if sparse_mode && qsa.is_none() {
                 return Err(BackendError::UnsupportedFormat(format!(
                     "QSA sparse: visible={tkv} > {causal_limit}, состояния индексера нет"

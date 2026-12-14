@@ -671,6 +671,78 @@ impl CudaBackend {
         .map_err(|e| BackendError::native(format!("cublas gemm_ex f16: {e}")))
     }
 
+    /// GEMM с bf16-весами в row-major (Qwen4 NINFER): активации кастуются в
+    /// bf16, счёт — cuBLAS `gemm_ex` (BF16×BF16 → f32 accumulate, тензорные
+    /// ядра). Ожидает k кратным 8 (формы модели — 2048/512/256/8192 и т.п.).
+    pub(super) fn gemm_bf16_rows(
+        &self,
+        a: &Tensor,
+        w: &cudarc::driver::CudaSlice<half::bf16>,
+        c: &Tensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        if crate::flags::cuda_no_cublas() {
+            return Err(BackendError::UnsupportedFormat(
+                "gemm_bf16_rows: CUDA_NO_CUBLAS=1, а FFMA-фолбэка для row-major bf16 нет".into(),
+            ));
+        }
+        if !k.is_multiple_of(8) {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "gemm_bf16_rows: k={k} не кратно 8 для cuBLAS bf16"
+            )));
+        }
+        let mut guard = lock_poison_resilient(&self.cublas);
+        if guard.is_none() {
+            match CudaBlas::new(self.stream.clone()) {
+                Ok(b) => *guard = Some(Arc::new(b)),
+                Err(e) => {
+                    return Err(BackendError::native(format!(
+                        "gemm_bf16_rows: cuBLAS unavailable: {e}"
+                    )));
+                }
+            }
+        }
+        let blas = guard.as_ref().expect("cuBLAS инициализирован выше").clone();
+        let a_bf = self.cast_bf16(a)?;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        let res = {
+            let (wptr, _w_guard) = w.device_ptr(&self.stream);
+            let (aptr, _a_guard) = a_bf.device_ptr(&self.stream);
+            let c_slice = c.as_cuda_mut();
+            let (cptr, _c_guard) = c_slice.device_ptr_mut(&self.stream);
+            unsafe {
+                cudarc::cublas::result::gemm_ex(
+                    *blas.handle(),
+                    cublasOperation_t::CUBLAS_OP_T,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha as *const f32 as *const std::ffi::c_void,
+                    wptr as *const std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    k as i32,
+                    aptr as *const std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    k as i32,
+                    &beta as *const f32 as *const std::ffi::c_void,
+                    cptr as *mut std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_32F,
+                    n as i32,
+                    cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )
+            }
+        };
+        self.pool_a_scratch(KernA::BF16(a_bf));
+        res.map_err(|e| BackendError::native(format!("cublas gemm_ex bf16 rows: {e}")))?;
+        Ok(())
+    }
+
     /// Prefill-GEMM на bf16-тензорных ядрах: вес раскладывается в плотный
     /// bf16 (`dequant_<name>_bf16`), активации кастуются в bf16, счёт —
     /// cuBLAS `gemm_ex` (16F×16F → 32F accumulate). На больших m это в разы

@@ -52,6 +52,9 @@ enum ElemOp {
     GeluErf = 15,
     SwooshL = 16,
     SwooshR = 17,
+    ScaleSilu = 18,
+    SigmoidMul = 19,
+    SigmoidScale2 = 20,
 }
 
 /// The GEMM A-operand for the quantized-int8 kernels (the activation

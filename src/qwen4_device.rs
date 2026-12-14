@@ -236,12 +236,46 @@ pub struct DevModel {
 pub struct DevGdnState {
     pub conv: Tensor,
     pub ssm: Tensor,
+    /// Последние входы state-update (для отката спек-верификации:
+    /// переигровка conv/ssm на принятом префиксе без полного forward).
+    pub last_proj: Option<Tensor>,
+    pub last_q: Option<Tensor>,
+    pub last_k: Option<Tensor>,
+    pub last_v: Option<Tensor>,
+    pub last_g: Option<Tensor>,
+    pub last_beta: Option<Tensor>,
 }
 
 /// Состояние PLE-conv: кольцо последних `pad = (k−1)·dil` строк normed
 /// на устройстве ([pad, hc·h] f32) — conv и его история не уходят на хост.
 pub struct DevPleState {
     pub ring: Tensor,
+    /// Последние normed-строки PLE-conv (для отката после отбраковки черновиков).
+    pub last_normed: Option<Tensor>,
+}
+
+/// Сдвинуть кольцо PLE-conv на `t` новых normed-строк [t, width].
+pub fn ple_advance_ring(
+    b: &dyn Backend,
+    ring: &mut Tensor,
+    normed: &Tensor,
+    t: usize,
+    width: usize,
+    pad: usize,
+) -> Result<(), BackendError> {
+    let pad_rows = pad * width;
+    if t >= pad {
+        b.copy_range(normed, (t - pad) * width, ring, 0, pad_rows)?;
+    } else {
+        let mut nr = b.zeros(vec![pad, width])?;
+        let keep = (pad - t) * width;
+        if keep > 0 {
+            b.copy_range(ring, t * width, &nr, 0, keep)?;
+        }
+        b.copy_range(normed, 0, &nr, keep, t * width)?;
+        *ring = nr;
+    }
+    Ok(())
 }
 
 fn gemm_nt(b: &dyn Backend, x: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), BackendError> {
@@ -371,37 +405,28 @@ impl DevModel {
         norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
         let mut d = b.zeros(vec![t, lowrank])?;
         gemm_nt(b, &normed, &w.down, &mut d)?;
-        // d/hc → silu
-        let mut d2 = b.zeros(vec![t, lowrank])?;
-        b.scale(&d, &mut d2, 1.0 / hc as f32)?;
+        // d/hc → silu (одним ядром)
         let mut ds = b.zeros(vec![t, lowrank])?;
-        b.silu(&d2, &mut ds)?;
+        b.scale_silu(&d, &mut ds, 1.0 / hc as f32)?;
         let mut mix = b.zeros(vec![t, width])?;
         gemm_nt(b, &ds, &w.up, &mut mix)?;
-        let mut m = b.zeros(vec![t, width])?;
-        b.sigmoid(&mix, &mut m)?;
+        // sigmoid(mix)·normed одним ядром
         let mut prod = b.zeros(vec![t, width])?;
-        b.mul(&m, &normed, &mut prod)?;
+        b.sigmoid_mul(&normed, &mix, &mut prod)?;
         // Потоки — это ГРУППЫ КОЛОНОК строки [t, hc*h] (как unflatten(hc, h) в
         // reference). sum_rows_grouped суммирует группы СТРОК — поэтому
         // смотрим тот же буфер как [t*hc, h]: строки (t,s), группы по hc.
         let prod2 = prod.view_offset(vec![t * hc, h], 0);
-        let mut summed = b.zeros(vec![t, h])?;
-        b.sum_rows_grouped(&prod2, &mut summed, hc)?;
         let mut mixed = b.zeros(vec![t, h])?;
-        b.scale(&summed, &mut mixed, 1.0 / hc as f32)?;
+        b.sum_rows_grouped_scaled(&prod2, &mut mixed, hc, 1.0 / hc as f32)?;
         let Some(inject_w) = w.inject.as_ref() else {
             // финальный микшер: инъекции нет
             return Ok((mixed, b.zeros(vec![t, hc])?));
         };
         let mut inj = b.zeros(vec![t, hc])?;
         gemm_nt(b, &normed, inject_w, &mut inj)?;
-        let mut inj2 = b.zeros(vec![t, hc])?;
-        b.scale(&inj, &mut inj2, 1.0 / hc as f32)?;
-        let mut inj3 = b.zeros(vec![t, hc])?;
-        b.sigmoid(&inj2, &mut inj3)?;
         let mut inj4 = b.zeros(vec![t, hc])?;
-        b.scale(&inj3, &mut inj4, 2.0)?;
+        b.sigmoid_scale2(&inj, &mut inj4, 1.0 / hc as f32)?;
         Ok((mixed, inj4))
     }
 
@@ -494,6 +519,9 @@ impl DevModel {
         // norm_conv → dilated depthwise conv (k=4, d=ngram_size) → silu
         let mut normed = b.zeros(vec![t, width])?;
         norm_grouped(b, &gated, &w.norm_conv, &mut normed, h, eps, true)?;
+        if let Some(s) = st.as_deref_mut() {
+            s.last_normed = Some(normed.clone());
+        }
         let k = w.conv.shape()[2];
         let dil = self.cfg.ngram_size;
         let pad = (k - 1) * dil;
@@ -509,17 +537,7 @@ impl DevModel {
         }
         b.copy_range(&normed, 0, &conv_in, pad_rows, t * width)?;
         if let Some(s) = st.as_deref_mut() {
-            if t >= pad {
-                b.copy_range(&normed, (t - pad) * width, &s.ring, 0, pad_rows)?;
-            } else {
-                let mut nr = b.zeros(vec![pad, width])?;
-                let keep = (pad - t) * width;
-                if keep > 0 {
-                    b.copy_range(&s.ring, t * width, &nr, 0, keep)?;
-                }
-                b.copy_range(&normed, 0, &nr, keep, t * width)?;
-                s.ring = nr;
-            }
+            ple_advance_ring(b, &mut s.ring, &normed, t, width, pad)?;
         }
         let mut conv_out = b.zeros(vec![1, t, width])?;
         b.conv1d_groups(&conv_in, &w.conv, None, 1, 0, 0, dil, width, &mut conv_out)?;
@@ -560,6 +578,9 @@ impl DevModel {
         // mixed = conv(x·Wqkv) с переносом conv-хвоста
         let mut proj = b.zeros(vec![t, conv_dim])?;
         gemm_nt(b, x, &w.qkv, &mut proj)?;
+        if let Some(s) = st.as_deref_mut() {
+            s.last_proj = Some(proj.clone());
+        }
         let (conv, new_conv) = match st.as_deref() {
             Some(s) => {
                 let (y, ns) = b.gdn_conv(&proj, &w.conv, &s.conv)?;
@@ -627,6 +648,13 @@ impl DevModel {
         if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_ssm) {
             s.ssm = ns;
         }
+        if let Some(s) = st.as_deref_mut() {
+            s.last_q = Some(q.clone());
+            s.last_k = Some(k.clone());
+            s.last_v = Some(v.clone());
+            s.last_g = Some(g.clone());
+            s.last_beta = Some(beta.clone());
+        }
         // norm_gated: те же буферы в форме [t·hv, vd] (zero-copy view)
         let flat = out3.view(vec![t * w.v_heads, w.v_dim]);
         let zflat = z.view(vec![t * w.v_heads, w.v_dim]);
@@ -635,10 +663,8 @@ impl DevModel {
         // z·σ(z) (гейт qwen35), а в Qwen4 reference — просто σ(z).
         let mut nrm = b.zeros(vec![t * w.v_heads, w.v_dim])?;
         b.rmsnorm_grouped(&flat, &w.norm, &mut nrm, w.v_dim, eps, false)?;
-        let mut sg = b.zeros(vec![t * w.v_heads, w.v_dim])?;
-        b.sigmoid(&zflat, &mut sg)?;
         let mut gn = b.zeros(vec![t * w.v_heads, w.v_dim])?;
-        b.mul(&nrm, &sg, &mut gn)?;
+        b.sigmoid_mul(&nrm, &zflat, &mut gn)?;
         // out_proj ждёт [t, hv·vd] (головы подряд в строке), а norm_gated дал
         // [t·hv, vd]: тот же буфер, другая форма.
         let gn2 = gn.view_offset(vec![t, value_dim], 0);
@@ -752,6 +778,7 @@ impl DevModel {
                 gemm_nt(b, x, &w.idx_qk, &mut idx)?;
                 let mut ik = b.zeros(vec![t, w.idx_dim])?;
                 b.slice_last(&idx, &mut ik, w.idx_heads * w.idx_dim)?;
+                qs.last_idx_k = Some(ik.clone());
                 qs.update_pooled(
                     b,
                     &self.cfg,
@@ -1176,35 +1203,28 @@ impl DevModel {
                     let routed_v = routed.view_restricted(vec![t, h]);
                     b.moe_slots_combine(&down_y, &wts, &routed_v, t, w.top_k, h)?;
                 } else {
-                    for r in 0..t {
-                        let xr = b.row_view(x, t, h, r)?; // [1,1,h]
-                        let ids_r = b.row_view(&ids, t, w.top_k, r)?;
-                        let mut gate_y = b.zeros(vec![w.top_k, inter])?;
-                        b.moe_experts_mv_nvfp4_slots(
-                            &xr, gate, &ids_r, gate_gs, &mut gate_y, inter, w.top_k,
-                        )?;
-                        let mut up_y = b.zeros(vec![w.top_k, inter])?;
-                        b.moe_experts_mv_nvfp4_slots(
-                            &xr, up, &ids_r, up_gs, &mut up_y, inter, w.top_k,
-                        )?;
-                        let mut sg = b.zeros(vec![w.top_k, inter])?;
-                        b.silu(&gate_y, &mut sg)?;
-                        let mut act = b.zeros(vec![w.top_k, inter])?;
-                        b.mul(&sg, &up_y, &mut act)?;
-                        let mut down_y = b.zeros(vec![w.top_k, h])?;
-                        b.moe_experts_mv_nvfp4_slots_multi(
-                            &act, down, &ids_r, down_gs, &mut down_y, h, w.top_k,
-                        )?;
-                        let wts_r = b.row_view(&wts, t, w.top_k, r)?;
-                        let acc = b.inkling_moe_acc(
-                            &down_y,
-                            &wts_r.view(vec![1, w.top_k]),
-                            1,
-                            w.top_k,
-                            h,
-                        )?;
-                        b.row_write(&routed, &acc.view(vec![1, 1, h]), r)?;
-                    }
+                    // Батчевый слот-путь (декод/малое t/верификация спека):
+                    // один запуск на проекцию по всем токенам, combine одним
+                    // вызовом (вместо 3·t слот-запусков и inkling/row_write).
+                    let total = t * w.top_k;
+                    let mut gate_y = b.zeros(vec![total, inter])?;
+                    b.moe_experts_mv_nvfp4_slots_batch(
+                        x, gate, &ids, gate_gs, &gate_y, inter, w.top_k, t,
+                    )?;
+                    let mut up_y = b.zeros(vec![total, inter])?;
+                    b.moe_experts_mv_nvfp4_slots_batch(
+                        x, up, &ids, up_gs, &up_y, inter, w.top_k, t,
+                    )?;
+                    let mut sg = b.zeros(vec![total, inter])?;
+                    b.silu(&gate_y, &mut sg)?;
+                    let mut act = b.zeros(vec![total, inter])?;
+                    b.mul(&sg, &up_y, &mut act)?;
+                    let mut down_y = b.zeros(vec![total, h])?;
+                    b.moe_experts_mv_nvfp4_slots_multi_batch(
+                        &act, down, &ids, down_gs, &down_y, h, total,
+                    )?;
+                    let routed_v = routed.view_restricted(vec![t, h]);
+                    b.moe_slots_combine(&down_y, &wts, &routed_v, t, w.top_k, h)?;
                 }
             }
         }

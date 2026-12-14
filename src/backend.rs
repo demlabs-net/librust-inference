@@ -2972,6 +2972,22 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// y = silu(x·c) (Qwen4 HC: масштаб + активация одним ядром).
+    fn scale_silu(&self, x: &Tensor, y: &Tensor, c: f32) -> Result<(), BackendError> {
+        let t = self.zeros(x.shape().to_vec())?;
+        self.scale(x, &t, c)?;
+        self.silu(&t, y)
+    }
+
+    /// y = 2·sigmoid(x·pre) (HC inject: масштаб+sigmoid+×2 одним ядром).
+    fn sigmoid_scale2(&self, x: &Tensor, y: &Tensor, pre: f32) -> Result<(), BackendError> {
+        let t = self.zeros(x.shape().to_vec())?;
+        let t2 = self.zeros(x.shape().to_vec())?;
+        self.scale(x, &t, pre)?;
+        self.sigmoid(&t, &t2)?;
+        self.scale(&t2, y, 2.0)
+    }
+
     /// Row-wise scale: X (rows, D) · w (rows,) → Y (rows, D) (each row scaled
     /// by its scalar). Used for per-sample weights.
     fn mul_rows(&self, x: &Tensor, w: &Tensor, y: &Tensor) -> Result<(), BackendError>;
@@ -3051,6 +3067,42 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Батчевый слот-GEMV (t токенов за один запуск; Qwen4 spec-верификация
+    /// и декод): `x` [t, k], `ids` [t, top], `y` [t·top, rows].
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_mv_nvfp4_slots_batch(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _ids: &Tensor,
+        _gs: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _top: usize,
+        _t: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_experts_mv_nvfp4_slots_batch: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Батчевый multi-x слот-GEMV: `x` [slots, k], `ids` [slots],
+    /// `y` [slots, rows] (down-проекция).
+    fn moe_experts_mv_nvfp4_slots_multi_batch(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _ids: &Tensor,
+        _gs: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _slots: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_experts_mv_nvfp4_slots_multi_batch: бэкенд не умеет".into(),
+        ))
+    }
+
     /// Банковый декод-GEMV MoE по `nvfp4_rg16` (Qwen4):
     /// `y[row] = Σ_t top_w[t] · gs[id_t] · bank[id_t, row, :] · x`.
     /// `bank` — упакованные строки `[E·rows, k]`, `ids`/`top_w` — выход
@@ -3109,6 +3161,20 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Top-k по строкам f32 [rows, vocab] → `ids_out`/`vals_out` [rows, k] f32
+    /// (селектор DFlash2 без D2H всего словаря). Детерминированный radix-select.
+    fn topk_rows(
+        &self,
+        _logits: &Tensor,
+        _k: usize,
+        _ids_out: &Tensor,
+        _vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "topk_rows: бэкенд не умеет".into(),
+        ))
+    }
+
     /// Свернуть слоты экспертов MoE: `out[tok, col] = Σ_k wts[tok,k] ·
     /// y[tok·top_k + k, col]`.
     fn moe_slots_combine(
@@ -3160,6 +3226,19 @@ pub trait Backend: Send + Sync {
         Err(BackendError::UnsupportedFormat(
             "sum_rows_grouped: бэкенд не умеет".into(),
         ))
+    }
+
+    /// Как sum_rows_grouped, но с умножением результата на скаляр `scale`.
+    fn sum_rows_grouped_scaled(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        groups: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        let t = self.zeros(y.shape().to_vec())?;
+        self.sum_rows_grouped(x, &t, groups)?;
+        self.scale(&t, y, scale)
     }
 
     /// Раскладка выхода блока по потокам hyper-connections:

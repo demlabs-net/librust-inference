@@ -46,6 +46,9 @@ pub struct Selector {
     pub hidden: Tensor,
     pub rank: usize,
     pub top_k: usize,
+    /// Готовая host-копия кодбуков (safetensors-загрузка): select() читает
+    /// её без D2H 500 МиБ с устройства на каждый черновик (на GB10 это ~2 с).
+    pub host: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
 /// DFlash-драфтер.
@@ -68,6 +71,26 @@ pub struct DFlashModel {
     pub extract_layers: Vec<usize>,
     /// MASK-токен диффузии (из GGUF KV tokenizer.ggml.mask_token_id).
     pub mask_token: u32,
+    /// Множитель логитов драфтера (DFlash2 output_multiplier, дефолт 1.0).
+    pub output_multiplier: f32,
+    /// Кэш codebook'ов селектора на хосте (иначе 500 МиБ D2H на каждый draft).
+    pub sel_cache: std::sync::OnceLock<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+}
+
+/// y = x·Wᵀ без копирования веса (Linear.forward требует владения Tensor;
+/// clone() для CudaF16/CudaBF16 — глубокая копия веса, на DFlash2 это
+/// 1 ГиБ lm_head × каждый черновой шаг и ~все веса драфтера).
+fn linear_nt(
+    backend: &dyn Backend,
+    w: &Tensor,
+    x: &Tensor,
+) -> Result<Tensor, BackendError> {
+    let (b, t, d) = (x.shape()[0], x.shape()[1], x.shape()[2]);
+    let out = w.shape()[0];
+    let x2 = x.view_restricted(vec![b * t, d]);
+    let y = backend.zeros(vec![b * t, out])?;
+    backend.gemm_nt(&x2, w, &y)?;
+    Ok(y.view_restricted(vec![b, t, out]))
 }
 
 impl DFlashModel {
@@ -213,6 +236,7 @@ impl DFlashModel {
                 hidden: up_f32("selector_hidden", vec![rank, cfg.dim])?,
                 rank,
                 top_k,
+                host: None,
             })
         } else {
             None
@@ -260,6 +284,8 @@ impl DFlashModel {
             conv_group,
             extract_layers,
             mask_token,
+            output_multiplier: 1.0,
+            sel_cache: std::sync::OnceLock::new(),
         })
     }
 
@@ -446,6 +472,31 @@ impl DFlashModel {
                     .collect()
             })
             .unwrap_or_default();
+        // DFlash2 (RadixArk) конфиг: conv/selector/окно/множитель лежат в
+        // dflash_config; у v1 их нет — дефолты сохраняют прежнее поведение.
+        let dcfg_u = |k: &str| -> Option<usize> {
+            dflash.get(k).and_then(|v| v.as_u64()).map(|v| v as usize)
+        };
+        let conv_kernel = dcfg_u("conv_kernel_size").unwrap_or(0);
+        let conv_group = dcfg_u("conv_group_size").unwrap_or(1);
+        if conv_group == 0 {
+            return Err(BackendError::Shape(
+                "dflash config: conv_group_size == 0".into(),
+            ));
+        }
+        let sel_rank = dcfg_u("selector_rank");
+        let sel_top_k = dcfg_u("selector_top_k");
+        let output_multiplier = dflash
+            .get("output_multiplier")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
+        let sliding_window = cfgj
+            .get("use_sliding_window")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            .then(|| g("sliding_window").ok())
+            .flatten();
         let dim = g("hidden_size")?;
         let n_layers = g("num_hidden_layers")?;
         // N (iter-10): the safetensors config reader had NONE of the
@@ -471,7 +522,7 @@ impl DFlashModel {
             rope_theta: f("rope_theta", 1e6),
             rope_max_seq: g("max_position_embeddings").unwrap_or(8192),
             norm_eps: f("rms_norm_eps", 1e-6),
-            swa_window: None,
+            swa_window: sliding_window,
             mrope_sections: None,
             n_deepstack: None,
         };
@@ -512,9 +563,25 @@ impl DFlashModel {
                     "mlp.gate_proj.weight" => "ffn_gate.weight",
                     "mlp.up_proj.weight" => "ffn_up.weight",
                     "mlp.down_proj.weight" => "ffn_down.weight",
+                    "attention_conv.base_kernel" => "attn_conv_base",
+                    "attention_conv.kernel_projection.weight" => "attn_conv_proj",
+                    "mlp_conv.base_kernel" => "ffn_conv_base",
+                    "mlp_conv.kernel_projection.weight" => "ffn_conv_proj",
                     _ => return None,
                 };
                 return Some(format!("blk.{k}.{mapped}"));
+            }
+            match name {
+                "candidate_selector.predecessor_codebook" => {
+                    return Some("selector_predecessor".into());
+                }
+                "candidate_selector.successor_codebook" => {
+                    return Some("selector_successor".into());
+                }
+                "candidate_selector.hidden_projection.weight" => {
+                    return Some("selector_hidden".into());
+                }
+                _ => {}
             }
             None
         };
@@ -556,18 +623,20 @@ impl DFlashModel {
                 data: &buf,
             }],
         };
-        Self::load_with_selector(
+        let mut m = Self::load_with_selector(
             backend,
             &wm,
             cfg,
             block_size,
-            0,
-            1,
+            conv_kernel,
+            conv_group,
             target_layers,
             mask_token,
-            None,
-            None,
-        )
+            sel_rank,
+            sel_top_k,
+        )?;
+        m.output_multiplier = output_multiplier;
+        Ok(m)
     }
 
     /// Диагностическая загрузка с транспонированием 2D-весов (гипотеза
@@ -700,19 +769,28 @@ impl DFlashModel {
                     "DFlash: метаданные селектора нулевые (rank={rank}, top_k={top_k})"
                 )));
             }
-            let up_f32 = |name: &str, shape: Vec<usize>| -> Result<Tensor, BackendError> {
-                let f = dequant_f32(
-                    getw(name)
-                        .ok_or_else(|| BackendError::Shape(format!("missing tensor {name}")))?,
-                );
-                backend.from_cpu_f32(&f, shape)
-            };
+            let pred_f = dequant_f32(
+                getw("selector_predecessor")
+                    .ok_or_else(|| BackendError::Shape("missing tensor selector_predecessor".into()))?,
+            );
+            let succ_f = dequant_f32(
+                getw("selector_successor")
+                    .ok_or_else(|| BackendError::Shape("missing tensor selector_successor".into()))?,
+            );
+            let hid_f = dequant_f32(
+                getw("selector_hidden")
+                    .ok_or_else(|| BackendError::Shape("missing tensor selector_hidden".into()))?,
+            );
+            let predecessor = backend.from_cpu_f32(&pred_f, vec![m.cfg.vocab_size, rank])?;
+            let successor = backend.from_cpu_f32(&succ_f, vec![m.cfg.vocab_size, rank])?;
+            let hidden = backend.from_cpu_f32(&hid_f, vec![rank, m.cfg.dim])?;
             m.selector = Some(Selector {
-                predecessor: up_f32("selector_predecessor", vec![m.cfg.vocab_size, rank])?,
-                successor: up_f32("selector_successor", vec![m.cfg.vocab_size, rank])?,
-                hidden: up_f32("selector_hidden", vec![rank, m.cfg.dim])?,
+                predecessor,
+                successor,
+                hidden,
                 rank,
                 top_k,
+                host: Some((pred_f, succ_f, hid_f)),
             });
         } else if has_meta {
             tracing::warn!(
@@ -748,11 +826,7 @@ impl DFlashModel {
             for (i, layer) in self.layers.iter().enumerate() {
                 let kv_size = self.cfg.n_kv_heads * self.cfg.head_dim;
                 let q_size = self.cfg.n_heads * self.cfg.head_dim;
-                let qkv = crate::nn::Linear {
-                    w: layer.dense.attn.wqkv.clone().expect("wqkv"),
-                    b: None,
-                }
-                .forward(backend, &enc)?;
+                let qkv = linear_nt(backend, layer.dense.attn.wqkv.as_ref().expect("wqkv"), &enc)?;
                 let k = crate::nn::slice_last(backend, &qkv, kv_size, q_size)?;
                 let v = crate::nn::slice_last(backend, &qkv, kv_size, q_size + kv_size)?;
                 // k_norm (как в спеке: Kcur = k_norm(Kcur) перед rope)
@@ -907,11 +981,7 @@ impl DFlashModel {
                 }
                 let q_size = attn.n_heads * attn.head_dim;
                 let kv_size = attn.n_kv_heads * attn.head_dim;
-                let qkv = crate::nn::Linear {
-                    w: attn.wqkv.clone().expect("wqkv"),
-                    b: None,
-                }
-                .forward(backend, &h)?;
+                let qkv = linear_nt(backend, attn.wqkv.as_ref().expect("wqkv"), &h)?;
                 let q = crate::nn::slice_last(backend, &qkv, q_size, 0)?;
                 let k = crate::nn::slice_last(backend, &qkv, kv_size, q_size)?;
                 let v = crate::nn::slice_last(backend, &qkv, kv_size, q_size + kv_size)?;
@@ -961,11 +1031,7 @@ impl DFlashModel {
                 // прямая инъекция фич (z-lab: concat([k_ctx, k_noise])) —
                 // k_ctx на [pos..pos+ctx), noise следом — кэш непрерывен
                 if let Some(e) = &enc {
-                    let qkv2 = crate::nn::Linear {
-                        w: attn.wqkv.clone().expect("wqkv"),
-                        b: None,
-                    }
-                    .forward(backend, e)?;
+                    let qkv2 = linear_nt(backend, attn.wqkv.as_ref().expect("wqkv"), e)?;
                     let kc = crate::nn::slice_last(backend, &qkv2, kv_size, q_size)?;
                     let vc = crate::nn::slice_last(backend, &qkv2, kv_size, q_size + kv_size)?;
                     let kc = match &attn.k_norm {
@@ -1005,11 +1071,7 @@ impl DFlashModel {
                     attn.n_kv_heads,
                     attn.head_dim,
                 )?;
-                let mut cur = crate::nn::Linear {
-                    w: attn.wo.clone(),
-                    b: None,
-                }
-                .forward(backend, &attn_out)?;
+                let mut cur = linear_nt(backend, &attn.wo, &attn_out)?;
                 if let (Some(d), Some(b)) = (&attn_dyn, &layer.attn_conv.base) {
                     cur = conv_side(backend, &cur, b, d, 1, self.block_size)?;
                 }
@@ -1032,11 +1094,12 @@ impl DFlashModel {
                 sync(&format!("слой {i}"), &mut t0, &x)?;
             }
             let hidden = self.out_norm.forward(backend, &x)?;
-            let logits = crate::nn::Linear {
-                w: lm_head.clone(),
-                b: None,
+            let mut logits = linear_nt(backend, lm_head, &hidden)?;
+            if (self.output_multiplier - 1.0).abs() > 1e-9 {
+                let scaled = backend.zeros(logits.shape().to_vec())?;
+                backend.scale(&logits, &scaled, self.output_multiplier)?;
+                logits = scaled;
             }
-            .forward(backend, &hidden)?;
             sync("lm_head", &mut t0, &logits)?;
             Ok(DiffusionResult { logits, hidden })
         })();
@@ -1076,55 +1139,100 @@ impl DFlashModel {
         // top_k=0 из битых метаданных дал бы пустые cand-строки и панику на
         // cand[pos][best] (ревью Ф2.9).
         let (rank, top_k) = (sel.rank, sel.top_k.max(1).min(vocab));
-        let lg = backend.to_cpu_f32(logits)?; // [T, V]
-        let hd = backend.to_cpu_f32(hidden)?; // [T, D]
+        let dbg_sel = std::env::var("LLM_DBG_SELECT").is_ok();
+        let mut t_sel = std::time::Instant::now();
+        let mut ms_topk = 0.0f64;
+        let mut ms_hd = 0.0f64;
+        let mut ms_proj = 0.0f64;
+        // hidden [1, T, D] остаётся на устройстве: проекция в ранг — gemm_nt
+        // по селекторному hidden [rank, D] (без D2H скрытых на CPU).
+        let hd_dim = hidden.numel() / t.max(1);
+        let h2 = hidden.view_restricted(vec![t, hd_dim]);
+        let mut proj_t = backend.zeros(vec![t, rank])?;
+        backend.gemm_nt(&h2, &sel.hidden, &mut proj_t)?;
+        if dbg_sel { ms_hd = t_sel.elapsed().as_secs_f64() * 1e3; t_sel = std::time::Instant::now(); }
         // ggml-порядок: prev/next [vocab, rank], hidden [rank, D]
-        let pd = backend.to_cpu_f32(&sel.predecessor)?; // [V, rank]
-        let sd = backend.to_cpu_f32(&sel.successor)?;
-        let hw = backend.to_cpu_f32(&sel.hidden)?; // [rank, D]
-        // top-k кандидаты и unary-логиты по каждой позиции
+        let (pd, sd, hw): (&[f32], &[f32], &[f32]) = if let Some(h) = &sel.host {
+            (h.0.as_slice(), h.1.as_slice(), h.2.as_slice())
+        } else {
+            match self.sel_cache.get() {
+                Some(v) => (v.0.as_slice(), v.1.as_slice(), v.2.as_slice()),
+                None => {
+                    let v = (
+                        backend.to_cpu_f32(&sel.predecessor)?, // [V, rank]
+                        backend.to_cpu_f32(&sel.successor)?,
+                        backend.to_cpu_f32(&sel.hidden)?, // [rank, D]
+                    );
+                    let _ = self.sel_cache.set(v);
+                    let v = self.sel_cache.get().expect("sel_cache");
+                    (v.0.as_slice(), v.1.as_slice(), v.2.as_slice())
+                }
+            }
+        };
+        // top-k кандидаты и unary-логиты по каждой позиции: GPU radix-select
+        // (на GPU без D2H словаря; CPU-фолбэк — если бэкенд не умеет).
         let mut cand = vec![vec![0u32; top_k]; t];
         let mut unary = vec![vec![0f32; top_k]; t];
-        for pos in 0..t {
-            let row = &lg[pos * vocab..(pos + 1) * vocab];
-            // Топ-k через select_nth: полная сортировка 150–250k элементов ×
-            // t позиций на КАЖДЫЙ черновой блок была самым дорогим хвостом
-            // селектора (ревью Ф2.9). NaN-логит — Equal (устойчиво, как было).
-            let cmp = |&a: &usize, &b: &usize| {
-                row[b]
-                    .partial_cmp(&row[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            };
-            if top_k < vocab {
-                let mut idx: Vec<usize> = (0..vocab).collect();
-                let (head, pivot, _) = idx.select_nth_unstable_by(top_k - 1, cmp);
-                let mut top: Vec<usize> = head.to_vec();
-                top.push(*pivot);
-                top.sort_unstable_by(cmp);
-                for (k, &i) in top.iter().enumerate() {
-                    cand[pos][k] = i as u32;
-                    unary[pos][k] = row[i];
+        if top_k < vocab
+            && let (Ok(ids_t), Ok(vals_t)) = (
+                backend.zeros(vec![t, top_k]),
+                backend.zeros(vec![t, top_k]),
+            )
+            && backend.topk_rows(logits, top_k, &ids_t, &vals_t).is_ok()
+            && let (Ok(iv), Ok(vv)) =
+                (backend.to_cpu_f32(&ids_t), backend.to_cpu_f32(&vals_t))
+        {
+            for pos in 0..t {
+                let mut pairs: Vec<(u32, f32)> = (0..top_k)
+                    .map(|k| (iv[pos * top_k + k].round() as u32, vv[pos * top_k + k]))
+                    .collect();
+                pairs.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.0.cmp(&b.0))
+                });
+                for (k, (id, val)) in pairs.into_iter().enumerate() {
+                    cand[pos][k] = id;
+                    unary[pos][k] = val;
                 }
-            } else {
-                let mut idx: Vec<usize> = (0..vocab).collect();
-                idx.sort_unstable_by(cmp);
-                for k in 0..top_k {
-                    cand[pos][k] = idx[k] as u32;
-                    unary[pos][k] = row[idx[k]];
+            }
+        } else {
+            let lg = backend.to_cpu_f32(logits)?; // [T, V]
+            for pos in 0..t {
+                let row = &lg[pos * vocab..(pos + 1) * vocab];
+                let cmp = |&a: &usize, &b: &usize| {
+                    row[b]
+                        .partial_cmp(&row[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                };
+                if top_k < vocab {
+                    let mut idx: Vec<usize> = (0..vocab).collect();
+                    let (head, pivot, _) = idx.select_nth_unstable_by(top_k - 1, cmp);
+                    let mut top: Vec<usize> = head.to_vec();
+                    top.push(*pivot);
+                    top.sort_unstable_by(cmp);
+                    for (k, &i) in top.iter().enumerate() {
+                        cand[pos][k] = i as u32;
+                        unary[pos][k] = row[i];
+                    }
+                } else {
+                    let mut idx: Vec<usize> = (0..vocab).collect();
+                    idx.sort_unstable_by(cmp);
+                    for k in 0..top_k {
+                        cand[pos][k] = idx[k] as u32;
+                        unary[pos][k] = row[idx[k]];
+                    }
                 }
             }
         }
-        // скрытые → ранг: hid[pos][r] = Σ_d hidden[pos,d]·hw[r,d]
+        if dbg_sel { ms_topk = t_sel.elapsed().as_secs_f64() * 1e3; t_sel = std::time::Instant::now(); }
+        // скрытые → ранг уже посчитаны на GPU (proj_t [T, rank]); качаем 8×256.
+        let hv = backend.to_cpu_f32(&proj_t)?;
         let mut hid = vec![vec![0f32; rank]; t];
         for pos in 0..t {
-            for r in 0..rank {
-                let mut acc = 0.0f32;
-                for d in 0..self.cfg.dim {
-                    acc += hd[pos * self.cfg.dim + d] * hw[r * self.cfg.dim + d];
-                }
-                hid[pos][r] = acc;
-            }
+            hid[pos].copy_from_slice(&hv[pos * rank..(pos + 1) * rank]);
         }
+        if dbg_sel { ms_proj = t_sel.elapsed().as_secs_f64() * 1e3; }
         // жадный путь: на позиции 1 предшественник — ЯКОРЬ (фактический токен
         // позиции 0; у эталона score_run(1, 1, anchor_ids)), на позициях i>1 —
         // выбранный кандидат i−1. Прежний cand[0][0] (top-1 логитов якорной
@@ -1153,6 +1261,12 @@ impl DFlashModel {
             // (черновик не сэмплирован из этого распределения) — ревью Ф2.9.
             probs.push(1.0);
             pred = cand[pos][best];
+        }
+        if dbg_sel {
+            eprintln!(
+                "select: hd {ms_hd:.2} ms, topk {ms_topk:.2} ms, proj {ms_proj:.2} ms, total {:.2} ms",
+                (ms_hd + ms_topk + ms_proj)
+            );
         }
         Ok(SelectResult { tokens, probs })
     }

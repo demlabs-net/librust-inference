@@ -230,21 +230,36 @@ impl CudaBackend {
         let c = c.as_cuda_mut();
         let grid_x = n.div_ceil(256);
         let act = self.activation_dtype();
-        let (tiled_name, splitk_name): (&'static str, &'static str) = match (b_suf, act) {
-            ("bf16", crate::dtype::Dtype::F16) => {
+        let small = m > 1 && m <= 8;
+        let (tiled_name, splitk_name): (&'static str, &'static str) = match (b_suf, act, small) {
+            ("bf16", crate::dtype::Dtype::F16, false) => {
                 ("gemm_halfw_tiled_f16_bf16", "gemm_halfw_splitk_f16_bf16")
             }
-            ("bf16", crate::dtype::Dtype::BF16) => {
+            ("bf16", crate::dtype::Dtype::F16, true) => {
+                ("gemm_halfw_tiled8_f16_bf16", "gemm_halfw_splitk_f16_bf16")
+            }
+            ("bf16", crate::dtype::Dtype::BF16, false) => {
                 ("gemm_halfw_tiled_bf16_bf16", "gemm_halfw_splitk_bf16_bf16")
             }
-            ("bf16", _) => ("gemm_halfw_tiled_f32_bf16", "gemm_halfw_splitk_f32_bf16"),
-            ("f16", crate::dtype::Dtype::F16) => {
+            ("bf16", crate::dtype::Dtype::BF16, true) => {
+                ("gemm_halfw_tiled8_bf16_bf16", "gemm_halfw_splitk_bf16_bf16")
+            }
+            ("bf16", _, false) => ("gemm_halfw_tiled_f32_bf16", "gemm_halfw_splitk_f32_bf16"),
+            ("bf16", _, true) => ("gemm_halfw_tiled8_f32_bf16", "gemm_halfw_splitk_f32_bf16"),
+            ("f16", crate::dtype::Dtype::F16, false) => {
                 ("gemm_halfw_tiled_f16_f16", "gemm_halfw_splitk_f16_f16")
             }
-            ("f16", crate::dtype::Dtype::BF16) => {
+            ("f16", crate::dtype::Dtype::F16, true) => {
+                ("gemm_halfw_tiled8_f16_f16", "gemm_halfw_splitk_f16_f16")
+            }
+            ("f16", crate::dtype::Dtype::BF16, false) => {
                 ("gemm_halfw_tiled_bf16_f16", "gemm_halfw_splitk_bf16_f16")
             }
-            ("f16", _) => ("gemm_halfw_tiled_f32_f16", "gemm_halfw_splitk_f32_f16"),
+            ("f16", crate::dtype::Dtype::BF16, true) => {
+                ("gemm_halfw_tiled8_bf16_f16", "gemm_halfw_splitk_bf16_f16")
+            }
+            ("f16", _, false) => ("gemm_halfw_tiled_f32_f16", "gemm_halfw_splitk_f32_f16"),
+            ("f16", _, true) => ("gemm_halfw_tiled8_f32_f16", "gemm_halfw_splitk_f32_f16"),
             _ => unreachable!("gemm_halfw_nt: unknown weight suffix {b_suf}"),
         };
         let a_arg: KernA = match act {
@@ -273,7 +288,8 @@ impl CudaBackend {
             // slice already saturates the grid (or S=1 by budget) the kernel
             // writes C directly (no partial, no reduce).
             let nsup = k >> 5;
-            let grid_y = m.div_ceil(32);
+            let bm = if small { 8usize } else { 32usize };
+            let grid_y = m.div_ceil(bm);
             let base_blocks = grid_x * grid_y;
             let target_blocks = 128usize;
             let mut slices = target_blocks.div_ceil(base_blocks.max(1)).clamp(1, 16);

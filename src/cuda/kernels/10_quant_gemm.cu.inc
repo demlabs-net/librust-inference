@@ -527,18 +527,17 @@ DEFINE_HALFW_NAIVE(bf16, __nv_bfloat16)
 // staged in shared per k-block (one coalesced 128 B row per warp); B rows
 // are 64 B contiguous segments — the strided rows share 128 B L1 lines
 // across adjacent k-blocks (same locality as the split-k direct reads).
-#define DEFINE_HALFW_TILED(ASUF, BSUF, AT, BT)                                \
-extern "C" __global__ void gemm_halfw_tiled_##ASUF##_##BSUF(                  \
+#define DEFINE_HALFW_TILED(NAME, ASUF, BSUF, AT, BT, BM)                      \
+extern "C" __global__ void NAME##ASUF##_##BSUF(                               \
     const AT* __restrict__ A,          /* (m, k) row-major activations */     \
     const BT* __restrict__ B,          /* kb-major (kb·n + col)·32 halves */  \
     float* __restrict__ Cpart,         /* (S·m, n) — grid.z k-slices */        \
     int m, int k, int n, int slices)                                           \
 {                                                                             \
-    const int BM = 32;                                                        \
     const int BN = 256;                                                       \
     const int BP = BN + 1;                                                    \
     __shared__ float Bs[32 * BP];       /* T[j][col] — padded transpose */    \
-    __shared__ float As[BM * 33];       /* A-tile: 32 rows × 32 cols + pad */ \
+    __shared__ float As[BM * 33];       /* A-tile: BM rows × 32 cols + pad */  \
     int tid = threadIdx.x;                                                    \
     int col0 = blockIdx.x * BN;                                               \
     int r0 = blockIdx.y * BM;                                                 \
@@ -595,12 +594,20 @@ extern "C" __global__ void gemm_halfw_tiled_##ASUF##_##BSUF(                  \
     }                                                                         \
 }
 
-DEFINE_HALFW_TILED(f32, f16, float, __half)
-DEFINE_HALFW_TILED(f16, f16, __half, __half)
-DEFINE_HALFW_TILED(bf16, f16, __nv_bfloat16, __half)
-DEFINE_HALFW_TILED(f32, bf16, float, __nv_bfloat16)
-DEFINE_HALFW_TILED(f16, bf16, __half, __nv_bfloat16)
-DEFINE_HALFW_TILED(bf16, bf16, __nv_bfloat16, __nv_bfloat16)
+DEFINE_HALFW_TILED(gemm_halfw_tiled_, f32, f16, float, __half, 32)
+DEFINE_HALFW_TILED(gemm_halfw_tiled_, f16, f16, __half, __half, 32)
+DEFINE_HALFW_TILED(gemm_halfw_tiled_, bf16, f16, __nv_bfloat16, __half, 32)
+DEFINE_HALFW_TILED(gemm_halfw_tiled_, f32, bf16, float, __nv_bfloat16, 32)
+DEFINE_HALFW_TILED(gemm_halfw_tiled_, f16, bf16, __half, __nv_bfloat16, 32)
+DEFINE_HALFW_TILED(gemm_halfw_tiled_, bf16, bf16, __nv_bfloat16, __nv_bfloat16, 32)
+// Малый prefill/верификация спека (m ≤ 8): BM=8 вместо 32 — 4× меньше
+// холостых FMA (вес читается один раз, активации те же).
+DEFINE_HALFW_TILED(gemm_halfw_tiled8_, f32, f16, float, __half, 8)
+DEFINE_HALFW_TILED(gemm_halfw_tiled8_, f16, f16, __half, __half, 8)
+DEFINE_HALFW_TILED(gemm_halfw_tiled8_, bf16, f16, __nv_bfloat16, __half, 8)
+DEFINE_HALFW_TILED(gemm_halfw_tiled8_, f32, bf16, float, __nv_bfloat16, 8)
+DEFINE_HALFW_TILED(gemm_halfw_tiled8_, f16, bf16, __half, __nv_bfloat16, 8)
+DEFINE_HALFW_TILED(gemm_halfw_tiled8_, bf16, bf16, __nv_bfloat16, __nv_bfloat16, 8)
 
 // ─────────────── Q8_0 tiled GEMM (m > 1), kb-major B ───────────────
 // Same structure as the half-weight tiled: block per (32 rows × 256 cols),
@@ -1230,4 +1237,103 @@ extern "C" __global__ void gemv_bf16_kb_f32(
         acc += __shfl_down_sync(0xffffffffu, acc, off);
     }
     if (lane == 0) y[row] = acc;
+}
+
+// Малый батч m≤8 по kb-major bf16/f16-весам: тот же варп-на-строку доступ к
+// весу, что и GEMV (227 ГБ/с на lm_head), но вес читается один раз на все
+// m токенов — активации x[t] переиспользуют загруженный uint4.
+extern "C" __global__ void gemv_bf16_kb_multi_f32(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ y,
+    int n, int k, int m, int row0)
+{
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const int nkb = k >> 5;
+    const int kb0 = lane >> 2;
+    const int j0 = (lane & 3) * 8;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int kb = kb0; kb < nkb; kb += 8) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(
+            w + (size_t)(kb * n + row) * 32 + j0);
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        float wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(bh[j]);
+        for (int t = 0; t < m; ++t) {
+            const float* xt = x + (size_t)(row0 + t) * k + kb * 32 + j0;
+            const float4 x0 = *reinterpret_cast<const float4*>(xt);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+            const float* xf0 = reinterpret_cast<const float*>(&x0);
+            const float* xf1 = reinterpret_cast<const float*>(&x1);
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s += wf[j] * xf0[j];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s += wf[4 + j] * xf1[j];
+            acc[t] += s;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= m) break;
+        float a = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) y[(size_t)(row0 + t) * n + row] = a;
+    }
+}
+
+extern "C" __global__ void gemv_f16_kb_multi_f32(
+    const float* __restrict__ x,
+    const __half* __restrict__ w,
+    float* __restrict__ y,
+    int n, int k, int m, int row0)
+{
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const int nkb = k >> 5;
+    const int kb0 = lane >> 2;
+    const int j0 = (lane & 3) * 8;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int kb = kb0; kb < nkb; kb += 8) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(
+            w + (size_t)(kb * n + row) * 32 + j0);
+        const __half* bh = reinterpret_cast<const __half*>(&wv);
+        float wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __half2float(bh[j]);
+        for (int t = 0; t < m; ++t) {
+            const float* xt = x + (size_t)(row0 + t) * k + kb * 32 + j0;
+            const float4 x0 = *reinterpret_cast<const float4*>(xt);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+            const float* xf0 = reinterpret_cast<const float*>(&x0);
+            const float* xf1 = reinterpret_cast<const float*>(&x1);
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s += wf[j] * xf0[j];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s += wf[4 + j] * xf1[j];
+            acc[t] += s;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= m) break;
+        float a = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) y[(size_t)(row0 + t) * n + row] = a;
+    }
 }

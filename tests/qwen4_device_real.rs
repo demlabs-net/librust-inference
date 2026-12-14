@@ -560,3 +560,98 @@ fn qsa_branch_debug_scan() {
         );
     }
 }
+
+/// Откат состояний после greedy-верификации (KV/QSA/GDN/PLE) == обычному
+/// forward принятого префикса: сравнение логитов и следующего шага.
+#[test]
+fn device_verify_spec_rollback_matches_ar() {
+    let (Ok(np), Ok(op), Ok(_td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_* не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("short_ru"))
+        .unwrap();
+    let ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let model = load_real(&n, cfg.clone(), &gpu).expect("загрузка весов");
+    let taps = [20usize, 24, 28, 32, 36];
+    let argmax = |v: &[f32]| v.iter().enumerate().fold(0usize, |bi, (i, &x)| if x > v[bi] { i } else { bi }) as u32;
+    // AR-хвост из 7 токенов (F32 KV, чтобы исключить шум квантизации).
+    let mut a = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32).unwrap();
+    let mut lg = a.forward(&model, &gpu, &ids).unwrap();
+    let mut seq = Vec::new();
+    for _ in 0..7 {
+        let tok = argmax(&lg);
+        seq.push(tok);
+        lg = a.forward(&model, &gpu, &[tok]).unwrap();
+    }
+    eprintln!("AR seq={seq:?}");
+    // Полное принятие: черновики = seq[1..6].
+    let mut b1 = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32).unwrap();
+    b1.forward_extract_chunked(&model, &gpu, &ids, &taps, 4096).unwrap();
+    let out = b1
+        .verify_spec_greedy(&model, &gpu, seq[0], &seq[1..6], &taps)
+        .unwrap();
+    assert_eq!(out.accepted_len, 6);
+    assert_eq!(out.n_draft_accepted, 5);
+    assert_eq!(out.accepted, seq[..6].to_vec());
+    assert_eq!(out.extract.len(), 5);
+    assert_eq!(out.extract[0].shape()[0], 6);
+    assert_eq!(argmax(&out.logits), seq[6], "полное принятие: следующий токен");
+    // Частичный отказ: черновики [seq1, WRONG, seq3, seq4].
+    let mut b2 = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32).unwrap();
+    b2.forward_extract_chunked(&model, &gpu, &ids, &taps, 4096).unwrap();
+    let wrong = (seq[2] + 1) % cfg.vocab as u32;
+    let draft = [seq[1], wrong, seq[3], seq4_check(&seq)];
+    let out2 = b2
+        .verify_spec_greedy(&model, &gpu, seq[0], &draft, &taps)
+        .unwrap();
+    assert_eq!(out2.n_draft_accepted, 1);
+    assert_eq!(out2.accepted_len, 2);
+    assert_eq!(out2.accepted, vec![seq[0], seq[1], seq[2]]);
+    assert_eq!(argmax(&out2.logits), seq[2], "после отката логиты = AR на [seq0,seq1]");
+    // Продолжение после отката: добавить пересэмпл seq2 и сверить следующий токен.
+    let lg2 = b2.forward(&model, &gpu, &[seq[2]]).unwrap();
+    assert_eq!(argmax(&lg2), seq[3], "состояния после отката == AR");
+    // Отказ на первом черновике (accepted_len=1).
+    let mut b3 = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32).unwrap();
+    b3.forward_extract_chunked(&model, &gpu, &ids, &taps, 4096).unwrap();
+    let wrong0 = (seq[1] + 1) % cfg.vocab as u32;
+    let out3 = b3
+        .verify_spec_greedy(&model, &gpu, seq[0], &[wrong0, seq[2], seq[3]], &taps)
+        .unwrap();
+    assert_eq!(out3.accepted_len, 1);
+    assert_eq!(out3.n_draft_accepted, 0);
+    assert_eq!(out3.accepted, vec![seq[0], seq[1]]);
+    assert_eq!(argmax(&out3.logits), seq[1]);
+    let lg3 = b3.forward(&model, &gpu, &[seq[1]]).unwrap();
+    assert_eq!(argmax(&lg3), seq[2], "откат к accepted_len=1 == AR");
+    eprintln!("verify_spec rollback: full/partial/first-reject OK");
+}
+
+fn seq4_check(seq: &[u32]) -> u32 {
+    seq[4]
+}

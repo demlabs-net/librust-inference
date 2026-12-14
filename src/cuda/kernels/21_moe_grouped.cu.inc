@@ -125,3 +125,81 @@ extern "C" __global__ void moe_slots_combine_f32(
     for (int k = 0; k < top_k; ++k) s += wb[k] * yb[(size_t)k * h + col];
     out[idx] = s;
 }
+
+// Батчевый слот-GEMV (малое t: верификация спека/декод): один запуск на
+// все t токенов, сетка (rows, t), варп на слот-эксперта. Веса читаются те же
+// (дубли экспертов между токенами не дедуплицируются), но уходят серийные
+// запуски и растёт заполнение GPU.
+extern "C" __global__ void moe_experts_mv_slots_batch_nvfp4_rg16_f32(
+    const float* __restrict__ x,
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ ids,
+    const float* __restrict__ gs,
+    float* __restrict__ y,
+    int rows, int k, int row_bytes, int top)
+{
+    const int row = blockIdx.x;
+    const int tok = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (warp >= top) return;
+    const int e = (int)ids[tok * top + warp];
+    const size_t expert_bytes = (size_t)rows * (size_t)row_bytes;
+    const unsigned char* base =
+        w + (size_t)e * expert_bytes + (size_t)row * (size_t)row_bytes;
+    const unsigned char* sp = base + (size_t)(k >> 1);
+    const float* xs = x + (size_t)tok * (size_t)k;
+    const float g = gs[e];
+    const int nb = k >> 4;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = lane; b < nb; b += 64) {
+        a0 += nvfp4_rg16_block(base, sp, xs, b, g);
+        const int b2 = b + 32;
+        if (b2 < nb) a1 += nvfp4_rg16_block(base, sp, xs, b2, g);
+    }
+    float acc = a0 + a1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[((size_t)tok * top + warp) * rows + row] = acc;
+    }
+}
+
+// Батчевый multi-x слот-GEMV (down-проекция): вход строки = слот; блок
+// обрабатывает 8 слотов, сетка (rows, ceil(slots/8)).
+extern "C" __global__ void moe_experts_mv_slots_multi_batch_nvfp4_rg16_f32(
+    const float* __restrict__ x,
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ ids,
+    const float* __restrict__ gs,
+    float* __restrict__ y,
+    int rows, int k, int row_bytes, int slots)
+{
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int s = blockIdx.y * 8 + warp;
+    if (s >= slots) return;
+    const int e = (int)ids[s];
+    const size_t expert_bytes = (size_t)rows * (size_t)row_bytes;
+    const unsigned char* base =
+        w + (size_t)e * expert_bytes + (size_t)row * (size_t)row_bytes;
+    const unsigned char* sp = base + (size_t)(k >> 1);
+    const float* xs = x + (size_t)s * (size_t)k;
+    const float g = gs[e];
+    const int nb = k >> 4;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = lane; b < nb; b += 64) {
+        a0 += nvfp4_rg16_block(base, sp, xs, b, g);
+        const int b2 = b + 32;
+        if (b2 < nb) a1 += nvfp4_rg16_block(base, sp, xs, b2, g);
+    }
+    float acc = a0 + a1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[(size_t)s * rows + row] = acc;
+}

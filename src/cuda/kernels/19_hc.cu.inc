@@ -15,6 +15,20 @@ extern "C" __global__ void sum_rows_grouped_f32(
     y[(size_t)i * d + j] = acc;
 }
 
+// То же с масштабом результата (HC: mixed = mean потоков одним ядром).
+extern "C" __global__ void sum_rows_grouped_scaled_f32(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int rows, int d, int groups, float scale)
+{
+    const int i = blockIdx.x;
+    const int j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (i >= rows / groups || j >= d) return;
+    float acc = 0.0f;
+    for (int c = 0; c < groups; ++c) acc += x[(size_t)(i * groups + c) * d + j];
+    y[(size_t)i * d + j] = acc * scale;
+}
+
 // y[t, c*D + k] = block[t, k] * w[t, c]  (block [T, D], w [T, groups])
 extern "C" __global__ void hc_scatter_f32(
     const float* __restrict__ block,

@@ -216,9 +216,63 @@ macro_rules! cuda_backend_gemm {
                 la.arg(&k32);
                 return unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err);
             }
+            let multi_ok = k >= 32
+                && k.is_multiple_of(32)
+                && matches!(a.inner, crate::backend::TensorInner::Cuda(_))
+                && (m <= 8 || (m <= 32 && n <= 4096));
+            if m >= 2 && multi_ok {
+                let f = self.function("gemv_bf16_kb_multi_f32")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (n.div_ceil(8) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let (n32, k32) = (n as i32, k as i32);
+                for row0 in (0..m).step_by(8) {
+                    let mc = (m - row0).min(8);
+                    let (mc32, r032) = (mc as i32, row0 as i32);
+                    let mut la = self.launcher(&f);
+                    la.arg(a.as_cuda());
+                    la.arg(b16);
+                    la.arg(c.as_cuda());
+                    la.arg(&n32);
+                    la.arg(&k32);
+                    la.arg(&mc32);
+                    la.arg(&r032);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                }
+                return Ok(());
+            }
             return self.gemm_halfw_nt(a, b16, c, m, k, n, "bf16");
         }
         if let crate::backend::TensorInner::CudaF16(b16) = &b.inner {
+            let multi_ok = k >= 32
+                && k.is_multiple_of(32)
+                && matches!(a.inner, crate::backend::TensorInner::Cuda(_))
+                && (m <= 8 || (m <= 32 && n <= 4096));
+            if m >= 1 && multi_ok {
+                let f = self.function("gemv_f16_kb_multi_f32")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (n.div_ceil(8) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let (n32, k32) = (n as i32, k as i32);
+                for row0 in (0..m).step_by(8) {
+                    let mc = (m - row0).min(8);
+                    let (mc32, r032) = (mc as i32, row0 as i32);
+                    let mut la = self.launcher(&f);
+                    la.arg(a.as_cuda());
+                    la.arg(b16);
+                    la.arg(c.as_cuda());
+                    la.arg(&n32);
+                    la.arg(&k32);
+                    la.arg(&mc32);
+                    la.arg(&r032);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                }
+                return Ok(());
+            }
             return self.gemm_halfw_nt(a, b16, c, m, k, n, "f16");
         }
         // Row-major C[m,n] = A[m,k]·B[n,k]ᵀ. B read as column-major [k,n] is

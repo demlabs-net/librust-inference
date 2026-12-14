@@ -75,6 +75,17 @@ extern "C" __global__ void elementwise_f32(
             r = a + sp - 0.08f * a - 0.035f;
             break;
         }
+        case 18: {                                    // scale_silu: silu(x*c)
+            float v = a * c;
+            r = v / (1.0f + expf(-v));
+            break;
+        }
+        case 19:                                      // sigmoid(x) * y
+            r = (1.0f / (1.0f + expf(-a))) * b;
+            break;
+        case 20:                                      // 2*sigmoid(x*c) (HC inject)
+            r = 2.0f / (1.0f + expf(-a * c));
+            break;
         default: r = a; break;
     }
     out[i] = r;

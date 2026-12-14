@@ -1239,3 +1239,43 @@ fn grouped_moe_gemm_matches_reference() {
         assert!(worst < 2e-4, "div={div} grouped MoE Δmax {worst}");
     }
 }
+
+#[test]
+fn argmax_rows_gpu_matches_host() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let rows = 3usize;
+    let vocab = 37usize;
+    let data: Vec<f32> = (0..rows * vocab)
+        .map(|i| {
+            let r = i / vocab;
+            let c = i % vocab;
+            if (r, c) == (1, 5) || (r, c) == (1, 30) {
+                7.5
+            } else {
+                ((i * 13 + 7) % 29) as f32 * 0.05 - 0.7
+            }
+        })
+        .collect();
+    let t = gpu.from_cpu_f32(&data, vec![rows, vocab]).unwrap();
+    let (ids, lse) = gpu.argmax_rows(&t, None).unwrap();
+    assert_eq!(ids.len(), rows);
+    assert_eq!(lse.len(), rows);
+    for r in 0..rows {
+        let row = &data[r * vocab..(r + 1) * vocab];
+        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+        for (i, &v) in row.iter().enumerate() {
+            if v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+        let sum: f32 = row.iter().map(|&v| (v - bv).exp()).sum();
+        assert_eq!(ids[r] as usize, bi, "row {r}");
+        assert!((lse[r] - sum.ln()).abs() < 1e-4, "lse row {r}: {} vs {}", lse[r], sum.ln());
+    }
+    // tie: (1,5) и (1,30) равны — берём меньший индекс
+    assert_eq!(ids[1], 5);
+}

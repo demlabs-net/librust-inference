@@ -36,3 +36,5 @@
 #include "kernels/19_hc.cu.inc"
 #include "kernels/20_qsa.cu.inc"
 #include "kernels/21_moe_grouped.cu.inc"
+#include "kernels/22_argmax.cu.inc"
+#include "kernels/23_topk.cu.inc"

@@ -86,6 +86,16 @@ macro_rules! cuda_backend_elementwise {
     fn scale(&self, x: &Tensor, y: &Tensor, c: f32) -> Result<(), BackendError> {
         self.elementwise(ElemOp::Scale, x, None, y, c)
     }
+    fn scale_silu(&self, x: &Tensor, y: &Tensor, c: f32) -> Result<(), BackendError> {
+        self.elementwise(ElemOp::ScaleSilu, x, None, y, c)
+    }
+    fn sigmoid_mul(&self, x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        // y = x · sigmoid(gate): kernel case 19 = sigmoid(a)·b.
+        self.elementwise(ElemOp::SigmoidMul, gate, Some(x), y, 0.0)
+    }
+    fn sigmoid_scale2(&self, x: &Tensor, y: &Tensor, pre: f32) -> Result<(), BackendError> {
+        self.elementwise(ElemOp::SigmoidScale2, x, None, y, pre)
+    }
     fn add_bias(&self, x: &Tensor, bias: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         let n = x.numel();
         let cols = bias.numel() as i32;

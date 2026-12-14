@@ -15,6 +15,14 @@ fn main() {
         (2100, 512, 2048),   // MoE shared gate
         (28, 8192, 256),
         (28, 256, 8192),
+        (8, 248320, 2048),  // lm_head draft block
+        (1, 248320, 2048),
+        (8, 8192, 2048),    // GDN qkv
+        (8, 4096, 2048),    // GDN z / out
+        (8, 2048, 4096),    // GDN out
+        (8, 512, 2048),     // MoE shared gate
+        (8, 2048, 8192),    // HC down m=8
+        (8, 8192, 256),     // HC up m=8
     ];
     for (m, n, k) in shapes {
         let wb: Vec<half::bf16> = (0..n * k).map(|i| half::bf16::from_f32(((i % 17) as f32 - 8.0) * 0.01)).collect();
@@ -39,6 +47,20 @@ fn main() {
             ms,
             flops / (ms * 1e6)
         );
+        if (m, n, k) == (8, 248320, 2048) {
+            let t_cl = Instant::now();
+            let wc = w.clone();
+            gpu.synchronize().unwrap();
+            eprintln!("  clone bf16 weight: {:.2} ms", t_cl.elapsed().as_secs_f64() * 1e3);
+            let cc = gpu.zeros(vec![m, n]).unwrap();
+            for _ in 0..2 { gpu.gemm_nt(&at, &wc, &cc).unwrap(); }
+            gpu.synchronize().unwrap();
+            let t2 = Instant::now();
+            for _ in 0..reps { gpu.gemm_nt(&at, &wc, &cc).unwrap(); }
+            gpu.synchronize().unwrap();
+            let ms3 = t2.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            eprintln!("  cloned w gemm: {:.2} ms", ms3);
+        }
         // с аллокацией выходного тензора на каждый вызов (как в модели)
         let t1 = Instant::now();
         for _ in 0..reps {

@@ -27,6 +27,9 @@ pub struct DevQsaState {
     /// visible ≤ causal_limit (проверка паритета sparse==dense) или dense.
     pub force_sparse: bool,
     pub force_dense: bool,
+    /// Последние сырые idx_k-строки [t, idx_dim] (для отката спек-верификации:
+    /// переигровка update_pooled на принятом префиксе).
+    pub last_idx_k: Option<Tensor>,
 }
 
 impl DevQsaState {
@@ -43,6 +46,7 @@ impl DevQsaState {
             pending_rows: 0,
             force_sparse: false,
             force_dense: false,
+            last_idx_k: None,
         })
     }
 

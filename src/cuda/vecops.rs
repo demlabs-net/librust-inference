@@ -305,6 +305,39 @@ macro_rules! cuda_backend_vecops {
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
 
+    /// sum_rows_grouped с итоговым масштабом (HC mixed = mean потоков).
+    fn sum_rows_grouped_scaled(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        groups: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        let (rows, d) = (x.shape()[0], x.shape()[1]);
+        if groups == 0 || !rows.is_multiple_of(groups) || y.numel() != (rows / groups) * d {
+            return Err(BackendError::Shape(format!(
+                "sum_rows_grouped_scaled: rows={rows} groups={groups} d={d} y={}",
+                y.numel()
+            )));
+        }
+        let f = self.function("sum_rows_grouped_scaled_f32")?;
+        const BLOCK: usize = 128;
+        let cfg = LaunchConfig {
+            grid_dim: ((rows / groups) as u32, d.div_ceil(BLOCK) as u32, 1),
+            block_dim: (BLOCK as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (r32, d32, g32) = (rows as i32, d as i32, groups as i32);
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        la.arg(y.as_cuda());
+        la.arg(&r32);
+        la.arg(&d32);
+        la.arg(&g32);
+        la.arg(&scale);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
     /// Раскладка выхода блока по потокам HC: block [T, D] × w [T, groups] → Y [T, groups·D].
     fn hc_scatter(&self, block: &Tensor, w: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         let t = block.shape()[0];
@@ -365,6 +398,136 @@ macro_rules! cuda_backend_vecops {
         la.arg(&eps);
         la.arg(&one32);
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    /// GPU top-k по строкам f32 [rows, vocab] (radix-select порога).
+    fn topk_rows(
+        &self,
+        logits: &Tensor,
+        k: usize,
+        ids_out: &Tensor,
+        vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        let shape = logits.shape().to_vec();
+        let v = *shape.last().unwrap_or(&0);
+        let rows = logits.numel() / v.max(1);
+        if k == 0 || rows == 0 || v == 0 {
+            return Ok(());
+        }
+        if !matches!(logits.inner, crate::backend::TensorInner::Cuda(_)) {
+            return Err(BackendError::UnsupportedFormat(
+                "topk_rows: логиты не CUDA f32".into(),
+            ));
+        }
+        if ids_out.numel() != rows * k || vals_out.numel() != rows * k {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: out ids {} vals {} != {rows}·{k}",
+                ids_out.numel(),
+                vals_out.numel()
+            )));
+        }
+        if rows > 65535 {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: rows={rows} > 65535"
+            )));
+        }
+        let f = self.function("topk_rows_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (r32, v32, k32) = (rows as i32, v as i32, k as i32);
+        let mut la = self.launcher(&f);
+        la.arg(logits.as_cuda());
+        la.arg(ids_out.as_cuda());
+        la.arg(vals_out.as_cuda());
+        la.arg(&r32);
+        la.arg(&v32);
+        la.arg(&k32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    /// GPU argmax+logsumexp по строкам [rows, vocab] без D2H всего тензора.
+    /// history Some (repetition penalty) — CPU-фолбэк как в дефолте трейта.
+    fn argmax_rows(
+        &self,
+        logits: &Tensor,
+        history: Option<(&[u32], f32)>,
+    ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
+        let shape = logits.shape().to_vec();
+        let v = *shape.last().unwrap_or(&0);
+        let t = logits.numel() / v.max(1);
+        if t == 0 || v == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if history.is_some() || !matches!(logits.inner, crate::backend::TensorInner::Cuda(_)) {
+            let rows = self.to_cpu_f32(logits)?;
+            let mut ids = Vec::with_capacity(t);
+            let mut lse = Vec::with_capacity(t);
+            let mut row = vec![0f32; v];
+            for r in 0..t {
+                row.copy_from_slice(&rows[r * v..(r + 1) * v]);
+                if let Some((hist, penalty)) = history {
+                    crate::inference::sampling::apply_repetition_penalty_vec_unique(
+                        &mut row, hist, penalty,
+                    );
+                }
+                let mut best: Option<(usize, f32)> = None;
+                for (i, &l) in row.iter().enumerate() {
+                    let l = if l.is_finite() { l } else { f32::NEG_INFINITY };
+                    if best.is_none_or(|(_, bl)| l > bl) {
+                        best = Some((i, l));
+                    }
+                }
+                let (bi, bv) = best.unwrap_or((0, f32::NEG_INFINITY));
+                let mut sum = 0.0f32;
+                if bv > f32::NEG_INFINITY {
+                    for &l in row.iter() {
+                        if l.is_finite() {
+                            sum += (l - bv).exp();
+                        }
+                    }
+                }
+                ids.push(bi as u32);
+                lse.push(if bv > f32::NEG_INFINITY {
+                    sum.ln()
+                } else {
+                    f32::NEG_INFINITY
+                });
+            }
+            return Ok((ids, lse));
+        }
+        if t > 65535 {
+            return Err(BackendError::Shape(format!(
+                "argmax_rows: rows={t} > 65535 (grid.x)"
+            )));
+        }
+        let tmp = self
+            .stream
+            .alloc_zeros::<f32>(2 * t)
+            .map_err(map_err)?;
+        let f = self.function("argmax_rows_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (t as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (t32, v32) = (t as i32, v as i32);
+        let mut la = self.launcher(&f);
+        la.arg(logits.as_cuda());
+        la.arg(&tmp);
+        la.arg(&t32);
+        la.arg(&v32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        let got = self.stream.clone_dtoh(&tmp).map_err(map_err)?;
+        let mut ids = Vec::with_capacity(t);
+        let mut lse = Vec::with_capacity(t);
+        for r in 0..t {
+            ids.push(got[2 * r].round() as u32);
+            lse.push(got[2 * r + 1]);
+        }
+        Ok((ids, lse))
     }
     };
 }

@@ -46,6 +46,15 @@ struct PleSnap {
     ring: Tensor,
 }
 
+/// Снимок состояний сессии до спек-окна (для отката на принятый префикс).
+pub struct SpecSnap {
+    base_pos: usize,
+    base_tokens: usize,
+    qsa_snaps: Vec<Option<QsaSnap>>,
+    gdn_snaps: Vec<Option<GdnSnap>>,
+    ple_snap: Option<PleSnap>,
+}
+
 pub struct DevSession {
     pub kv: Vec<Option<KvCache>>,
     pub qsa: Vec<Option<DevQsaState>>,
@@ -531,44 +540,20 @@ impl DevSession {
         Ok((logits, taps, logits_all_opt))
     }
 
-    /// Greedy-верификация черновиков DFlash2/MTP одним forward'ом [id]+draft
-    /// с откатом всех состояний (KV/QSA/GDN/PLE) к принятому префиксу.
-    /// Возвращает принятые токены (последний при отказе — пересэмпл, в кэше
-    /// его нет), extract-тапы по всем строкам окна (after_extract драфтера
-    /// сам возьмёт первые accepted_len) и логиты последней принятой строки.
-    pub fn verify_spec_greedy(
-        &mut self,
+    /// Снимок состояний для отката спек-верификации (KV откатывается
+    /// truncate'ом; QSA pending, GDN conv+ssm ~60 МБ, PLE ring).
+    pub fn spec_snapshot(
+        &self,
         model: &DevModel,
         b: &dyn Backend,
-        id: u32,
-        draft: &[u32],
-        tap_layers: &[usize],
-    ) -> Result<Qwen4SpecOutcome, BackendError> {
-        if draft.is_empty() {
-            let mut ids = Vec::with_capacity(1);
-            ids.push(id);
-            let (logits, extract) =
-                self.forward_inner(model, b, &ids, true, tap_layers)?;
-            return Ok(Qwen4SpecOutcome {
-                accepted: vec![id],
-                accepted_len: 1,
-                n_draft_accepted: 0,
-                n_draft_verified: 0,
-                extract,
-                logits,
-            });
-        }
+    ) -> Result<SpecSnap, BackendError> {
         let cfg = &model.cfg;
-        let base_pos = self.pos;
-        let base_tokens = self.tokens.len();
-        // Снимки состояний до окна (дешёвые: pending QSA 10×2 КБ, GDN ~60 МБ,
-        // ring PLE 288 КБ; KV откатывается truncate'ом без копии).
         let mut qsa_snaps: Vec<Option<QsaSnap>> = Vec::with_capacity(cfg.n_layers);
         let mut gdn_snaps: Vec<Option<GdnSnap>> = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             if let Some(q) = self.qsa[i].as_ref() {
                 let n = cfg.idx_ratio * cfg.idx_head_dim;
-                let mut p = b.zeros(vec![cfg.idx_ratio, cfg.idx_head_dim])?;
+                let p = b.zeros(vec![cfg.idx_ratio, cfg.idx_head_dim])?;
                 b.copy_range(&q.pending, 0, &p, 0, n)?;
                 qsa_snaps.push(Some(QsaSnap {
                     nblocks: q.nblocks,
@@ -579,9 +564,9 @@ impl DevSession {
                 qsa_snaps.push(None);
             }
             if let Some(g) = self.gdn[i].as_ref() {
-                let mut conv = b.zeros(g.conv.shape().to_vec())?;
+                let conv = b.zeros(g.conv.shape().to_vec())?;
                 b.copy_range(&g.conv, 0, &conv, 0, g.conv.numel())?;
-                let mut ssm = b.zeros(g.ssm.shape().to_vec())?;
+                let ssm = b.zeros(g.ssm.shape().to_vec())?;
                 b.copy_range(&g.ssm, 0, &ssm, 0, g.ssm.numel())?;
                 gdn_snaps.push(Some(GdnSnap { conv, ssm }));
             } else {
@@ -589,55 +574,45 @@ impl DevSession {
             }
         }
         let ple_snap = if let Some(p) = self.ple.as_ref() {
-            let mut ring = b.zeros(p.ring.shape().to_vec())?;
+            let ring = b.zeros(p.ring.shape().to_vec())?;
             b.copy_range(&p.ring, 0, &ring, 0, p.ring.numel())?;
             Some(PleSnap { ring })
         } else {
             None
         };
-        let mut ids = Vec::with_capacity(1 + draft.len());
-        ids.push(id);
-        ids.extend_from_slice(draft);
-        let (_, extract, la_opt) =
-            self.forward_inner_raw(model, b, &ids, true, tap_layers, true)?;
-        let logits_all = la_opt.ok_or_else(|| {
-            BackendError::Shape("verify_spec_greedy: нет полных логитов".into())
-        })?;
-        let (am, _) = b.argmax_rows(&logits_all, None)?;
-        if am.len() < draft.len() {
-            return Err(BackendError::Shape(format!(
-                "verify_spec_greedy: argmax {} < draft {}",
-                am.len(),
-                draft.len()
-            )));
+        Ok(SpecSnap {
+            base_pos: self.pos,
+            base_tokens: self.tokens.len(),
+            qsa_snaps,
+            gdn_snaps,
+            ple_snap,
+        })
+    }
+
+    /// Откат состояний к `base_pos + accepted_len` (снимок делается до
+    /// forward'а верификации). KV-строки принятого префикса уже в кэше;
+    /// QSA/GDN/PLE переигрываются на принятом префиксе из last_* захватов.
+    pub fn spec_rollback(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        snap: &mut SpecSnap,
+        accepted_len: usize,
+    ) -> Result<(), BackendError> {
+        let cfg = &model.cfg;
+        let base_pos = snap.base_pos;
+        for c in self.kv.iter_mut().flatten() {
+            c.truncate(base_pos + accepted_len);
         }
-        let mut accepted = vec![id];
-        let mut n_verified = 0usize;
-        for (i, &d) in draft.iter().enumerate() {
-            if am[i] == d {
-                accepted.push(d);
-                n_verified += 1;
-            } else {
-                accepted.push(am[i]);
-                break;
-            }
-        }
-        let accepted_len = 1 + n_verified;
-        let total = ids.len();
-        if accepted_len < total {
-            // Откат KV: принятые строки уже лежат в кэше на [base..base+acc).
-            for c in self.kv.iter_mut().flatten() {
-                c.truncate(base_pos + accepted_len);
-            }
-            // QSA/GDN/PLE: переигровка state-update на принятом префиксе.
-            for i in 0..cfg.n_layers {
-                if let (Some(qs), Some(snap)) =
-                    (self.qsa[i].as_mut(), qsa_snaps[i].take())
-                {
-                    qs.nblocks = snap.nblocks;
-                    qs.pending_rows = snap.pending_rows;
-                    let n = cfg.idx_ratio * cfg.idx_head_dim;
-                    b.copy_range(&snap.pending, 0, &qs.pending, 0, n)?;
+        for i in 0..cfg.n_layers {
+            if let (Some(qs), Some(qsa_snap)) =
+                (self.qsa[i].as_mut(), snap.qsa_snaps[i].take())
+            {
+                qs.nblocks = qsa_snap.nblocks;
+                qs.pending_rows = qsa_snap.pending_rows;
+                let n = cfg.idx_ratio * cfg.idx_head_dim;
+                b.copy_range(&qsa_snap.pending, 0, &qs.pending, 0, n)?;
+                if accepted_len > 0 {
                     let w = model.layers[i]
                         .attn
                         .as_ref()
@@ -660,37 +635,45 @@ impl DevSession {
                         w.theta,
                     )?;
                 }
-                if let (Some(st), Some(gs)) =
-                    (self.gdn[i].as_mut(), gdn_snaps[i].take())
-                {
+            }
+            if let (Some(st), Some(gdn_snap)) =
+                (self.gdn[i].as_mut(), snap.gdn_snaps[i].take())
+            {
+                if accepted_len == 0 {
+                    st.conv = gdn_snap.conv;
+                    st.ssm = gdn_snap.ssm;
+                } else {
                     let g = model.layers[i]
                         .gdn
                         .as_ref()
                         .ok_or_else(|| BackendError::Shape("gdn без весов".into()))?;
-                    let conv_dim =
-                        g.k_heads * g.k_dim * 2 + g.v_heads * g.v_dim;
+                    let conv_dim = g.k_heads * g.k_dim * 2 + g.v_heads * g.v_dim;
                     let proj = st.last_proj.as_ref().ok_or_else(|| {
                         BackendError::Shape("gdn: нет last_proj для отката".into())
                     })?;
                     let proj_pref = proj.view_restricted(vec![accepted_len, conv_dim]);
-                    let (_, new_conv) = b.gdn_conv(&proj_pref, &g.conv, &gs.conv)?;
-                    let (hk, kd, hv, vd) =
-                        (g.k_heads, g.k_dim, g.v_heads, g.v_dim);
-                    let q = st.last_q.as_ref().and_then(|t| {
-                        Some(t.view_restricted(vec![accepted_len, hk, kd]))
-                    });
-                    let k = st.last_k.as_ref().and_then(|t| {
-                        Some(t.view_restricted(vec![accepted_len, hk, kd]))
-                    });
-                    let v = st.last_v.as_ref().and_then(|t| {
-                        Some(t.view_restricted(vec![accepted_len, hv, vd]))
-                    });
-                    let gv = st.last_g.as_ref().and_then(|t| {
-                        Some(t.view_restricted(vec![accepted_len, hv]))
-                    });
-                    let bv = st.last_beta.as_ref().and_then(|t| {
-                        Some(t.view_restricted(vec![accepted_len, hv]))
-                    });
+                    let (_, new_conv) = b.gdn_conv(&proj_pref, &g.conv, &gdn_snap.conv)?;
+                    let (hk, kd, hv, vd) = (g.k_heads, g.k_dim, g.v_heads, g.v_dim);
+                    let q = st
+                        .last_q
+                        .as_ref()
+                        .map(|t| t.view_restricted(vec![accepted_len, hk, kd]));
+                    let k = st
+                        .last_k
+                        .as_ref()
+                        .map(|t| t.view_restricted(vec![accepted_len, hk, kd]));
+                    let v = st
+                        .last_v
+                        .as_ref()
+                        .map(|t| t.view_restricted(vec![accepted_len, hv, vd]));
+                    let gv = st
+                        .last_g
+                        .as_ref()
+                        .map(|t| t.view_restricted(vec![accepted_len, hv]));
+                    let bv = st
+                        .last_beta
+                        .as_ref()
+                        .map(|t| t.view_restricted(vec![accepted_len, hv]));
                     let (q, k, v, gv, bv) = match (q, k, v, gv, bv) {
                         (Some(q), Some(k), Some(v), Some(gv), Some(bv)) => {
                             (q, k, v, gv, bv)
@@ -702,31 +685,111 @@ impl DevSession {
                         }
                     };
                     let (_, new_ssm) =
-                        b.gdn_delta_rule_rpt(&q, &k, &v, &gv, &bv, &gs.ssm)?;
+                        b.gdn_delta_rule_rpt(&q, &k, &v, &gv, &bv, &gdn_snap.ssm)?;
                     st.conv = new_conv;
                     st.ssm = new_ssm;
                 }
             }
-            if let (Some(p), Some(snap)) = (self.ple.as_mut(), ple_snap) {
+        }
+        if let Some(snap_ple) = snap.ple_snap.take() {
+            if let Some(p) = self.ple.as_mut() {
                 let width = cfg.hc_count * cfg.hidden;
                 let pad = (cfg.conv_k - 1) * cfg.ngram_size;
-                let normed = p
-                    .last_normed
-                    .clone()
-                    .ok_or_else(|| BackendError::Shape("ple: нет last_normed".into()))?;
-                p.ring = snap.ring;
-                let np = normed.view_restricted(vec![accepted_len, width]);
-                crate::qwen4_device::ple_advance_ring(
-                    b,
-                    &mut p.ring,
-                    &np,
-                    accepted_len,
-                    width,
-                    pad,
-                )?;
+                p.ring = snap_ple.ring;
+                if accepted_len > 0 {
+                    let normed = p
+                        .last_normed
+                        .clone()
+                        .ok_or_else(|| BackendError::Shape("ple: нет last_normed".into()))?;
+                    let np = normed.view_restricted(vec![accepted_len, width]);
+                    crate::qwen4_device::ple_advance_ring(
+                        b,
+                        &mut p.ring,
+                        &np,
+                        accepted_len,
+                        width,
+                        pad,
+                    )?;
+                }
             }
-            self.tokens.truncate(base_tokens + accepted_len);
-            self.pos = base_pos + accepted_len;
+        }
+        self.tokens.truncate(snap.base_tokens + accepted_len);
+        self.pos = base_pos + accepted_len;
+        Ok(())
+    }
+
+    /// Forward верификационного окна с полными логитами [t, vocab] и тапами.
+    pub fn forward_verify_logits(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+    ) -> Result<(Tensor, Vec<Tensor>), BackendError> {
+        let (_, extract, la) =
+            self.forward_inner_raw(model, b, ids, true, tap_layers, true)?;
+        let logits_all = la.ok_or_else(|| {
+            BackendError::Shape("forward_verify_logits: нет полных логитов".into())
+        })?;
+        Ok((logits_all, extract))
+    }
+
+    /// Greedy-верификация черновиков DFlash2/MTP одним forward'ом [id]+draft
+    /// с откатом всех состояний (KV/QSA/GDN/PLE) к принятому префиксу.
+    /// Возвращает принятые токены (последний при отказе — пересэмпл, в кэше
+    /// его нет), extract-тапы по всем строкам окна (after_extract драфтера
+    /// сам возьмёт первые accepted_len) и логиты последней принятой строки.
+    pub fn verify_spec_greedy(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        id: u32,
+        draft: &[u32],
+        tap_layers: &[usize],
+    ) -> Result<Qwen4SpecOutcome, BackendError> {
+        if draft.is_empty() {
+            let ids = [id];
+            let (logits, extract) =
+                self.forward_inner(model, b, &ids, true, tap_layers)?;
+            return Ok(Qwen4SpecOutcome {
+                accepted: vec![id],
+                accepted_len: 1,
+                n_draft_accepted: 0,
+                n_draft_verified: 0,
+                extract,
+                logits,
+            });
+        }
+        let cfg = &model.cfg;
+        let mut snap = self.spec_snapshot(model, b)?;
+        let mut ids = Vec::with_capacity(1 + draft.len());
+        ids.push(id);
+        ids.extend_from_slice(draft);
+        let (logits_all, extract) =
+            self.forward_verify_logits(model, b, &ids, tap_layers)?;
+        let (am, _) = b.argmax_rows(&logits_all, None)?;
+        if am.len() < draft.len() {
+            return Err(BackendError::Shape(format!(
+                "verify_spec_greedy: argmax {} < draft {}",
+                am.len(),
+                draft.len()
+            )));
+        }
+        let mut accepted = vec![id];
+        let mut n_verified = 0usize;
+        for (i, &d) in draft.iter().enumerate() {
+            if am[i] == d {
+                accepted.push(d);
+                n_verified += 1;
+            } else {
+                accepted.push(am[i]);
+                break;
+            }
+        }
+        let accepted_len = 1 + n_verified;
+        let total = ids.len();
+        if accepted_len < total {
+            self.spec_rollback(model, b, &mut snap, accepted_len)?;
         }
         let row_idx = accepted_len - 1;
         let row = b.row_view(&logits_all, total, cfg.vocab, row_idx)?;

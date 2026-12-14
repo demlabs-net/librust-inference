@@ -200,6 +200,114 @@ impl Tokenizer {
         }
     }
 
+    /// Загрузка HF `tokenizer.json` (Qwen4/смежные tiktoken-BPE): vocab как
+    /// есть (сырые байты), merges из `model.merges`, added_tokens — спец-куски
+    /// до BPE, EOG — общий список + im_end/endoftext. `vocab_size` — ширина
+    /// словаря модели (логты), чтобы словарь/декод покрывали все id.
+    pub fn from_hf_json(dir: &std::path::Path, vocab_size: Option<usize>) -> Result<Self, String> {
+        let path = dir.join("tokenizer.json");
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let model = v
+            .get("model")
+            .ok_or_else(|| "tokenizer.json: нет model".to_string())?;
+        let norm = |s: &str| -> Vec<u8> {
+            let b = s.as_bytes();
+            if b.len() == 6 && b[0] == b'<' && b[1] == b'0' && b[2] == b'x' && b[5] == b'>'
+                && let Ok(n) = u8::from_str_radix(&s[3..5], 16)
+            {
+                return vec![n];
+            }
+            b.to_vec()
+        };
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(|x| x.as_object())
+            .ok_or_else(|| "tokenizer.json: model.vocab не объект".to_string())?;
+        let mut max_id = 0usize;
+        for idv in vocab_obj.values() {
+            if let Some(id) = idv.as_u64() {
+                max_id = max_id.max(id as usize);
+            }
+        }
+        let mut added: Vec<(u32, Vec<u8>)> = Vec::new();
+        if let Some(arr) = v.get("added_tokens").and_then(|x| x.as_array()) {
+            for t in arr {
+                let id = t.get("id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let content = t.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                max_id = max_id.max(id as usize);
+                added.push((id, content.as_bytes().to_vec()));
+            }
+        }
+        let size = vocab_size.unwrap_or(0).max(max_id + 1);
+        let mut pieces: Vec<Vec<u8>> = vec![Vec::new(); size];
+        let mut id_of: HashMap<Vec<u8>, u32> = HashMap::with_capacity(vocab_obj.len());
+        for (k, idv) in vocab_obj {
+            let id = idv.as_u64().unwrap_or(0) as u32;
+            let piece = norm(k);
+            if (id as usize) < pieces.len() {
+                pieces[id as usize] = piece.clone();
+            }
+            id_of.insert(piece, id);
+        }
+        let mut merges = Vec::new();
+        if let Some(arr) = model.get("merges").and_then(|x| x.as_array()) {
+            for m in arr {
+                let (l, r) = if let Some(s) = m.as_str() {
+                    s.split_once(' ')
+                        .ok_or_else(|| format!("bad merge `{s}`"))?
+                } else if let Some(pair) = m.as_array() {
+                    let l = pair.first().and_then(|x| x.as_str()).ok_or("bad merge")?;
+                    let r = pair.get(1).and_then(|x| x.as_str()).ok_or("bad merge")?;
+                    (l, r)
+                } else {
+                    return Err("merge не строка/массив".into());
+                };
+                let lb = norm(l);
+                let rb = norm(r);
+                let li = *id_of
+                    .get(&lb)
+                    .ok_or_else(|| format!("merge left {l:?} отсутствует"))?;
+                let ri = *id_of
+                    .get(&rb)
+                    .ok_or_else(|| format!("merge right {r:?} отсутствует"))?;
+                let mut merged = lb;
+                merged.extend_from_slice(&rb);
+                let mi = *id_of
+                    .get(&merged)
+                    .ok_or_else(|| format!("merge result {l:?}+{r:?} отсутствует"))?;
+                merges.push(((li, ri), mi));
+            }
+        }
+        let mut tok = Self::from_parts(pieces, merges, None, None, None);
+        for (id, content) in &added {
+            tok.add_special(content.clone(), *id);
+            if (*id as usize) < tok.vocab.len() {
+                tok.vocab[*id as usize] = content.clone();
+            }
+        }
+        // eog: все конечные спец-токены из списка + added-токены с такими
+        // текстами (from_parts строил по vocab ДО добавления special).
+        for (id, content) in &added {
+            if content == b"<|im_end|>"
+                || content == b"<|endoftext|>"
+                || EOG_TEXTS.iter().any(|t| t.as_bytes() == content.as_slice())
+            {
+                tok.add_eog(*id);
+            }
+        }
+        if let Some((id, _)) = added.iter().find(|(_, c)| c == b"<|endoftext|>") {
+            tok.eos = Some(*id);
+        } else if let Some((id, _)) = added.iter().find(|(_, c)| c == b"<|im_end|>") {
+            tok.eos = Some(*id);
+        }
+        if let Some((id, _)) = added.iter().find(|(_, c)| c == b"<|im_start|>") {
+            tok.bos = Some(*id);
+        }
+        Ok(tok.with_pre(PreTokenizer::Qwen35))
+    }
+
     /// Токен завершает генерацию (EOG-набор, см. поле `eog`).
     pub fn is_eog(&self, id: u32) -> bool {
         self.eog.binary_search(&id).is_ok()

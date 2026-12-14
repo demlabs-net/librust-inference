@@ -109,6 +109,7 @@ pub mod qwen4;
 pub mod qwen4_attn;
 pub mod qwen4_device;
 pub mod qwen4_device_real;
+pub mod qwen4_llm;
 pub mod qwen4_gdn;
 pub mod qwen4_model;
 pub mod qwen4_ops;

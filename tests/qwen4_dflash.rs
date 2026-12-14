@@ -255,6 +255,9 @@ fn dflash2_spec_greedy_short_matches_ar() {
             out_tokens.push(t);
             history.push(t);
         }
+        if out_tokens.len() >= n_gen {
+            break;
+        }
         drafter
             .after_extract(&gpu, &out.extract, sess.pos, n_ok)
             .expect("after_extract window");
@@ -277,6 +280,145 @@ fn dflash2_spec_greedy_short_matches_ar() {
         verify_time * 1e3 / n_steps.max(1) as f64,
         (spec_dt - t_pf) * 1e3 / (n_gen.saturating_sub(1)).max(1) as f64
     );
+    assert_eq!(out_tokens.len(), n_gen, "длина spec");
     eprintln!("  spec: {:?}\n  ar:   {:?}\n  match prefix {match_prefix}/{n_gen}, text={text:?}", out_tokens, want);
     assert_eq!(match_prefix, n_gen, "спек-вывод != AR (лосслессность)");
+}
+
+/// Qwen4Llm (CausalLm) + общий драйвер спека: prefill_extract_last / decode_spec
+/// с DFlash2-драфтером; greedy-вывод совпадает с AR на том же Qwen4Llm.
+#[test]
+fn qwen4_llm_dflash_decode_spec_matches_ar() {
+    let (Ok(np), Ok(op), Ok(_td), Ok(dp)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+        std::env::var("QWEN4_DFLASH2"),
+    ) else {
+        eprintln!("QWEN4_* не заданы — пропуск");
+        return;
+    };
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    use rust_inference::inference::generate::CausalLm;
+    use rust_inference::qwen4_llm::Qwen4Llm;
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some("short_ru"))
+        .unwrap();
+    let ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let mut model = Qwen4Llm::load_ninfer(std::path::Path::new(&np), &gpu).expect("qwen4 llm");
+    let mut drafter = model
+        .make_dflash_drafter(&gpu, std::path::Path::new(&dp))
+        .expect("dflash drafter");
+    let n_gen = std::env::var("QWEN4_DFLASH_GEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(24usize);
+    let layers = drafter.target_layers().to_vec();
+    let argmax_t = |t: &rust_inference::backend::Tensor| -> u32 {
+        gpu.argmax_rows(t, None).unwrap().0[0]
+    };
+    let sp = rust_inference::inference::sampling::SamplingParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        repetition_penalty: 1.0,
+        seed: None,
+        min_p: 0.0,
+    };
+    drafter.reset();
+    let (lg, extract) = model
+        .prefill_extract_last(&gpu, &ids, &layers)
+        .expect("prefill_extract_last");
+    drafter
+        .after_extract(&gpu, &extract, ids.len(), ids.len())
+        .expect("after_extract prefill");
+    let mut history = ids.clone();
+    let mut spec_out = Vec::with_capacity(n_gen);
+    let mut next = argmax_t(&lg);
+    let mut rng = None;
+    let mut steps = 0usize;
+    let mut acc_drafts = 0usize;
+    loop {
+        spec_out.push(next);
+        history.push(next);
+        if spec_out.len() >= n_gen {
+            break;
+        }
+        let (draft, probs) = drafter.draft(&gpu, &history, 7);
+        if draft.is_empty() {
+            let lg = model.decode(&gpu, next).expect("decode fallback");
+            next = argmax_t(&lg);
+            continue;
+        }
+        let out = model
+            .decode_spec(
+                &gpu,
+                next,
+                &draft,
+                &probs,
+                &mut rng,
+                &layers,
+                true,
+                &history,
+                &sp,
+            )
+            .expect("decode_spec");
+        steps += 1;
+        acc_drafts += out.n_draft_accepted;
+        let n_ok = out.n_draft_accepted + 1;
+        for &t in &out.accepted[1..n_ok] {
+            if spec_out.len() >= n_gen {
+                break;
+            }
+            spec_out.push(t);
+            history.push(t);
+        }
+        if spec_out.len() >= n_gen {
+            break;
+        }
+        drafter
+            .after_extract(&gpu, &out.extract, model.context_len(), n_ok)
+            .expect("after_extract window");
+        if n_ok < out.accepted.len() {
+            next = *out.accepted.last().unwrap();
+        } else {
+            next = argmax_t(&out.logits);
+        }
+    }
+    model.reset_cache(&gpu).expect("reset_cache");
+    let lg = model.prefill_last(&gpu, &ids).expect("prefill_last AR");
+    let mut ar_out = Vec::with_capacity(n_gen);
+    let mut next = argmax_t(&lg);
+    loop {
+        ar_out.push(next);
+        if ar_out.len() >= n_gen {
+            break;
+        }
+        let lg = model.decode(&gpu, next).expect("decode AR");
+        next = argmax_t(&lg);
+    }
+    assert_eq!(spec_out.len(), n_gen);
+    assert_eq!(ar_out.len(), n_gen);
+    eprintln!(
+        "Qwen4Llm spec: {} токенов, шагов {steps}, принято {acc_drafts} (avg {:.2})",
+        spec_out.len(),
+        acc_drafts as f64 / steps.max(1) as f64
+    );
+    assert_eq!(spec_out, ar_out, "Qwen4Llm spec != AR");
 }

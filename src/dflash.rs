@@ -963,20 +963,38 @@ impl DFlashModel {
             // и q при [pos .. pos+t). Раньше k_ctx крутили на [pos..pos+ctx)
             // — сдвиг rope на ctx поворачивал инжект (только хвост маски
             // видел контекст) — приёмка деградировала.
-            // Скользящее окно драфтера (DFlash2 sliding_window=2048): маска
-            // по АБСОЛЮТНЫМ позициям (строка j кэша = row_base + j). Лог-блок
-            // видит последние `window` ключей; само блок-внимание двунаправлено.
-            let mask_t: Option<Tensor> = if let Some(w) = self.cfg.swa_window {
+            // Маска драфтера как в эталоне (`_attention_mask`): каузальная
+            // и скользящее окно 2048, по АБСОЛЮТНЫМ позициям (строка j кэша =
+            // row_base + j). Внутри шумового блока causal (row qi видит
+            // noise-строки ≤ qi), а не двунаправленно: будущие строки блока
+            // давали черновикам контекст, которого у таргета на этих позициях
+            // ещё нет (приёмка на длинной генерации падала до ~1.9 AL).
+            let need_mask = self.cfg.swa_window.is_some() || t > 1;
+            let mask_t: Option<Tensor> = if need_mask {
+                let w = self.cfg.swa_window.unwrap_or(usize::MAX);
                 let tkv_mask = past_len + ctx + t;
                 let mut m = vec![0.0f32; t * tkv_mask];
                 let mut any = false;
                 for qi in 0..t {
                     let qpos = pos + qi;
+                    // окно: key_abs >= qpos+1−w
                     let lo_abs = (qpos + 1).saturating_sub(w);
-                    let lo = lo_abs.saturating_sub(self.row_base).min(tkv_mask);
+                    let lo = lo_abs
+                        .saturating_sub(self.row_base)
+                        .min(tkv_mask);
                     if lo > 0 {
                         any = true;
                         for j in 0..lo {
+                            m[qi * tkv_mask + j] = -1e9;
+                        }
+                    }
+                    // каузальность: key_abs <= qpos
+                    let key_end = (qpos + 1)
+                        .saturating_sub(self.row_base)
+                        .min(tkv_mask);
+                    if key_end < tkv_mask {
+                        any = true;
+                        for j in key_end..tkv_mask {
                             m[qi * tkv_mask + j] = -1e9;
                         }
                     }

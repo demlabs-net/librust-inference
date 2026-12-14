@@ -1006,6 +1006,15 @@ pub fn generate<M: CausalLm + ?Sized>(
                 let nv = out.n_draft_verified;
                 spec_stats.accepted += nv as u64;
                 spec_stats.rejected += (draft_tokens.len() - nv) as u64;
+                if std::env::var("LLM_DBG_SPEC").is_ok() {
+                    eprintln!(
+                        "SPEC step: hist={} drafts={:?} accepted_n={} accepted={:?}",
+                        history.len(),
+                        draft_tokens,
+                        nv,
+                        out.accepted
+                    );
+                }
                 // Принятые черновики — настоящие токены: стримим их (не
                 // дальше лимита max_tokens).
                 for &t in &out.accepted[1..n_ok] {

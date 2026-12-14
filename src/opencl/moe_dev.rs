@@ -41,6 +41,13 @@ pub(crate) const SRC: &str = r#"
 #define ROWS_IQ4 1
 #endif
 
+// kvalues_iq4nl из ggml — в __constant (на Adreno таблица-буфер в глобальной
+// памяти в 3,5 раза медленнее: бенч 14.12 — 1,193 против 0,344 мс/МБ).
+// Дрейф-гард с IQ4NL_KV — тест iq4nl_kv_const_matches_host.
+__constant float IQ4NL_KVC[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+    1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f};
+
 inline float f16f_e(uint hb)
 {
     const uint sign = (hb & 0x8000u) << 16;
@@ -227,14 +234,14 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
             const uint8 b8 = (uint8)(bb.s0, bb.s1, bb.s2, bb.s3,
                                      bb.s4, bb.s5, bb.s6, bb.s7);
             const uint8 nib = high ? (b8 >> 4) : (b8 & 0xFu);
-            w[r][0] = d * KVTAB[nib.s0];
-            w[r][1] = d * KVTAB[nib.s1];
-            w[r][2] = d * KVTAB[nib.s2];
-            w[r][3] = d * KVTAB[nib.s3];
-            w[r][4] = d * KVTAB[nib.s4];
-            w[r][5] = d * KVTAB[nib.s5];
-            w[r][6] = d * KVTAB[nib.s6];
-            w[r][7] = d * KVTAB[nib.s7];
+            w[r][0] = d * IQ4NL_KVC[nib.s0];
+            w[r][1] = d * IQ4NL_KVC[nib.s1];
+            w[r][2] = d * IQ4NL_KVC[nib.s2];
+            w[r][3] = d * IQ4NL_KVC[nib.s3];
+            w[r][4] = d * IQ4NL_KVC[nib.s4];
+            w[r][5] = d * IQ4NL_KVC[nib.s5];
+            w[r][6] = d * IQ4NL_KVC[nib.s6];
+            w[r][7] = d * IQ4NL_KVC[nib.s7];
         }
 
         for (int tt = 0; tt < ntok; ++tt) {
@@ -447,14 +454,14 @@ __kernel void iq4nl_experts_row_dev(__global const float* KVTAB,
         const uint8 b8 = (uint8)(bb.s0, bb.s1, bb.s2, bb.s3,
                                  bb.s4, bb.s5, bb.s6, bb.s7);
         const uint8 nib = high ? (b8 >> 4) : (b8 & 0xFu);
-        a0 += d * KVTAB[nib.s0] * xp[k0 + 0];
-        a1 += d * KVTAB[nib.s1] * xp[k0 + 1];
-        a2 += d * KVTAB[nib.s2] * xp[k0 + 2];
-        a3 += d * KVTAB[nib.s3] * xp[k0 + 3];
-        a4 += d * KVTAB[nib.s4] * xp[k0 + 4];
-        a5 += d * KVTAB[nib.s5] * xp[k0 + 5];
-        a6 += d * KVTAB[nib.s6] * xp[k0 + 6];
-        a7 += d * KVTAB[nib.s7] * xp[k0 + 7];
+        a0 += d * IQ4NL_KVC[nib.s0] * xp[k0 + 0];
+        a1 += d * IQ4NL_KVC[nib.s1] * xp[k0 + 1];
+        a2 += d * IQ4NL_KVC[nib.s2] * xp[k0 + 2];
+        a3 += d * IQ4NL_KVC[nib.s3] * xp[k0 + 3];
+        a4 += d * IQ4NL_KVC[nib.s4] * xp[k0 + 4];
+        a5 += d * IQ4NL_KVC[nib.s5] * xp[k0 + 5];
+        a6 += d * IQ4NL_KVC[nib.s6] * xp[k0 + 6];
+        a7 += d * IQ4NL_KVC[nib.s7] * xp[k0 + 7];
     }
     const int p = GPAIR[g * MAXTOK];
     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] =
@@ -648,6 +655,17 @@ pub fn experts_gemm_dev(
 mod tests {
     use super::*;
     use crate::weights_map::dequant_iq3_s;
+
+    /// Дрейф-гард: литерал IQ4NL_KVC в SRC обязан совпадать с IQ4NL_KV.
+    #[test]
+    fn iq4nl_kv_const_matches_host() {
+        let start = SRC.find("IQ4NL_KVC[16]").expect("таблица в SRC");
+        let body = &SRC[start..(start + 400).min(SRC.len())];
+        for v in IQ4NL_KV {
+            let lit = format!("{v:.1}f");
+            assert!(body.contains(&lit), "в SRC нет {lit}: {body}");
+        }
+    }
 
     /// Хостовый IQ4_NL — только для теста (боевой путь — ядро).
     fn iq4nl_host(row: &[u8]) -> Vec<f32> {

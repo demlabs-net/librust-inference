@@ -76,6 +76,34 @@ fn matvec(x: &[f32], w: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     y
 }
 
+/// Веса одной гипер-связи (inject отсутствует у финального микшера).
+pub struct GatedResidualW<'a> {
+    pub hc_norm: &'a [f32],
+    pub down: &'a [f32],
+    pub up: &'a [f32],
+    pub inject: Option<&'a [f32]>,
+}
+
+/// Гипер-связь по структурным весам; без `inject` — только `mixed`.
+pub fn gated_residual_w(
+    w: &GatedResidualW<'_>,
+    x: &[f32],
+    t: usize,
+    h: usize,
+    hc: usize,
+    lowrank: usize,
+    eps: f32,
+) -> (Vec<f32>, Option<Vec<f32>>) {
+    let inject_dummy = vec![0.0f32; hc * hc * h];
+    let inject = w.inject.unwrap_or(&inject_dummy);
+    let out = gated_residual(x, t, h, hc, lowrank, w.hc_norm, w.down, w.up, inject, eps);
+    if w.inject.is_some() {
+        (out.mixed, Some(out.injection))
+    } else {
+        (out.mixed, None)
+    }
+}
+
 /// Результат гипер-связи (одного вызова GatedResidual).
 pub struct GatedResidualOut {
     pub mixed: Vec<f32>,
@@ -199,6 +227,107 @@ pub fn ple_forward(
             }
             out[r * width + c] = gated[r * width + c] + silu(acc);
         }
+    }
+    out
+}
+
+/// Веса MoE-блока (в f32; на устройстве эксперты — упакованные банки).
+pub struct MoeWeights<'a> {
+    pub gate: &'a [f32],          // [E, hidden]
+    pub gate_up: &'a [f32],       // [E, 2*inter, hidden]
+    pub down: &'a [f32],          // [E, hidden, inter]
+    pub shared_gate: &'a [f32],   // [shared_inter, hidden]
+    pub shared_up: &'a [f32],     // [shared_inter, hidden]
+    pub shared_down: &'a [f32],   // [hidden, shared_inter]
+    pub shared_expert_gate: &'a [f32], // [1, hidden]
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub inter: usize,
+    pub shared_inter: usize,
+}
+
+/// MoE-блок: `x` [t, hidden] → [t, hidden].
+/// Роутер: softmax(f32) → top-k → ренорм; эксперты — silu(gate)*up → down,
+/// взвешенная сумма; shared-эксперт гейтится `sigmoid(shared_expert_gate·x)`.
+pub fn moe_forward(w: &MoeWeights<'_>, x: &[f32], t: usize, hidden: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; t * hidden];
+    for r in 0..t {
+        let row = &x[r * hidden..(r + 1) * hidden];
+        // роутер
+        let logits = matvec(row, w.gate, w.n_experts, hidden);
+        let mut maxl = f32::NEG_INFINITY;
+        for &v in &logits {
+            maxl = maxl.max(v);
+        }
+        let mut probs: Vec<f32> = logits.iter().map(|&v| (v - maxl).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for v in probs.iter_mut() {
+            *v /= sum;
+        }
+        // top-k со стабильным порядком (по убыванию вероятности, затем индексу)
+        let mut order: Vec<usize> = (0..w.n_experts).collect();
+        order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
+        let sel: Vec<usize> = order[..w.top_k].to_vec();
+        let wsum: f32 = sel.iter().map(|&e| probs[e]).sum();
+        // эксперты
+        let mut acc = vec![0.0f32; hidden];
+        for &e in &sel {
+            let wt = probs[e] / wsum;
+            let gu = &w.gate_up[e * 2 * w.inter * hidden..(e + 1) * 2 * w.inter * hidden];
+            let dn = &w.down[e * hidden * w.inter..(e + 1) * hidden * w.inter];
+            let mut act = vec![0.0f32; w.inter];
+            for j in 0..w.inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                let gr = &gu[j * hidden..(j + 1) * hidden];
+                let ur = &gu[(w.inter + j) * hidden..(w.inter + j + 1) * hidden];
+                for i in 0..hidden {
+                    g += row[i] * gr[i];
+                    u += row[i] * ur[i];
+                }
+                act[j] = silu(g) * u;
+            }
+            for o in 0..hidden {
+                let dr = &dn[o * w.inter..(o + 1) * w.inter];
+                let mut v = 0.0f32;
+                for j in 0..w.inter {
+                    v += act[j] * dr[j];
+                }
+                acc[o] += wt * v;
+            }
+        }
+        // shared-эксперт
+        let mut sg = vec![0.0f32; w.shared_inter];
+        let mut su = vec![0.0f32; w.shared_inter];
+        for j in 0..w.shared_inter {
+            let g = &w.shared_gate[j * hidden..(j + 1) * hidden];
+            let u = &w.shared_up[j * hidden..(j + 1) * hidden];
+            let (mut a, mut b) = (0.0f32, 0.0f32);
+            for i in 0..hidden {
+                a += row[i] * g[i];
+                b += row[i] * u[i];
+            }
+            sg[j] = silu(a) * b;
+            su[j] = 0.0;
+        }
+        let _ = su;
+        let gate_scalar = {
+            let g = w.shared_expert_gate;
+            let mut v = 0.0f32;
+            for i in 0..hidden {
+                v += row[i] * g[i];
+            }
+            sigmoid(v)
+        };
+        for o in 0..hidden {
+            let dr = &w.shared_down[o * w.shared_inter..(o + 1) * w.shared_inter];
+            let mut v = 0.0f32;
+            for j in 0..w.shared_inter {
+                v += sg[j] * dr[j];
+            }
+            acc[o] += gate_scalar * v;
+        }
+        out[r * hidden..(r + 1) * hidden].copy_from_slice(&acc);
     }
     out
 }

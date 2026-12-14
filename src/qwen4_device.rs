@@ -39,6 +39,8 @@ pub struct DevGdn {
     pub z: Tensor,
     pub bproj: Tensor,
     pub aproj: Tensor,
+    /// Совмещённая проекция [a; b] ([2·Hv, h]) — гейты одним GEMM вместо двух.
+    pub ab: Option<Tensor>,
     pub conv: Tensor, // [C, K] (из [C,1,K])
     pub a_neg: Tensor, // -exp(A_log) [Hv]
     pub dt_bias: Tensor,
@@ -267,7 +269,7 @@ pub fn ple_advance_ring(
     if t >= pad {
         b.copy_range(normed, (t - pad) * width, ring, 0, pad_rows)?;
     } else {
-        let mut nr = b.zeros(vec![pad, width])?;
+        let mut nr = b.empty(vec![pad, width])?;
         let keep = (pad - t) * width;
         if keep > 0 {
             b.copy_range(ring, t * width, &nr, 0, keep)?;
@@ -304,9 +306,9 @@ impl DevModel {
         let width = hc * h;
         let eps = self.cfg.eps;
         // embed [t, h] → потоки [t, hc*h]
-        let mut emb = b.zeros(vec![t, h])?;
+        let mut emb = b.empty(vec![t, h])?;
         b.embedding(ids, &self.embed, &mut emb)?;
-        let mut x = b.zeros(vec![t, width])?;
+        let mut x = b.empty(vec![t, width])?;
         {
             // раскладка по потокам: каждый поток = копия строки
             let row = b.to_cpu_f32(&emb)?;
@@ -326,14 +328,14 @@ impl DevModel {
         let ple_dim = nheads * hd;
         let ple_emb = match &self.ple_table {
             DevPleTable::F32(tbl) => {
-                let mut e = b.zeros(vec![t * nheads, hd])?;
+                let mut e = b.empty(vec![t * nheads, hd])?;
                 b.embedding(&ngram_ids, tbl, &mut e)?;
                 e
             }
             DevPleTable::Fp8 { table, scale } => {
-                let mut e = b.zeros(vec![t * nheads, hd])?;
+                let mut e = b.empty(vec![t * nheads, hd])?;
                 b.embedding_f8(&ngram_ids, table, &mut e)?;
-                let mut e2 = b.zeros(vec![t * nheads, hd])?;
+                let mut e2 = b.empty(vec![t * nheads, hd])?;
                 b.scale(&e, &mut e2, *scale)?;
                 e2
             }
@@ -353,7 +355,7 @@ impl DevModel {
             // ── PLE ──
             if let Some(ple) = layer.ple.as_ref() {
                 let ple_add = self.ple_forward(b, ple, &x, &ple_emb, t, h, hc, ple_dim, eps)?;
-                let mut nx = b.zeros(vec![t, width])?;
+                let mut nx = b.empty(vec![t, width])?;
                 b.add(&x, &ple_add, &mut nx)?;
                 x = nx;
             }
@@ -383,7 +385,7 @@ impl DevModel {
         let h = self.cfg.hidden;
         let last = b.row_view(hidden, t, h, t - 1)?;
         let last2 = last.view(vec![1, h]);
-        let mut logits = b.zeros(vec![1, self.cfg.vocab])?;
+        let mut logits = b.empty(vec![1, self.cfg.vocab])?;
         gemm_nt(b, &last2, &self.lm_head, &mut logits)?;
         b.to_cpu_f32(&logits)
     }
@@ -401,31 +403,31 @@ impl DevModel {
     ) -> Result<(Tensor, Tensor), BackendError> {
         let width = hc * h;
         let lowrank = self.cfg.hc_lowrank;
-        let mut normed = b.zeros(vec![t, width])?;
+        let mut normed = b.empty(vec![t, width])?;
         norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
-        let mut d = b.zeros(vec![t, lowrank])?;
+        let mut d = b.empty(vec![t, lowrank])?;
         gemm_nt(b, &normed, &w.down, &mut d)?;
         // d/hc → silu (одним ядром)
-        let mut ds = b.zeros(vec![t, lowrank])?;
+        let mut ds = b.empty(vec![t, lowrank])?;
         b.scale_silu(&d, &mut ds, 1.0 / hc as f32)?;
-        let mut mix = b.zeros(vec![t, width])?;
+        let mut mix = b.empty(vec![t, width])?;
         gemm_nt(b, &ds, &w.up, &mut mix)?;
         // sigmoid(mix)·normed одним ядром
-        let mut prod = b.zeros(vec![t, width])?;
+        let mut prod = b.empty(vec![t, width])?;
         b.sigmoid_mul(&normed, &mix, &mut prod)?;
         // Потоки — это ГРУППЫ КОЛОНОК строки [t, hc*h] (как unflatten(hc, h) в
         // reference). sum_rows_grouped суммирует группы СТРОК — поэтому
         // смотрим тот же буфер как [t*hc, h]: строки (t,s), группы по hc.
         let prod2 = prod.view_offset(vec![t * hc, h], 0);
-        let mut mixed = b.zeros(vec![t, h])?;
+        let mut mixed = b.empty(vec![t, h])?;
         b.sum_rows_grouped_scaled(&prod2, &mut mixed, hc, 1.0 / hc as f32)?;
         let Some(inject_w) = w.inject.as_ref() else {
             // финальный микшер: инъекции нет
-            return Ok((mixed, b.zeros(vec![t, hc])?));
+            return Ok((mixed, b.zeros_clean(vec![t, hc])?));
         };
-        let mut inj = b.zeros(vec![t, hc])?;
+        let mut inj = b.empty(vec![t, hc])?;
         gemm_nt(b, &normed, inject_w, &mut inj)?;
-        let mut inj4 = b.zeros(vec![t, hc])?;
+        let mut inj4 = b.empty(vec![t, hc])?;
         b.sigmoid_scale2(&inj, &mut inj4, 1.0 / hc as f32)?;
         Ok((mixed, inj4))
     }
@@ -441,9 +443,74 @@ impl DevModel {
         h: usize,
         hc: usize,
     ) -> Result<Tensor, BackendError> {
-        let mut scat = b.zeros(vec![t, hc * h])?;
+        let mut scat = b.empty(vec![t, hc * h])?;
         b.hc_scatter(block, inj, &mut scat)?;
-        let mut out = b.zeros(vec![t, hc * h])?;
+        let mut out = b.empty(vec![t, hc * h])?;
+        b.add(x, &scat, &mut out)?;
+        Ok(out)
+    }
+
+    /// HC горячего пути: norm → down (silu-эпилог) → up+sigmoid_mul+sum.
+    /// Возвращает mixed и normed (второй нужен fused-inject после блока).
+    pub fn hc_forward_fused(
+        &self,
+        b: &dyn Backend,
+        w: &DevHc,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        hc: usize,
+        eps: f32,
+    ) -> Result<(Tensor, Option<Tensor>), BackendError> {
+        let width = hc * h;
+        let lowrank = self.cfg.hc_lowrank;
+        let mut normed = b.empty(vec![t, width])?;
+        norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
+        let mut ds = b.empty(vec![t, lowrank])?;
+        let scale = 1.0 / hc as f32;
+        if !b.gemm_nt_scale_silu(&normed, &w.down, &ds, scale)? {
+            let mut d = b.empty(vec![t, lowrank])?;
+            gemm_nt(b, &normed, &w.down, &mut d)?;
+            b.scale_silu(&d, &mut ds, scale)?;
+        }
+        let mut mixed = b.empty(vec![t, h])?;
+        if !b.hc_up_mix(&ds, &w.up, &normed, &mixed, t, width, h, hc)? {
+            let mut mix = b.empty(vec![t, width])?;
+            gemm_nt(b, &ds, &w.up, &mut mix)?;
+            let mut prod = b.empty(vec![t, width])?;
+            b.sigmoid_mul(&normed, &mix, &mut prod)?;
+            let prod2 = prod.view_offset(vec![t * hc, h], 0);
+            b.sum_rows_grouped_scaled(&prod2, &mut mixed, hc, scale)?;
+        }
+        if w.inject.is_none() {
+            return Ok((mixed, None));
+        }
+        Ok((mixed, Some(normed)))
+    }
+
+    /// Fused inject: x + hc_scatter(block, 2·sigmoid((normed·inject_wᵀ)/hc)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_forward_fused(
+        &self,
+        b: &dyn Backend,
+        x: &Tensor,
+        block: &Tensor,
+        normed: &Tensor,
+        inject_w: &Tensor,
+        t: usize,
+        h: usize,
+        hc: usize,
+    ) -> Result<Tensor, BackendError> {
+        let mut out = b.empty(vec![t, hc * h])?;
+        if b.hc_inject_add(normed, inject_w, x, block, &mut out, t, h, hc)? {
+            return Ok(out);
+        }
+        let mut inj = b.empty(vec![t, hc])?;
+        gemm_nt(b, normed, inject_w, &mut inj)?;
+        let mut inj4 = b.empty(vec![t, hc])?;
+        b.sigmoid_scale2(&inj, &mut inj4, 1.0 / hc as f32)?;
+        let mut scat = b.empty(vec![t, hc * h])?;
+        b.hc_scatter(block, &inj4, &mut scat)?;
         b.add(x, &scat, &mut out)?;
         Ok(out)
     }
@@ -479,45 +546,45 @@ impl DevModel {
     ) -> Result<Tensor, BackendError> {
         let width = hc * h;
         // key = norm_key(Wk·emb); q = norm_query(x)
-        let mut key = b.zeros(vec![t, width])?;
+        let mut key = b.empty(vec![t, width])?;
         gemm_nt(b, emb, &w.key_proj, &mut key)?;
-        let mut key_n = b.zeros(vec![t, width])?;
+        let mut key_n = b.empty(vec![t, width])?;
         norm_grouped(b, &key, &w.norm_key, &mut key_n, h, eps, true)?;
-        let mut val = b.zeros(vec![t, h])?;
+        let mut val = b.empty(vec![t, h])?;
         gemm_nt(b, emb, &w.value_proj, &mut val)?;
-        let mut q = b.zeros(vec![t, width])?;
+        let mut q = b.empty(vec![t, width])?;
         norm_grouped(b, x, &w.norm_query, &mut q, h, eps, true)?;
         // gate[t,s] = Σ_{i<h} key·q / √h — СКАЛЯР на поток (свёртка по последней
         // оси внутри потока): prod [t·hc, h] × ones[1,h] через gemm_nt.
-        let mut prod = b.zeros(vec![t, width])?;
+        let mut prod = b.empty(vec![t, width])?;
         b.mul(&key_n, &q, &mut prod)?;
         let prod2 = prod.view_offset(vec![t * hc, h], 0);
         let ones = b.from_cpu_f32(&vec![1.0f32; h], vec![1, h])?;
-        let mut g2 = b.zeros(vec![t * hc, 1])?;
+        let mut g2 = b.empty(vec![t * hc, 1])?;
         gemm_nt(b, &prod2, &ones, &mut g2)?;
-        let mut g2s = b.zeros(vec![t * hc, 1])?;
+        let mut g2s = b.empty(vec![t * hc, 1])?;
         b.scale(&g2, &mut g2s, 1.0 / (h as f32).sqrt())?;
         // |g| = sqrt(g²), clamp ≥1e-6, sign = g/|g| → gate = sign·√|g|
-        let mut sq = b.zeros(vec![t * hc, 1])?;
+        let mut sq = b.empty(vec![t * hc, 1])?;
         b.mul(&g2s, &g2s, &mut sq)?;
-        let mut a = b.zeros(vec![t * hc, 1])?;
+        let mut a = b.empty(vec![t * hc, 1])?;
         b.sqrt(&sq, &mut a)?;
-        let mut ac = b.zeros(vec![t * hc, 1])?;
+        let mut ac = b.empty(vec![t * hc, 1])?;
         b.max_scalar(&a, &mut ac, 1e-6)?;
-        let mut sign = b.zeros(vec![t * hc, 1])?;
+        let mut sign = b.empty(vec![t * hc, 1])?;
         b.div(&g2s, &ac, &mut sign)?;
-        let mut sq2 = b.zeros(vec![t * hc, 1])?;
+        let mut sq2 = b.empty(vec![t * hc, 1])?;
         b.sqrt(&ac, &mut sq2)?;
-        let mut gate = b.zeros(vec![t * hc, 1])?;
+        let mut gate = b.empty(vec![t * hc, 1])?;
         b.mul(&sign, &sq2, &mut gate)?;
-        let mut sig1 = b.zeros(vec![t * hc, 1])?;
+        let mut sig1 = b.empty(vec![t * hc, 1])?;
         b.sigmoid(&gate, &mut sig1)?;
         let sig = sig1.view_offset(vec![t, hc], 0);
         // gated = sig [t,hc] × value [t,h] → [t, hc*h]
-        let mut gated = b.zeros(vec![t, width])?;
+        let mut gated = b.empty(vec![t, width])?;
         b.hc_scatter(&val, &sig, &mut gated)?;
         // norm_conv → dilated depthwise conv (k=4, d=ngram_size) → silu
-        let mut normed = b.zeros(vec![t, width])?;
+        let mut normed = b.empty(vec![t, width])?;
         norm_grouped(b, &gated, &w.norm_conv, &mut normed, h, eps, true)?;
         if let Some(s) = st.as_deref_mut() {
             s.last_normed = Some(normed.clone());
@@ -531,7 +598,7 @@ impl DevModel {
         // копируются в conv_in без D2H/H2D (префилл 2100 раньше гонял
         // ~400 МБ host-кругов на слой).
         let pad_rows = pad * width;
-        let mut conv_in = b.zeros(vec![1, t + pad, width])?;
+        let mut conv_in = b.empty(vec![1, t + pad, width])?;
         if let Some(s) = st.as_deref() {
             b.copy_range(&s.ring, 0, &conv_in, 0, pad_rows)?;
         }
@@ -539,12 +606,12 @@ impl DevModel {
         if let Some(s) = st.as_deref_mut() {
             ple_advance_ring(b, &mut s.ring, &normed, t, width, pad)?;
         }
-        let mut conv_out = b.zeros(vec![1, t, width])?;
+        let mut conv_out = b.empty(vec![1, t, width])?;
         b.conv1d_groups(&conv_in, &w.conv, None, 1, 0, 0, dil, width, &mut conv_out)?;
-        let mut conv_s = b.zeros(vec![1, t, width])?;
+        let mut conv_s = b.empty(vec![1, t, width])?;
         b.silu(&conv_out, &mut conv_s)?;
         let conv_flat = conv_s.view_offset(vec![t, width], 0);
-        let mut out = b.zeros(vec![t, width])?;
+        let mut out = b.empty(vec![t, width])?;
         b.add(&gated, &conv_flat, &mut out)?;
         Ok(out)
     }
@@ -576,99 +643,161 @@ impl DevModel {
         let value_dim = w.v_heads * w.v_dim;
         let conv_dim = 2 * key_dim + value_dim;
         // mixed = conv(x·Wqkv) с переносом conv-хвоста
-        let mut proj = b.zeros(vec![t, conv_dim])?;
+        let mut proj = b.empty(vec![t, conv_dim])?;
         gemm_nt(b, x, &w.qkv, &mut proj)?;
         if let Some(s) = st.as_deref_mut() {
             s.last_proj = Some(proj.clone());
         }
-        let (conv, new_conv) = match st.as_deref() {
-            Some(s) => {
-                let (y, ns) = b.gdn_conv(&proj, &w.conv, &s.conv)?;
-                (y, Some(ns))
-            }
-            None => {
-                let z = b.zeros(vec![conv_dim, w.conv_k - 1])?;
-                let (y, _) = b.gdn_conv(&proj, &w.conv, &z)?;
-                (y, None)
-            }
-        };
-        if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_conv) {
-            s.conv = ns;
-        }
-        let mut conv_s = b.zeros(vec![t, conv_dim])?;
-        b.silu(&conv, &mut conv_s)?;
-        let conv = conv_s;
         // z [t, value_dim]; a/b [t, Hv]
-        let mut z = b.zeros(vec![t, value_dim])?;
+        let mut z = b.empty(vec![t, value_dim])?;
         gemm_nt(b, x, &w.z, &mut z)?;
         let hv = w.v_heads;
-        let mut a = b.zeros(vec![t, hv])?;
-        gemm_nt(b, x, &w.aproj, &mut a)?;
-        let mut bb = b.zeros(vec![t, hv])?;
-        gemm_nt(b, x, &w.bproj, &mut bb)?;
-        // ba: CUDA-ядро gdn_gates ждёт ПЛОСКУЮ раскладку [a_all | b_all]
-        // (первая половина буфера — a, вторая — b), а не построчное [a|b].
-        // ba: ПЛОСКАЯ раскладка [a_all | b_all] — две «строки» по t·hv,
-        // собираются device-копией (row_write), без host-синхронизации.
-        let mut ba = b.zeros(vec![t, 2 * hv])?;
-        {
-            let ba2 = ba.view(vec![1, 2, t * hv]);
-            let a3 = a.view(vec![1, 1, t * hv]);
-            let b3 = bb.view(vec![1, 1, t * hv]);
-            b.row_write(&ba2, &a3, 0)?;
-            b.row_write(&ba2, &b3, 1)?;
-        }
-        let (g, beta) = b.gdn_gates(&ba, &w.dt_bias, &w.a_neg)?;
-        // split conv → q,k,v: непрерывные срезы последней оси (device)
+        let (g, beta) = if let Some(ab) = w.ab.as_ref() {
+            // Совмещённая проекция: один GEMM [t, 2·Hv] и row-гейты.
+            let mut bar = b.empty(vec![t, 2 * hv])?;
+            gemm_nt(b, x, ab, &mut bar)?;
+            b.gdn_gates_row(&bar, &w.dt_bias, &w.a_neg)?
+        } else {
+            let mut a = b.empty(vec![t, hv])?;
+            gemm_nt(b, x, &w.aproj, &mut a)?;
+            let mut bb = b.empty(vec![t, hv])?;
+            gemm_nt(b, x, &w.bproj, &mut bb)?;
+            // ba: CUDA-ядро gdn_gates ждёт ПЛОСКУЮ раскладку [a_all | b_all]
+            // (первая половина буфера — a, вторая — b), а не построчное [a|b].
+            let mut ba = b.empty(vec![t, 2 * hv])?;
+            {
+                let ba2 = ba.view(vec![1, 2, t * hv]);
+                let a3 = a.view(vec![1, 1, t * hv]);
+                let b3 = bb.view(vec![1, 1, t * hv]);
+                b.row_write(&ba2, &a3, 0)?;
+                b.row_write(&ba2, &b3, 1)?;
+            }
+            b.gdn_gates(&ba, &w.dt_bias, &w.a_neg)?
+        };
         let nk = w.k_heads * w.k_dim;
         let nv = w.v_heads * w.v_dim;
-        let qf = b.zeros(vec![t, nk])?;
-        let kf = b.zeros(vec![t, nk])?;
-        let vf = b.zeros(vec![t, nv])?;
-        b.slice_last(&conv, &qf, 0)?;
-        b.slice_last(&conv, &kf, nk)?;
-        b.slice_last(&conv, &vf, 2 * nk)?;
-        let q = qf.view(vec![t, w.k_heads, w.k_dim]);
-        let k = kf.view(vec![t, w.k_heads, w.k_dim]);
-        let v = vf.view(vec![t, w.v_heads, w.v_dim]);
-        // l2-норма голов
-        let q = b.gdn_l2norm(&q, w.k_dim, 1e-6)?;
-        let k = b.gdn_l2norm(&k, w.k_dim, 1e-6)?;
-        let (out3, new_ssm) = match st.as_deref() {
-            Some(s) => {
-                let (o, ns) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &s.ssm)?;
-                (o, Some(ns))
+        // Fused хвост (CUDA): conv+silu+state → l2norm q/k → delta packed
+        // с обновлением ssm на месте (3 кернела вместо ~8 и без слайсов).
+        let mut fused: Option<(Tensor, Tensor)> = None;
+        if let Some(s) = st.as_deref() {
+            if let Some((o, nc)) = b.gdn_qwen4_tail(
+                &proj,
+                &w.conv,
+                &s.conv,
+                &s.ssm,
+                &g,
+                &beta,
+                t,
+                conv_dim,
+                w.conv_k,
+                w.k_dim,
+                nk,
+                w.v_heads,
+                1e-6,
+            )? {
+                fused = Some((o, nc));
             }
-            None => {
-                let z = b.zeros(vec![w.v_heads, w.v_dim, w.k_dim])?;
-                let (o, _) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &z)?;
-                (o, None)
+        } else {
+            let zc = b.zeros_clean(vec![conv_dim, w.conv_k - 1])?;
+            let zs = b.zeros_clean(vec![w.v_heads, w.v_dim, w.k_dim])?;
+            if let Some((o, nc)) = b.gdn_qwen4_tail(
+                &proj,
+                &w.conv,
+                &zc,
+                &zs,
+                &g,
+                &beta,
+                t,
+                conv_dim,
+                w.conv_k,
+                w.k_dim,
+                nk,
+                w.v_heads,
+                1e-6,
+            )? {
+                fused = Some((o, nc));
             }
+        }
+        let out3 = if let Some((o, nc)) = fused {
+            if let Some(s) = st.as_deref_mut() {
+                s.conv = nc;
+                s.last_q = None;
+                s.last_k = None;
+                s.last_v = None;
+                s.last_g = Some(g.clone());
+                s.last_beta = Some(beta.clone());
+            }
+            o
+        } else {
+            let (conv, new_conv) = match st.as_deref() {
+                Some(s) => {
+                    let (y, ns) = b.gdn_conv(&proj, &w.conv, &s.conv)?;
+                    (y, Some(ns))
+                }
+                None => {
+                    let z = b.zeros_clean(vec![conv_dim, w.conv_k - 1])?;
+                    let (y, _) = b.gdn_conv(&proj, &w.conv, &z)?;
+                    (y, None)
+                }
+            };
+            if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_conv) {
+                s.conv = ns;
+            }
+            let mut conv_s = b.empty(vec![t, conv_dim])?;
+            b.silu(&conv, &mut conv_s)?;
+            let conv = conv_s;
+            // split conv → q,k,v: непрерывные срезы последней оси (device)
+            let qf = b.empty(vec![t, nk])?;
+            let kf = b.empty(vec![t, nk])?;
+            let vf = b.empty(vec![t, nv])?;
+            b.slice_last(&conv, &qf, 0)?;
+            b.slice_last(&conv, &kf, nk)?;
+            b.slice_last(&conv, &vf, 2 * nk)?;
+            let q = qf.view(vec![t, w.k_heads, w.k_dim]);
+            let k = kf.view(vec![t, w.k_heads, w.k_dim]);
+            let v = vf.view(vec![t, w.v_heads, w.v_dim]);
+            // l2-норма голов
+            let q = b.gdn_l2norm(&q, w.k_dim, 1e-6)?;
+            let k = b.gdn_l2norm(&k, w.k_dim, 1e-6)?;
+            let (out3, new_ssm) = match st.as_deref() {
+                Some(s) => {
+                    let (o, ns) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &s.ssm)?;
+                    (o, Some(ns))
+                }
+                None => {
+                    let z = b.zeros_clean(vec![w.v_heads, w.v_dim, w.k_dim])?;
+                    let (o, _) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &z)?;
+                    (o, None)
+                }
+            };
+            if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_ssm) {
+                s.ssm = ns;
+            }
+            if let Some(s) = st.as_deref_mut() {
+                s.last_q = Some(q.clone());
+                s.last_k = Some(k.clone());
+                s.last_v = Some(v.clone());
+                s.last_g = Some(g.clone());
+                s.last_beta = Some(beta.clone());
+            }
+            out3
         };
-        if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_ssm) {
-            s.ssm = ns;
-        }
-        if let Some(s) = st.as_deref_mut() {
-            s.last_q = Some(q.clone());
-            s.last_k = Some(k.clone());
-            s.last_v = Some(v.clone());
-            s.last_g = Some(g.clone());
-            s.last_beta = Some(beta.clone());
-        }
         // norm_gated: те же буферы в форме [t·hv, vd] (zero-copy view)
         let flat = out3.view(vec![t * w.v_heads, w.v_dim]);
         let zflat = z.view(vec![t * w.v_heads, w.v_dim]);
         // RMSNormGated Qwen4 = RMSNorm(вес БЕЗ 1+; одна группа = vd) ⊙ sigmoid(z).
         // Опа `gdn_norm_gated` не используем: его ядро/дефолт считают
         // z·σ(z) (гейт qwen35), а в Qwen4 reference — просто σ(z).
-        let mut nrm = b.zeros(vec![t * w.v_heads, w.v_dim])?;
-        b.rmsnorm_grouped(&flat, &w.norm, &mut nrm, w.v_dim, eps, false)?;
-        let mut gn = b.zeros(vec![t * w.v_heads, w.v_dim])?;
-        b.sigmoid_mul(&nrm, &zflat, &mut gn)?;
+        let mut gn = b.empty(vec![t * w.v_heads, w.v_dim])?;
+        if !b.gdn_norm_gated_sigmoid(&flat, &zflat, &w.norm, &mut gn, eps)? {
+            let mut nrm = b.empty(vec![t * w.v_heads, w.v_dim])?;
+            b.rmsnorm_grouped(&flat, &w.norm, &mut nrm, w.v_dim, eps, false)?;
+            b.sigmoid_mul(&nrm, &zflat, &mut gn)?;
+        }
         // out_proj ждёт [t, hv·vd] (головы подряд в строке), а norm_gated дал
         // [t·hv, vd]: тот же буфер, другая форма.
         let gn2 = gn.view_offset(vec![t, value_dim], 0);
-        let mut y = b.zeros(vec![t, h])?;
+        let mut y = b.empty(vec![t, h])?;
         gemm_nt(b, &gn2, &w.out_proj, &mut y)?;
         Ok(y)
     }
@@ -686,6 +815,7 @@ impl DevModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn attn_forward_state(
         &self,
         b: &dyn Backend,
@@ -697,18 +827,34 @@ impl DevModel {
         kv: Option<&mut crate::nn::KvCache>,
         qsa: Option<&mut DevQsaState>,
     ) -> Result<Tensor, BackendError> {
+        self.attn_forward_state_rope(b, w, x, t, h, eps, kv, qsa, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_forward_state_rope(
+        &self,
+        b: &dyn Backend,
+        w: &DevAttn,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        eps: f32,
+        kv: Option<&mut crate::nn::KvCache>,
+        qsa: Option<&mut DevQsaState>,
+        rope: Option<(&Tensor, &Tensor, usize)>,
+    ) -> Result<Tensor, BackendError> {
         let nh = w.n_heads;
         let hd = w.hd;
         let kindex = kv.as_deref().map(|c| c.pos).unwrap_or(0);
-        let mut qg = b.zeros(vec![t, nh * 2 * hd])?;
+        let mut qg = b.empty(vec![t, nh * 2 * hd])?;
         gemm_nt(b, x, &w.q_proj, &mut qg)?;
-        let mut q = b.zeros(vec![t, nh * hd])?;
-        let mut gate = b.zeros(vec![t, nh * hd])?;
+        let mut q = b.empty(vec![t, nh * hd])?;
+        let mut gate = b.empty(vec![t, nh * hd])?;
         b.slice_last(&qg, &mut q, 0)?;
         b.slice_last(&qg, &mut gate, nh * hd)?;
-        let mut kk = b.zeros(vec![t, w.n_kv * hd])?;
+        let mut kk = b.empty(vec![t, w.n_kv * hd])?;
         gemm_nt(b, x, &w.k_proj, &mut kk)?;
-        let mut vv = b.zeros(vec![t, w.n_kv * hd])?;
+        let mut vv = b.empty(vec![t, w.n_kv * hd])?;
         gemm_nt(b, x, &w.v_proj, &mut vv)?;
         // Нормы голов: вес в чекпойнте — [hd] и ОДИН на все головы (reference:
         // RMSNorm(head_dim)), а групповая норма индексирует w[g*group+i] —
@@ -737,34 +883,61 @@ impl DevModel {
             k_owned = rep_w(&w.k_norm, w.n_kv)?;
             &k_owned
         };
-        let mut qn = b.zeros(vec![t, nh * hd])?;
-        norm_grouped(b, &q, &q_norm_full, &mut qn, hd, eps, true)?;
-        let mut kn = b.zeros(vec![t, w.n_kv * hd])?;
-        norm_grouped(b, &kk, &k_norm_full, &mut kn, hd, eps, true)?;
         // Частичный RoPE по головам (rotate_half): первые hd·partial каналов.
-        let (cos, sin) = crate::qwen4_attn::rope_tables_at(kindex, t, hd, w.partial, w.theta);
-        let rot = cos.len() / t;
+        // Таблица может быть предвычислена сессией один раз на forward (одна
+        // и та же для всех full-attention слоёв позиции kindex).
+        let ct_owned;
+        let st_owned;
+        let rot;
+        let (ct, st): (&Tensor, &Tensor) = if let Some((c, s, r)) = rope {
+            rot = r;
+            (c, s)
+        } else {
+            let (cos, sin) =
+                crate::qwen4_attn::rope_tables_at(kindex, t, hd, w.partial, w.theta);
+            let rr = cos.len() / t;
+            let half = rr / 2;
+            let mut ch = vec![0.0f32; t * half];
+            let mut sh = vec![0.0f32; t * half];
+            for r in 0..t {
+                ch[r * half..(r + 1) * half].copy_from_slice(&cos[r * rr..r * rr + half]);
+                sh[r * half..(r + 1) * half].copy_from_slice(&sin[r * rr..r * rr + half]);
+            }
+            ct_owned = b.from_cpu_f32(&ch, vec![t, half])?;
+            st_owned = b.from_cpu_f32(&sh, vec![t, half])?;
+            rot = rr;
+            (&ct_owned, &st_owned)
+        };
         let half = rot / 2;
-        // Ядро rope_head ждёт cos/sin ширины half = rope_dim/2 (не dup-таблицу).
-        let mut ch = vec![0.0f32; t * half];
-        let mut sh = vec![0.0f32; t * half];
-        for r in 0..t {
-            ch[r * half..(r + 1) * half].copy_from_slice(&cos[r * rot..r * rot + half]);
-            sh[r * half..(r + 1) * half].copy_from_slice(&sin[r * rot..r * rot + half]);
+        // Fused norm+RoPE (одно ядро на q/k/idx-q; фолбэк — старые два).
+        let mut qn = b.empty(vec![t, nh * hd])?;
+        if !b.rmsnorm_rope_head(&q, q_norm_full, &ct, &st, &qn, t, nh, hd, rot, eps, true)? {
+            let mut qt = b.empty(vec![t, nh * hd])?;
+            norm_grouped(b, &q, q_norm_full, &mut qt, hd, eps, true)?;
+            let qt3 = qt.view_offset(vec![1, t, nh * hd], 0);
+            let qn3 = qn.view_offset(vec![1, t, nh * hd], 0);
+            b.rope_head(&qt3, &ct, &st, &qn3, nh, rot)?;
         }
-        let ct = b.from_cpu_f32(&ch, vec![t, half])?;
-        let st = b.from_cpu_f32(&sh, vec![t, half])?;
-        // rope_head ждёт 3-Д [b, t, d] — тот же буфер в другой форме.
-        let qn3 = qn.view_offset(vec![1, t, nh * hd], 0);
-        let mut qr = b.zeros(vec![t, nh * hd])?;
-        let qr3 = qr.view_offset(vec![1, t, nh * hd], 0);
-        b.rope_head(&qn3, &ct, &st, &qr3, nh, rot)?;
-        let qn = qr;
-        let kn3 = kn.view_offset(vec![1, t, w.n_kv * hd], 0);
-        let mut kr = b.zeros(vec![t, w.n_kv * hd])?;
-        let kr3 = kr.view_offset(vec![1, t, w.n_kv * hd], 0);
-        b.rope_head(&kn3, &ct, &st, &kr3, w.n_kv, rot)?;
-        let kn = kr;
+        let mut kn = b.empty(vec![t, w.n_kv * hd])?;
+        if !b.rmsnorm_rope_head(
+            &kk,
+            k_norm_full,
+            &ct,
+            &st,
+            &kn,
+            t,
+            w.n_kv,
+            hd,
+            rot,
+            eps,
+            true,
+        )? {
+            let mut kt = b.empty(vec![t, w.n_kv * hd])?;
+            norm_grouped(b, &kk, k_norm_full, &mut kt, hd, eps, true)?;
+            let kt3 = kt.view_offset(vec![1, t, w.n_kv * hd], 0);
+            let kn3 = kn.view_offset(vec![1, t, w.n_kv * hd], 0);
+            b.rope_head(&kt3, &ct, &st, &kn3, w.n_kv, rot)?;
+        }
         if let Some(cache) = kv {
             let block_topk = self.cfg.idx_budget / self.cfg.idx_ratio;
             let causal_limit = (block_topk + 1) * self.cfg.idx_ratio - 1;
@@ -774,9 +947,9 @@ impl DevModel {
             // копятся для будущих длинных шагов/декода).
             let mut idx_opt: Option<Tensor> = None;
             if let Some(qs) = qsa.as_deref_mut() {
-                let mut idx = b.zeros(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
+                let mut idx = b.empty(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
                 gemm_nt(b, x, &w.idx_qk, &mut idx)?;
-                let mut ik = b.zeros(vec![t, w.idx_dim])?;
+                let mut ik = b.empty(vec![t, w.idx_dim])?;
                 b.slice_last(&idx, &mut ik, w.idx_heads * w.idx_dim)?;
                 qs.last_idx_k = Some(ik.clone());
                 qs.update_pooled(
@@ -820,7 +993,7 @@ impl DevModel {
                 let ratio = self.cfg.idx_ratio;
                 let idx_dim = w.idx_dim;
                 // q индексера: норма по головам + RoPE абсолютных позиций
-                let mut iq = b.zeros(vec![t, w.idx_heads * idx_dim])?;
+                let mut iq = b.empty(vec![t, w.idx_heads * idx_dim])?;
                 b.slice_last(&idx, &mut iq, 0)?;
                 let iq_ln_owned;
                 let iq_ln: &Tensor = if w.idx_q_ln.numel() == w.idx_heads * idx_dim {
@@ -834,15 +1007,29 @@ impl DevModel {
                     iq_ln_owned = b.from_cpu_f32(&full, vec![w.idx_heads * idx_dim])?;
                     &iq_ln_owned
                 };
-                let mut iqn = b.zeros(vec![t, w.idx_heads * idx_dim])?;
-                norm_grouped(b, &iq, iq_ln, &mut iqn, idx_dim, eps, true)?;
-                let iqn3 = iqn.view_restricted(vec![1, t, w.idx_heads * idx_dim]);
-                let mut iqr = b.zeros(vec![t, w.idx_heads * idx_dim])?;
-                let iqr3 = iqr.view_restricted(vec![1, t, w.idx_heads * idx_dim]);
-                b.rope_head(&iqn3, &ct, &st, &iqr3, w.idx_heads, rot)?;
+                let mut iqr = b.empty(vec![t, w.idx_heads * idx_dim])?;
+                if !b.rmsnorm_rope_head(
+                    &iq,
+                    iq_ln,
+                    &ct,
+                    &st,
+                    &iqr,
+                    t,
+                    w.idx_heads,
+                    idx_dim,
+                    rot,
+                    eps,
+                    true,
+                )? {
+                    let mut iqn = b.empty(vec![t, w.idx_heads * idx_dim])?;
+                    norm_grouped(b, &iq, iq_ln, &mut iqn, idx_dim, eps, true)?;
+                    let iqn3 = iqn.view_restricted(vec![1, t, w.idx_heads * idx_dim]);
+                    let iqr3 = iqr.view_restricted(vec![1, t, w.idx_heads * idx_dim]);
+                    b.rope_head(&iqn3, &ct, &st, &iqr3, w.idx_heads, rot)?;
+                }
                 let q_idx = iqr;
                 // выбор блоков и разреженное внимание по чанкам запросов
-                let mut out_sp = b.zeros(vec![t, nh * hd])?;
+                let mut out_sp = b.empty(vec![t, nh * hd])?;
                 let chunk = 256usize.min(t.max(1));
                 let qw = w.idx_heads * idx_dim;
                 let nb_total = qs.nblocks;
@@ -855,17 +1042,17 @@ impl DevModel {
                     let q_chunk: &Tensor = if c0 == 0 && c == t {
                         &q_idx
                     } else {
-                        q_chunk_owned = b.zeros(vec![c, qw])?;
+                        q_chunk_owned = b.empty(vec![c, qw])?;
                         b.copy_range(&q_idx, c0 * qw, &q_chunk_owned, 0, c * qw)?;
                         &q_chunk_owned
                     };
-                    let sel = b.zeros(vec![c, block_topk])?;
+                    let sel = b.empty(vec![c, block_topk])?;
                     if nb_use > 0 {
                         let pooled_use = qs.pooled.view_restricted(vec![nb_use, idx_dim]);
                         // Выровненный шаг строк пула, чтобы размер буфера
                         // брался из пула и не аллоцировался на каждый токен.
                         let nb_alloc = nb_use.div_ceil(256) * 256;
-                        let scores = b.zeros(vec![c, nb_alloc])?;
+                        let scores = b.empty(vec![c, nb_alloc])?;
                         b.qsa_scores(
                             q_chunk,
                             &pooled_use,
@@ -908,7 +1095,7 @@ impl DevModel {
                 } else {
                     None
                 };
-                let mut o = b.zeros(vec![1, t, nh * hd])?;
+                let mut o = b.empty(vec![1, t, nh * hd])?;
                 b.attn_ar(
                     &q3,
                     &cache.view(),
@@ -921,20 +1108,18 @@ impl DevModel {
                 )?;
                 o.view(vec![t, nh * hd])
             };
-            let mut sig = b.zeros(vec![t, nh * hd])?;
-            b.sigmoid(&gate, &mut sig)?;
-            let mut gated = b.zeros(vec![t, nh * hd])?;
-            b.mul(&o2, &sig, &mut gated)?;
-            let mut y = b.zeros(vec![t, h])?;
+            let mut gated = b.empty(vec![t, nh * hd])?;
+            b.sigmoid_mul(&o2, &gate, &mut gated)?;
+            let mut y = b.empty(vec![t, h])?;
             gemm_nt(b, &gated, &w.o_proj, &mut y)?;
             return Ok(y);
         }
         // индексные q/k
-        let mut idx = b.zeros(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
+        let mut idx = b.empty(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
         gemm_nt(b, x, &w.idx_qk, &mut idx)?;
-        let mut iq = b.zeros(vec![t, w.idx_heads * w.idx_dim])?;
+        let mut iq = b.empty(vec![t, w.idx_heads * w.idx_dim])?;
         b.slice_last(&idx, &mut iq, 0)?;
-        let mut iqn = b.zeros(vec![t, w.idx_heads * w.idx_dim])?;
+        let mut iqn = b.empty(vec![t, w.idx_heads * w.idx_dim])?;
         let iq_ln_owned;
         let iq_ln_full: &Tensor = if w.idx_q_ln.numel() == w.idx_heads * w.idx_dim {
             &w.idx_q_ln
@@ -948,27 +1133,27 @@ impl DevModel {
             &iq_ln_owned
         };
         norm_grouped(b, &iq, iq_ln_full, &mut iqn, w.idx_dim, eps, true)?;
-        let mut ik = b.zeros(vec![t, w.idx_dim])?;
+        let mut ik = b.empty(vec![t, w.idx_dim])?;
         b.slice_last(&idx, &mut ik, w.idx_heads * w.idx_dim)?;
         // QSA-маска: host (малая t); на больших — ядро (M2.cuda)
         let mask = self.qsa_mask_host(b, &iqn, &ik, t, h, w)?;
         // attention: attn_ar ждёт q [B,T,D]; mask — bias (0/-1e9)
-        let mut q3 = b.zeros(vec![1, t, nh * hd])?;
+        let mut q3 = b.empty(vec![1, t, nh * hd])?;
         {
             let qv = b.to_cpu_f32(&qn)?;
             q3 = b.from_cpu_f32(&qv, vec![1, t, nh * hd])?;
         }
-        let mut k3 = b.zeros(vec![1, t, w.n_kv * hd])?;
+        let mut k3 = b.empty(vec![1, t, w.n_kv * hd])?;
         {
             let kv = b.to_cpu_f32(&kn)?;
             k3 = b.from_cpu_f32(&kv, vec![1, t, w.n_kv * hd])?;
         }
-        let mut v3 = b.zeros(vec![1, t, w.n_kv * hd])?;
+        let mut v3 = b.empty(vec![1, t, w.n_kv * hd])?;
         {
             let vv2 = b.to_cpu_f32(&vv)?;
             v3 = b.from_cpu_f32(&vv2, vec![1, t, w.n_kv * hd])?;
         }
-        let mut mask_t = b.zeros(vec![t, t])?;
+        let mut mask_t = b.empty(vec![t, t])?;
         {
             let mut buf = vec![0.0f32; t * t];
             for r in 0..t {
@@ -978,19 +1163,17 @@ impl DevModel {
             }
             mask_t = b.from_cpu_f32(&buf, vec![t, t])?;
         }
-        let mut o = b.zeros(vec![1, t, nh * hd])?;
+        let mut o = b.empty(vec![1, t, nh * hd])?;
         b.attn_ar(&q3, &k3, &v3, Some(&mask_t), &mut o, nh, w.n_kv, hd)?;
         // o * sigmoid(gate) → o_proj
-        let mut sig = b.zeros(vec![t, nh * hd])?;
-        b.sigmoid(&gate, &mut sig)?;
-        let mut ov = b.zeros(vec![t, nh * hd])?;
+        let mut ov = b.empty(vec![t, nh * hd])?;
         {
             let oo = b.to_cpu_f32(&o)?;
             ov = b.from_cpu_f32(&oo, vec![t, nh * hd])?;
         }
-        let mut gated = b.zeros(vec![t, nh * hd])?;
-        b.mul(&ov, &sig, &mut gated)?;
-        let mut y = b.zeros(vec![t, h])?;
+        let mut gated = b.empty(vec![t, nh * hd])?;
+        b.sigmoid_mul(&ov, &gate, &mut gated)?;
+        let mut y = b.empty(vec![t, h])?;
         gemm_nt(b, &gated, &w.o_proj, &mut y)?;
         Ok(y)
     }
@@ -1057,7 +1240,7 @@ impl DevModel {
         let inter = w.inter;
         let si = w.shared_inter;
         // роутер: логиты на устройстве, разбор строк — на хосте
-        let mut logits = b.zeros(vec![t, e_count])?;
+        let mut logits = b.empty(vec![t, e_count])?;
         gemm_nt(b, x, &w.gate, &mut logits)?;
         let lv = match &w.experts {
             DevExperts::F32 { .. } => Some(b.to_cpu_f32(&logits)?),
@@ -1091,41 +1274,41 @@ impl DevModel {
         }
 
         // shared-эксперт — весь на устройстве
-        let mut sg_t = b.zeros(vec![t, si])?;
+        let mut sg_t = b.empty(vec![t, si])?;
         gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
-        let mut su_t = b.zeros(vec![t, si])?;
+        let mut su_t = b.empty(vec![t, si])?;
         gemm_nt(b, x, &w.shared_up, &mut su_t)?;
-        let mut sg_act = b.zeros(vec![t, si])?;
-        b.silu(&sg_t, &mut sg_act)?;
-        let mut sact = b.zeros(vec![t, si])?;
-        b.mul(&sg_act, &su_t, &mut sact)?;
-        let mut sdown = b.zeros(vec![t, h])?;
+        let mut sact = b.empty(vec![t, si])?;
+        b.silu_mul_tensors(&sg_t, &su_t, &mut sact)?;
+        let mut sdown = b.empty(vec![t, h])?;
         gemm_nt(b, &sact, &w.shared_down, &mut sdown)?;
-        let mut gtw = b.zeros(vec![t, 1])?;
-        gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
-        let mut gsig = b.zeros(vec![t, 1])?;
-        b.sigmoid(&gtw, &mut gsig)?;
-        let mut shared = b.zeros(vec![t, h])?;
-        b.mul_rows(&sdown, &gsig.view(vec![t]), &mut shared)?;
+        let mut shared = b.empty(vec![t, h])?;
+        if !b.moe_shared_scale(&sdown, x, &w.shared_expert_gate, &mut shared, t, h)? {
+            let mut gtw = b.empty(vec![t, 1])?;
+            gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
+            let mut gsig = b.empty(vec![t, 1])?;
+            b.sigmoid(&gtw, &mut gsig)?;
+            b.mul_rows(&sdown, &gsig.view(vec![t]), &mut shared)?;
+        }
 
         // маршрутизированные эксперты → [1, t, h]
-        let mut routed = b.zeros(vec![1, t, h])?;
+        let mut routed = b.empty(vec![1, t, h])?;
         match &w.experts {
             DevExperts::F32 { gate_up, down } => {
                 // все эксперты батчем (малая фикстура)
                 let mut expert_out: Vec<Vec<f32>> = Vec::with_capacity(e_count);
                 for (gu, dn) in gate_up.iter().zip(down.iter()) {
-                    let mut gu_t = b.zeros(vec![t, 2 * inter])?;
+                    let mut gu_t = b.empty(vec![t, 2 * inter])?;
                     gemm_nt(b, x, gu, &mut gu_t)?;
-                    let mut g = b.zeros(vec![t, inter])?;
-                    let mut u = b.zeros(vec![t, inter])?;
+                    let mut g = b.empty(vec![t, inter])?;
+                    let mut u = b.empty(vec![t, inter])?;
                     b.slice_last(&gu_t, &mut g, 0)?;
                     b.slice_last(&gu_t, &mut u, inter)?;
-                    let mut sg = b.zeros(vec![t, inter])?;
+                    let mut sg = b.empty(vec![t, inter])?;
                     b.silu(&g, &mut sg)?;
-                    let mut act = b.zeros(vec![t, inter])?;
+                    let mut act = b.empty(vec![t, inter])?;
                     b.mul(&sg, &u, &mut act)?;
-                    let mut oe = b.zeros(vec![t, h])?;
+                    let mut oe = b.empty(vec![t, h])?;
                     gemm_nt(b, &act, dn, &mut oe)?;
                     expert_out.push(b.to_cpu_f32(&oe)?);
                 }
@@ -1151,16 +1334,89 @@ impl DevModel {
                 down_gs,
             } => {
                 // Роутер на устройстве (ids/weights f32 [t, top]).
-                let mut ids = b.zeros(vec![t, w.top_k])?;
-                let mut wts = b.zeros(vec![t, w.top_k])?;
+                let mut ids = b.empty(vec![t, w.top_k])?;
+                let mut wts = b.empty(vec![t, w.top_k])?;
                 b.moe_route(&logits, &ids, &wts, w.top_k, true, 1.0)?;
-                if t * w.top_k >= e_count * 16 {
+                let total = t * w.top_k;
+                let mut small_done: Option<(Tensor, Tensor, Tensor, Tensor)> = None;
+                if t >= 2 && t <= 8 && total <= e_count {
+                    let mut active_e = b.empty(vec![e_count])?;
+                    let mut active_offs = b.empty(vec![e_count + 1])?;
+                    let mut active_cnt = b.empty(vec![1])?;
+                    let mut slots_g = b.empty(vec![total])?;
+                    if b.moe_group_active_slots(
+                        &ids,
+                        &active_e,
+                        &active_offs,
+                        &active_cnt,
+                        &slots_g,
+                        total,
+                        e_count,
+                    )? {
+                        let mut gate_y = b.empty(vec![total, inter])?;
+                        let mut up_y = b.empty(vec![total, inter])?;
+                        let ok_g = b.moe_experts_mv_nvfp4_grouped_small(
+                            x,
+                            gate,
+                            gate_gs,
+                            &active_e,
+                            &active_offs,
+                            &active_cnt,
+                            &slots_g,
+                            &mut gate_y,
+                            inter,
+                            h,
+                            w.top_k,
+                            total,
+                        )?;
+                        let mut act = b.empty(vec![total, inter])?;
+                        let mut down_y = b.empty(vec![total, h])?;
+                        if ok_g {
+                            let ok_u = b.moe_experts_mv_nvfp4_grouped_small(
+                                x,
+                                up,
+                                up_gs,
+                                &active_e,
+                                &active_offs,
+                                &active_cnt,
+                                &slots_g,
+                                &mut up_y,
+                                inter,
+                                h,
+                                w.top_k,
+                                total,
+                            )?;
+                            if ok_u {
+                                b.silu_mul_tensors(&gate_y, &up_y, &mut act)?;
+                                let ok_d = b.moe_experts_mv_nvfp4_grouped_small(
+                                    &act,
+                                    down,
+                                    down_gs,
+                                    &active_e,
+                                    &active_offs,
+                                    &active_cnt,
+                                    &slots_g,
+                                    &mut down_y,
+                                    h,
+                                    inter,
+                                    1,
+                                    total,
+                                )?;
+                                if ok_d {
+                                    small_done = Some((gate_y, up_y, act, down_y));
+                                }
+                            }
+                        }
+                    }
+                }
+                let (gate_y, up_y, act, down_y) = if let Some(v) = small_done {
+                    v
+                } else if t * w.top_k >= e_count * 16 {
                     // Prefill: группируем слоты по экспертам и гоняем
                     // тайловый GEMM — веса эксперта читаются раз на тайл
                     // слотов, а не на каждый токен (прежний путь читал
                     // ~14 МБ/токен → 1.2 ТБ на 2100 токенов).
                     let ids_v = b.to_cpu_f32(&ids)?;
-                    let total = t * w.top_k;
                     let mut counts = vec![0usize; e_count];
                     for &id in &ids_v {
                         let e = id as usize;
@@ -1190,55 +1446,62 @@ impl DevModel {
                     let max_tiles = max_n.div_ceil(64).max(1);
                     let offs_t = b.from_cpu_f32(&offs_f, vec![e_count + 1])?;
                     let slots_t = b.from_cpu_f32(&slots_f, vec![total])?;
-                    let mut gate_y = b.zeros(vec![total, inter])?;
+                    let mut gate_y = b.empty(vec![total, inter])?;
                     b.moe_grouped_gemm_nvfp4(
                         x, gate, gate_gs, &offs_t, &slots_t, &gate_y, e_count, inter,
                         w.top_k, max_tiles,
                     )?;
-                    let mut up_y = b.zeros(vec![total, inter])?;
+                    let mut up_y = b.empty(vec![total, inter])?;
                     b.moe_grouped_gemm_nvfp4(
                         x, up, up_gs, &offs_t, &slots_t, &up_y, e_count, inter,
                         w.top_k, max_tiles,
                     )?;
-                    let mut sg = b.zeros(vec![total, inter])?;
-                    b.silu(&gate_y, &mut sg)?;
-                    let mut act = b.zeros(vec![total, inter])?;
-                    b.mul(&sg, &up_y, &mut act)?;
-                    let mut down_y = b.zeros(vec![total, h])?;
+                    let mut act = b.empty(vec![total, inter])?;
+                    b.silu_mul_tensors(&gate_y, &up_y, &mut act)?;
+                    let mut down_y = b.empty(vec![total, h])?;
                     b.moe_grouped_gemm_nvfp4(
                         &act, down, down_gs, &offs_t, &slots_t, &down_y, e_count, h, 1,
                         max_tiles,
                     )?;
-                    let routed_v = routed.view_restricted(vec![t, h]);
-                    b.moe_slots_combine(&down_y, &wts, &routed_v, t, w.top_k, h)?;
+                    (gate_y, up_y, act, down_y)
                 } else {
                     // Батчевый слот-путь (декод/малое t/верификация спека):
                     // один запуск на проекцию по всем токенам, combine одним
                     // вызовом (вместо 3·t слот-запусков и inkling/row_write).
-                    let total = t * w.top_k;
-                    let mut gate_y = b.zeros(vec![total, inter])?;
+                    let mut gate_y = b.empty(vec![total, inter])?;
                     b.moe_experts_mv_nvfp4_slots_batch(
                         x, gate, &ids, gate_gs, &gate_y, inter, w.top_k, t,
                     )?;
-                    let mut up_y = b.zeros(vec![total, inter])?;
+                    let mut up_y = b.empty(vec![total, inter])?;
                     b.moe_experts_mv_nvfp4_slots_batch(
                         x, up, &ids, up_gs, &up_y, inter, w.top_k, t,
                     )?;
-                    let mut sg = b.zeros(vec![total, inter])?;
-                    b.silu(&gate_y, &mut sg)?;
-                    let mut act = b.zeros(vec![total, inter])?;
-                    b.mul(&sg, &up_y, &mut act)?;
-                    let mut down_y = b.zeros(vec![total, h])?;
+                    let mut act = b.empty(vec![total, inter])?;
+                    b.silu_mul_tensors(&gate_y, &up_y, &mut act)?;
+                    let mut down_y = b.empty(vec![total, h])?;
                     b.moe_experts_mv_nvfp4_slots_multi_batch(
                         &act, down, &ids, down_gs, &down_y, h, total,
                     )?;
-                    let routed_v = routed.view_restricted(vec![t, h]);
-                    b.moe_slots_combine(&down_y, &wts, &routed_v, t, w.top_k, h)?;
+                    (gate_y, up_y, act, down_y)
+                };
+                let _ = (gate_y, up_y, act);
+                let mut routed_v = routed.view_restricted(vec![t, h]);
+                if b.moe_slots_combine_add(
+                    &down_y,
+                    &wts,
+                    &shared,
+                    &mut routed_v,
+                    t,
+                    w.top_k,
+                    h,
+                )? {
+                    return Ok(routed.view(vec![t, h]));
                 }
+                b.moe_slots_combine(&down_y, &wts, &mut routed_v, t, w.top_k, h)?;
             }
         }
 
-        let mut out = b.zeros(vec![1, t, h])?;
+        let mut out = b.empty(vec![1, t, h])?;
         b.add(&shared.view(vec![1, t, h]), &routed, &mut out)?;
         Ok(out.view(vec![t, h]))
     }

@@ -94,3 +94,186 @@ extern "C" __global__ void embedding_f8e4m3_f32(
     const int j = i - r * d;
     y[i] = fp8_e4m3_to_f32((unsigned int)table[(size_t)idx[r] * d + j]);
 }
+
+// Qwen4 residual-потоки: сразу писать embed-строку во все hc потоков
+// (out[tt, c*d+j] = table[id, j]) — без D2H/H2D-круга и хост-копии.
+extern "C" __global__ void embedding_hc_f32(
+    const unsigned int* __restrict__ idx,
+    const float* __restrict__ table,
+    float* __restrict__ y,
+    int n, int d, int hc)
+{
+    const int tt = blockIdx.x;
+    const int j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (tt >= n || j >= d) return;
+    const int id = (int)idx[tt];
+    const float v = table[(size_t)id * (size_t)d + (size_t)j];
+    const int width = hc * d;
+    for (int c = 0; c < hc; ++c) {
+        y[(size_t)tt * (size_t)width + (size_t)c * (size_t)d + (size_t)j] = v;
+    }
+}
+
+// HC up-проекция + sigmoid_mul + сумма потоков: для j (0..h-1) и всех t
+// токенов смешивает hc потоков up-веса [width, lowrank] без промежуточных
+// mix/prod [t,width]. Вес читается один раз на блок (не на токен).
+template <int MT>
+__device__ __forceinline__ void hc_up_mix_impl_bf16(
+    const float* __restrict__ ds,
+    const __nv_bfloat16* __restrict__ up,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed,
+    int m, int width, int h, int hc, int lowrank)
+{
+    extern __shared__ float sh[];
+    const int nchunks = lowrank >> 3;
+    // SoA [tt][q][chunk]: лейн читает sh[(tt*8+q)*nchunks + lane] —
+    // соседние лейны попадают в соседние банки без конфликтов.
+    for (int i = threadIdx.x; i < m * lowrank; i += blockDim.x) {
+        const int tt = i / lowrank;
+        const int rem = i - tt * lowrank;
+        const int ch = rem >> 3;
+        const int q = rem & 7;
+        sh[(tt * 8 + q) * nchunks + ch] = ds[i];
+    }
+    __syncthreads();
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps = blockDim.x >> 5;
+    const int j = blockIdx.x * warps + warp;
+    if (j >= h) return;
+    float acc[4][MT];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c)
+        #pragma unroll
+        for (int tt = 0; tt < MT; ++tt) acc[c][tt] = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c >= hc) break;
+        const __nv_bfloat16* wrow =
+            up + (size_t)(c * h + j) * (size_t)lowrank;
+        for (int ch = lane; ch < nchunks; ch += 32) {
+            const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (size_t)ch * 8);
+            const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            float wf[8];
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) wf[q] = __bfloat162float(bh[q]);
+            #pragma unroll
+            for (int tt = 0; tt < MT; ++tt) {
+                if (tt < m) {
+                    const float* dsp = sh + (size_t)(tt * 8) * (size_t)nchunks + (size_t)ch;
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        s += wf[q] * dsp[(size_t)q * (size_t)nchunks];
+                    }
+                    acc[c][tt] += s;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int tt = 0; tt < MT; ++tt) {
+        if (tt >= m) break;
+        float total = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c >= hc) break;
+            float a = acc[c][tt];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                a += __shfl_down_sync(0xffffffffu, a, off);
+            }
+            if (lane == 0) {
+                const float nn = normed[(size_t)tt * (size_t)width + (size_t)c * (size_t)h + (size_t)j];
+                total += (1.0f / (1.0f + expf(-a))) * nn;
+            }
+        }
+        if (lane == 0) {
+            mixed[(size_t)tt * (size_t)h + (size_t)j] = total / (float)hc;
+        }
+    }
+}
+
+#define DEFINE_HC_UP_MIX_KERNEL(NAME, MT)                                      \
+extern "C" __global__ void NAME(                                               \
+    const float* __restrict__ ds,                                              \
+    const __nv_bfloat16* __restrict__ up,                                      \
+    const float* __restrict__ normed,                                          \
+    float* __restrict__ mixed,                                                 \
+    int t, int width, int h, int hc, int lowrank)                              \
+{                                                                              \
+    hc_up_mix_impl_bf16<MT>(ds, up, normed, mixed, t, width, h, hc, lowrank);  \
+}
+
+DEFINE_HC_UP_MIX_KERNEL(hc_up_mix_t1_bf16_f32, 1)
+DEFINE_HC_UP_MIX_KERNEL(hc_up_mix_t8_bf16_f32, 8)
+
+// HC inject: inj[c] = 2·sigmoid((normed·inject_w[c])/hc);
+// out[t, c*h+j] = x[t, c*h+j] + block[t,h j]·inj[c]. Один блок на токен,
+// 8 варпов: по 2 варпа на поток (float4 normed × 4 bf16 веса), затем
+// векторизованное обновление потоков.
+extern "C" __global__ void hc_inject_add_f32(
+    const float* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ inject_w,
+    const float* __restrict__ x,
+    const float* __restrict__ block,
+    float* __restrict__ out,
+    int t, int h, int hc)
+{
+    __shared__ float sh[8];
+    __shared__ float sinj[4];
+    const int tt = blockIdx.x;
+    if (tt >= t) return;
+    const int width = hc * h;
+    const float* nrow = normed + (size_t)tt * (size_t)width;
+    const float* xrow = x + (size_t)tt * (size_t)width;
+    const float* brow = block + (size_t)tt * (size_t)h;
+    float* orow = out + (size_t)tt * (size_t)width;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp < 2 * hc) {
+        const int c = warp >> 1;
+        const int half = warp & 1;
+        const int seg = width >> 1;
+        const int lo = half * seg;
+        const int hi = lo + seg;
+        const __nv_bfloat16* wrow = inject_w + (size_t)c * (size_t)width;
+        float acc = 0.0f;
+        for (int i = lo + lane * 4; i < hi; i += 128) {
+            const float4 nv = *reinterpret_cast<const float4*>(nrow + i);
+            const uint2 wv = *reinterpret_cast<const uint2*>(wrow + i);
+            const __nv_bfloat16* wh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            const float* nf = reinterpret_cast<const float*>(&nv);
+            acc += nf[0] * __bfloat162float(wh[0]) +
+                   nf[1] * __bfloat162float(wh[1]) +
+                   nf[2] * __bfloat162float(wh[2]) +
+                   nf[3] * __bfloat162float(wh[3]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) sh[warp] = acc;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < hc) {
+        const int c = threadIdx.x;
+        const float s = sh[2 * c] + sh[2 * c + 1];
+        sinj[c] = 2.0f / (1.0f + expf(-(s / (float)hc)));
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x * 4; i < width; i += (int)blockDim.x * 4) {
+        const int c = i / h;
+        const int j = i - c * h;
+        const float4 xv = *reinterpret_cast<const float4*>(xrow + i);
+        const float* xf = reinterpret_cast<const float*>(&xv);
+        const float sc = sinj[c];
+        float4 ov;
+        ov.x = xf[0] + brow[j] * sc;
+        ov.y = xf[1] + brow[j + 1] * sc;
+        ov.z = xf[2] + brow[j + 2] * sc;
+        ov.w = xf[3] + brow[j + 3] * sc;
+        *reinterpret_cast<float4*>(orow + i) = ov;
+    }
+}

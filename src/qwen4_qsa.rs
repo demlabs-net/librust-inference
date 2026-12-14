@@ -39,10 +39,10 @@ impl DevQsaState {
         }
         let cap = 64usize;
         Ok(Self {
-            pooled: b.zeros(vec![cap, idx_dim])?,
+            pooled: b.zeros_clean(vec![cap, idx_dim])?,
             cap_blocks: cap,
             nblocks: 0,
-            pending: b.zeros(vec![ratio, idx_dim])?,
+            pending: b.zeros_clean(vec![ratio, idx_dim])?,
             pending_rows: 0,
             force_sparse: false,
             force_dense: false,
@@ -58,7 +58,7 @@ impl DevQsaState {
         while cap < needed {
             cap = cap.saturating_mul(2);
         }
-        let mut np = b.zeros(vec![cap, idx_dim])?;
+        let mut np = b.empty(vec![cap, idx_dim])?;
         if self.nblocks > 0 {
             let n = self.nblocks * idx_dim;
             b.copy_range(&self.pooled, 0, &np, 0, n)?;
@@ -84,13 +84,13 @@ impl DevQsaState {
         rope_theta: f64,
     ) -> Result<(), BackendError> {
         let ratio = cfg.idx_ratio;
-        let mut sums = b.zeros(vec![1, idx_dim])?;
+        let mut sums = b.empty(vec![1, idx_dim])?;
         b.sum_rows_grouped(rows, &mut sums, ratio)?;
-        let mut mean = b.zeros(vec![1, idx_dim])?;
+        let mut mean = b.empty(vec![1, idx_dim])?;
         b.scale(&sums, &mut mean, 1.0 / ratio as f32)?;
-        let mut normed = b.zeros(vec![1, idx_dim])?;
+        let mut normed = b.empty(vec![1, idx_dim])?;
         b.rmsnorm_grouped(&mean, idx_k_ln, &mut normed, idx_dim, cfg.eps, true)?;
-        let mut roped = b.zeros(vec![1, idx_dim])?;
+        let mut roped = b.empty(vec![1, idx_dim])?;
         if half > 0 && rotary <= idx_dim {
             let block_start = self.nblocks * ratio;
             let (cos, sin) = rope_tables_at(block_start, 1, rope_hd, rope_partial, rope_theta);
@@ -156,7 +156,7 @@ impl DevQsaState {
                 self.pending_rows += t;
                 return Ok(());
             }
-            let mut rows = b.zeros(vec![ratio, idx_dim])?;
+            let mut rows = b.empty(vec![ratio, idx_dim])?;
             b.copy_range(&self.pending, 0, &rows, 0, start * idx_dim)?;
             b.copy_range(idx_k, 0, &rows, start * idx_dim, need * idx_dim)?;
             self.finalize_block(
@@ -186,7 +186,7 @@ impl DevQsaState {
                 kpart_view = idx_k.view_restricted(vec![rows_full, idx_dim]);
                 &kpart_view
             } else {
-                kpart_owned = b.zeros(vec![rows_full, idx_dim])?;
+                kpart_owned = b.empty(vec![rows_full, idx_dim])?;
                 b.copy_range(
                     idx_k,
                     t_off * idx_dim,
@@ -196,11 +196,11 @@ impl DevQsaState {
                 )?;
                 &kpart_owned
             };
-            let mut sums = b.zeros(vec![full_blocks, idx_dim])?;
+            let mut sums = b.empty(vec![full_blocks, idx_dim])?;
             b.sum_rows_grouped(kpart, &mut sums, ratio)?;
-            let mut mean = b.zeros(vec![full_blocks, idx_dim])?;
+            let mut mean = b.empty(vec![full_blocks, idx_dim])?;
             b.scale(&sums, &mut mean, 1.0 / ratio as f32)?;
-            let mut normed = b.zeros(vec![full_blocks, idx_dim])?;
+            let mut normed = b.empty(vec![full_blocks, idx_dim])?;
             b.rmsnorm_grouped(&mean, idx_k_ln, &mut normed, idx_dim, cfg.eps, true)?;
             // RoPE на позициях начал новых блоков (шаг ratio).
             let block_start0 = self.nblocks * ratio;
@@ -212,7 +212,7 @@ impl DevQsaState {
                 rope_partial,
                 rope_theta,
             );
-            let mut roped = b.zeros(vec![full_blocks, idx_dim])?;
+            let mut roped = b.empty(vec![full_blocks, idx_dim])?;
             if half > 0 && rotary <= idx_dim {
                 let ct = b.from_cpu_f32(&ch, vec![full_blocks, half])?;
                 let st = b.from_cpu_f32(&sh, vec![full_blocks, half])?;

@@ -27,7 +27,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use crate::backend::{Backend, GdnBatchGeom, Tensor};
+use crate::backend::{Backend, GdnBatchGeom, Tensor, TensorInner};
 use crate::error::BackendError;
 
 /// Elementwise op codes — mirror `elementwise_f32` switch in kernels.cu.
@@ -375,6 +375,9 @@ mod inkling;
 #[macro_use]
 mod moe_nvfp4;
 #[macro_use]
+mod qwen4_fused;
+use qwen4_fused::is_cuda_f32;
+#[macro_use]
 mod nvfp4_gemm;
 #[macro_use]
 mod rope;
@@ -400,6 +403,7 @@ impl Backend for CudaBackend {
     cuda_backend_rope!();
     cuda_backend_slicing!();
     cuda_backend_topk!();
+    cuda_backend_qwen4_fused!();
     cuda_backend_upload!();
     cuda_backend_vecops!();
 }

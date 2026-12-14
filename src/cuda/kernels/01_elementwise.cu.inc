@@ -147,3 +147,16 @@ extern "C" __global__ void gemm_nt_naive_f32(
     c[idx] = acc;
 }
 
+
+// out = silu(gate) * up (Qwen4 MoE: gate/up — два отдельных тензора).
+extern "C" __global__ void silu_mul2_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+}

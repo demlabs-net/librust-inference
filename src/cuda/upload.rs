@@ -28,6 +28,12 @@ macro_rules! cuda_backend_upload {
         Ok(Tensor::from_cuda(self.wrap_pooled(s), shape))
     }
 
+    fn empty(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        let n: usize = shape.iter().product();
+        let s = self.take_pooled(n)?;
+        Ok(Tensor::from_cuda(self.wrap_pooled(s), shape))
+    }
+
     fn from_cpu_f32(&self, data: &[f32], shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
         if data.len() != n {

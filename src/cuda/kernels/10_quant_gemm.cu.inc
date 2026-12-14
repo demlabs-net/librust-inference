@@ -1337,6 +1337,171 @@ extern "C" __global__ void gemv_bf16_rows_multi_f32(
     }
 }
 
+// Row-major bf16 multi-token GEMV с эпилогом silu(scale·acc): HC down-проекция
+// Qwen4 (d = silu((normed·downᵀ)/hc)) без отдельного прохода scale_silu.
+extern "C" __global__ void gemv_bf16_rows_multi_scale_silu_f32(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ y,
+    int n, int k, int m, int row0, float c)
+{
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const int nchunks = k >> 3;
+    const __nv_bfloat16* wrow = w + (size_t)row * (size_t)k;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int ch = lane; ch < nchunks; ch += 32) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (size_t)ch * 8);
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        float wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(bh[j]);
+        for (int t = 0; t < m; ++t) {
+            const float* xt = x + (size_t)(row0 + t) * (size_t)k + (size_t)ch * 8;
+            const float4 x0 = *reinterpret_cast<const float4*>(xt);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+            const float* xf0 = reinterpret_cast<const float*>(&x0);
+            const float* xf1 = reinterpret_cast<const float*>(&x1);
+            float s = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) s += wf[j] * xf0[j] + wf[4 + j] * xf1[j];
+            acc[t] += s;
+        }
+    }
+    #pragma unroll
+    for (int t = 8; t > 0; --t) {
+        if (t > m) continue;
+        float a = acc[t - 1];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) {
+            const float v = a * c;
+            y[(size_t)(row0 + t - 1) * (size_t)n + (size_t)row] =
+                v / (1.0f + expf(-v));
+        }
+    }
+}
+
+// Row-major bf16 GEMV для малых n (≤512): блок на строку выхода, 8 варпов
+// делят k (каждый лейн читает свой uint4-чанк, один проход по k-волнам) —
+// вместо grid=n/8 блоков с 1 варпом на строку (недозагрузка GPU на n=256..512).
+extern "C" __global__ void gemv_bf16_rows_small_n_f32(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ y,
+    int n, int k, int m, int row0)
+{
+    __shared__ float sh[8][8];
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nchunks = k >> 3;
+    const __nv_bfloat16* wrow = w + (size_t)row * (size_t)k;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int ch = warp * 32 + lane; ch < nchunks; ch += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (size_t)ch * 8);
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        float wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(bh[j]);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < m) {
+                const float* xt = x + (size_t)(row0 + t) * (size_t)k + (size_t)ch * 8;
+                const float4 x0 = *reinterpret_cast<const float4*>(xt);
+                const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+                const float* xf0 = reinterpret_cast<const float*>(&x0);
+                const float* xf1 = reinterpret_cast<const float*>(&x1);
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) s += wf[j] * xf0[j] + wf[4 + j] * xf1[j];
+                acc[t] += s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= m) continue;
+        float a = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0) sh[warp][t] = a;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < m) {
+        const int t = threadIdx.x;
+        float s = 0.0f;
+        #pragma unroll
+        for (int ww = 0; ww < 8; ++ww) s += sh[ww][t];
+        y[(size_t)(row0 + t) * (size_t)n + (size_t)row] = s;
+    }
+}
+
+// То же с эпилогом silu(scale·acc).
+extern "C" __global__ void gemv_bf16_rows_small_n_scale_silu_f32(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    float* __restrict__ y,
+    int n, int k, int m, int row0, float c)
+{
+    __shared__ float sh[8][8];
+    const int row = blockIdx.x;
+    if (row >= n) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nchunks = k >> 3;
+    const __nv_bfloat16* wrow = w + (size_t)row * (size_t)k;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int ch = warp * 32 + lane; ch < nchunks; ch += 256) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(wrow + (size_t)ch * 8);
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        float wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = __bfloat162float(bh[j]);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < m) {
+                const float* xt = x + (size_t)(row0 + t) * (size_t)k + (size_t)ch * 8;
+                const float4 x0 = *reinterpret_cast<const float4*>(xt);
+                const float4 x1 = *reinterpret_cast<const float4*>(xt + 4);
+                const float* xf0 = reinterpret_cast<const float*>(&x0);
+                const float* xf1 = reinterpret_cast<const float*>(&x1);
+                float s = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) s += wf[j] * xf0[j] + wf[4 + j] * xf1[j];
+                acc[t] += s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= m) continue;
+        float a = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0) sh[warp][t] = a;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < m) {
+        const int t = threadIdx.x;
+        float s = 0.0f;
+        #pragma unroll
+        for (int ww = 0; ww < 8; ++ww) s += sh[ww][t];
+        const float v = s * c;
+        y[(size_t)(row0 + t) * (size_t)n + (size_t)row] = v / (1.0f + expf(-v));
+    }
+}
+
 extern "C" __global__ void gemv_f16_kb_multi_f32(
     const float* __restrict__ x,
     const __half* __restrict__ w,

@@ -995,6 +995,14 @@ pub trait Backend: Send + Sync {
     /// Allocate a zero-initialized tensor of `shape`.
     fn zeros(&self, shape: Vec<usize>) -> Result<Tensor, BackendError>;
 
+    /// Буфер под ПОЛНОСТЬЮ перезаписываемый выход: содержимое не определено.
+    /// CUDA берёт его из пула без memset-ядра (в декоде таких аллокаций
+    /// ~2700 на токен — каждый memset это лишний GPU-запуск и CUDA API);
+    /// бэкенды без такого разделения возвращают нули.
+    fn empty(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        self.zeros(shape)
+    }
+
     /// Аллокация, ГАРАНТИРОВАННО заполненная нулями. Нужна там, где буфер
     /// читается до полной записи (KV-кэш, состояния свёрток, аккумуляторы).
     /// Дефолт — `zeros` (у бэкендов, которые и так обнуляют, это одно и то же);
@@ -1564,6 +1572,46 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Гейты GDN по построчной раскладке `ba [t, 2·Hv]` ([a | b] в строке):
+    /// g = softplus(ba_a + dt_bias)·a, beta = sigmoid(ba_b).
+    fn gdn_gates_row(
+        &self,
+        ba: &Tensor,
+        dt_bias: &Tensor,
+        a: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        self.gdn_gates_row_default(ba, dt_bias, a)
+    }
+
+    fn gdn_gates_row_default(
+        &self,
+        ba: &Tensor,
+        dt_bias: &Tensor,
+        a: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let bav = self.to_cpu_f32(ba)?;
+        let (dv, aa) = (self.to_cpu_f32(dt_bias)?, self.to_cpu_f32(a)?);
+        let h = dv.len();
+        if h == 0 || bav.len() % (2 * h) != 0 {
+            return Err(BackendError::Shape("gdn_gates_row: форма ba".into()));
+        }
+        let rows = bav.len() / (2 * h);
+        let mut g = vec![0.0f32; rows * h];
+        let mut b = vec![0.0f32; rows * h];
+        for i in 0..rows * h {
+            let (t, hh) = (i / h, i % h);
+            let row = &bav[t * 2 * h..];
+            let x = row[hh] + dv[hh];
+            let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+            g[i] = sp * aa[hh];
+            b[i] = 1.0 / (1.0 + (-row[h + hh]).exp());
+        }
+        Ok((
+            self.from_cpu_f32(&g, vec![rows, h])?,
+            self.from_cpu_f32(&b, vec![rows, h])?,
+        ))
+    }
+
     /// Рекуррентный gated delta rule с маппингом голов Qwen4
     /// (repeat_interleave: v-голова h → q/k-голова h / (hv/hk)), в отличие от
     /// ggml-опа (`h % hk`). q/k уже l2-нормированы, масштаб q — внутри.
@@ -1656,6 +1704,50 @@ pub trait Backend: Send + Sync {
         _beta: &Tensor,
         _out: &Tensor,
         _geom: &GdnBatchGeom,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Qwen4 GDN-хвост одним вызовом: conv+silu+новый conv-стейт, l2norm
+    /// q/k на месте, delta-rule по упакованному q|k|v с обновлением ssm
+    /// НА МЕСТЕ. Возврат `Some((out [t,hv,vd], new_conv_state))` или `None`
+    /// (бэкенд не умеет — общий путь).
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_qwen4_tail(
+        &self,
+        _proj: &Tensor,
+        _conv_w: &Tensor,
+        _conv_state: &Tensor,
+        _ssm_state: &Tensor,
+        _g: &Tensor,
+        _beta: &Tensor,
+        _t: usize,
+        _conv_dim: usize,
+        _conv_k: usize,
+        _k_dim: usize,
+        _nk: usize,
+        _hv: usize,
+        _eps: f32,
+    ) -> Result<Option<(Tensor, Tensor)>, BackendError> {
+        Ok(None)
+    }
+
+    /// Qwen4: RMSNorm по головам (вес 1+w) + частичный rotate-half RoPE
+    /// одним кернелом. `Ok(false)` — не поддержано.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_rope_head(
+        &self,
+        _x: &Tensor,
+        _w: &Tensor,
+        _cos: &Tensor,
+        _sin: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _heads: usize,
+        _hd: usize,
+        _rot: usize,
+        _eps: f32,
+        _one_plus: bool,
     ) -> Result<bool, BackendError> {
         Ok(false)
     }
@@ -3047,7 +3139,158 @@ pub trait Backend: Send + Sync {
         ))
     }
 
-    /// y = silu(x·c) (Qwen4 HC: масштаб + активация одним ядром).
+    /// Батч-эмбеддинг Qwen4: out[t, c*h + j] = table[ids[t], j] для всех hc
+    /// потоков (раскладка residual-потоков). `Ok(false)` — бэкенд не умеет,
+    /// вызывающий делает старый путь через хост.
+    fn embed_hc(
+        &self,
+        _ids: &[u32],
+        _table: &Tensor,
+        _out: &Tensor,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `out = silu(scale · (a·wᵀ))` (HC down-проекция с эпилогом).
+    /// `Ok(false)` — не поддержано (вызывающий делает gemm + scale_silu).
+    fn gemm_nt_scale_silu(
+        &self,
+        _a: &Tensor,
+        _w: &Tensor,
+        _out: &Tensor,
+        _scale: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `mixed[tt, j] = (1/hc) Σ_c sigmoid(ds·up[c*h+j]) · normed[tt, c*h+j]`
+    /// (HC up-проекция + sigmoid_mul + сумма потоков одним ядром).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_up_mix(
+        &self,
+        _ds: &Tensor,
+        _up: &Tensor,
+        _normed: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _width: usize,
+        _h: usize,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `out = x_res + hc_scatter(block, 2·sigmoid(pre·(normed·inject_wᵀ)))`
+    /// (inject-проекция + sigmoid_scale2 + scatter + add одним ядром).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_inject_add(
+        &self,
+        _normed: &Tensor,
+        _inject_w: &Tensor,
+        _x: &Tensor,
+        _block: &Tensor,
+        _out: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `out = silu(gate) · up` по элементам (два отдельных тензора MoE).
+    fn silu_mul_tensors(&self, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<(), BackendError> {
+        self.silu_mul_tensors_default(gate, up, out)
+    }
+
+    /// Общий фолбэк `silu_mul_tensors` (нужен CUDA-ветке для не-CUDA тензоров).
+    fn silu_mul_tensors_default(&self, gate: &Tensor, up: &Tensor, out: &Tensor) -> Result<(), BackendError> {
+        let mut sg = self.zeros(gate.shape().to_vec())?;
+        self.silu(gate, &sg)?;
+        self.mul(&sg, up, out)
+    }
+
+    /// Shared-expert gate Qwen4: `out[tt] = sdown[tt] · sigmoid(x[tt]·gate_w)`.
+    fn moe_shared_scale(
+        &self,
+        _sdown: &Tensor,
+        _x: &Tensor,
+        _gate_w: &Tensor,
+        _out: &Tensor,
+        _t: usize,
+        _h: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Разложить слоты MoE по активным экспертам на устройстве (без D2H):
+    /// active_e [nact], active_offs [nact+1], active_cnt [1], slots [total]
+    /// (исходные индексы слотов tok*top+k, сгруппированные по экспертам).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_group_active_slots(
+        &self,
+        _ids: &Tensor,
+        _active_e: &Tensor,
+        _active_offs: &Tensor,
+        _active_cnt: &Tensor,
+        _slots: &Tensor,
+        _total: usize,
+        _e_count: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Групповой small-t MoE по NVFP4-банку (spec-верификация t=2..8):
+    /// для активного эксперта e его веса читаются ОДИН раз на все его слоты.
+    /// `x` [t, k] (div=top) или [total, k] (div=1, down); `y` [total, rows].
+    #[allow(clippy::too_many_arguments)]
+    fn moe_experts_mv_nvfp4_grouped_small(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _gs: &Tensor,
+        _active_e: &Tensor,
+        _active_offs: &Tensor,
+        _active_cnt: &Tensor,
+        _slots: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _k: usize,
+        _div: usize,
+        _total: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Combine слотов MoE + прибавление shared-эксперта одним ядром:
+    /// `out[tok,col] = shared[tok,col] + Σ_k wts[tok,k]·y[tok·top+k, col]`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_slots_combine_add(
+        &self,
+        _y: &Tensor,
+        _wts: &Tensor,
+        _shared: &Tensor,
+        _out: &Tensor,
+        _t: usize,
+        _top_k: usize,
+        _h: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// RMSNorm(x)·w·sigmoid(z) по отрезкам длины group (Qwen4 GDN output gate).
+    fn gdn_norm_gated_sigmoid(
+        &self,
+        _x: &Tensor,
+        _z: &Tensor,
+        _w: &Tensor,
+        _y: &Tensor,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// `out = silu(scale · (a·wᵀ))` (Qwen4 HC: масштаб + активация одним ядром).
     fn scale_silu(&self, x: &Tensor, y: &Tensor, c: f32) -> Result<(), BackendError> {
         let t = self.zeros(x.shape().to_vec())?;
         self.scale(x, &t, c)?;

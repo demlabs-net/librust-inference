@@ -51,10 +51,6 @@ impl Qwen4Llm {
         layers.iter().map(|&l| l + 1).collect()
     }
 
-    fn logits_1_1(&self, backend: &dyn Backend, v: &[f32]) -> Result<Tensor, BackendError> {
-        backend.from_cpu_f32(v, vec![1, 1, self.cfg.vocab])
-    }
-
     /// Создать DFlash-драфтер под эти веса (общие embed и lm_head).
     pub fn make_dflash_drafter(
         &self,
@@ -104,8 +100,7 @@ impl CausalLm for Qwen4Llm {
         backend: &dyn Backend,
         ids: &[u32],
     ) -> Result<Tensor, BackendError> {
-        let v = self.session.forward(&self.model, backend, ids)?;
-        self.logits_1_1(backend, &v)
+        self.session.forward_last_tensor(&self.model, backend, ids)
     }
     fn prefill_extract(
         &mut self,
@@ -117,14 +112,13 @@ impl CausalLm for Qwen4Llm {
             return Ok((self.prefill_last(backend, ids)?, Vec::new()));
         }
         let taps = Self::tap_layers(layers);
-        let (v, extract) = self.session.forward_extract_chunked(
+        let (lg, extract) = self.session.forward_extract_chunked_tensor(
             &self.model,
             backend,
             ids,
             &taps,
-            ids.len().max(1),
         )?;
-        Ok((self.logits_1_1(backend, &v)?, extract))
+        Ok((lg, extract))
     }
     fn prefill_extract_last(
         &mut self,
@@ -136,18 +130,17 @@ impl CausalLm for Qwen4Llm {
             return Ok((self.prefill_last(backend, ids)?, Vec::new()));
         }
         let taps = Self::tap_layers(layers);
-        let (v, extract) = self.session.forward_extract_windowed(
+        let (lg, extract) = self.session.forward_extract_last_tensor(
             &self.model,
             backend,
             ids,
             &taps,
             self.extract_window,
         )?;
-        Ok((self.logits_1_1(backend, &v)?, extract))
+        Ok((lg, extract))
     }
     fn decode(&mut self, backend: &dyn Backend, id: u32) -> Result<Tensor, BackendError> {
-        let v = self.session.forward(&self.model, backend, &[id])?;
-        self.logits_1_1(backend, &v)
+        self.session.forward_last_tensor(&self.model, backend, &[id])
     }
     fn decode_spec(
         &mut self,
@@ -168,6 +161,8 @@ impl CausalLm for Qwen4Llm {
                 draft_probs.len()
             )));
         }
+        let prof = std::env::var("LLM_SPEC_PROF").is_ok();
+        let t0 = std::time::Instant::now();
         let taps = Self::tap_layers(extract_layers);
         let mut ids = Vec::with_capacity(1 + draft.len());
         ids.push(id);
@@ -177,12 +172,16 @@ impl CausalLm for Qwen4Llm {
         } else {
             Some(self.session.spec_snapshot(&self.model, backend)?)
         };
+        let t_snap = t0.elapsed().as_secs_f64();
+        let t1 = std::time::Instant::now();
         let (logits_all, extract) =
             self.session
                 .forward_verify_logits(&self.model, backend, &ids, &taps)?;
+        let t_fwd = t1.elapsed().as_secs_f64();
         let v = self.cfg.vocab;
         let gpu_greedy =
             greedy && sp.repetition_penalty == 1.0 && std::env::var("INFER_SPEC_CPU").is_err();
+        let t2 = std::time::Instant::now();
         let (accepted, accepted_len, n_verified) = if gpu_greedy {
             let (am, _) = backend.argmax_rows(&logits_all, None)?;
             crate::qwen3::verify_greedy_by_argmax(id, draft, &am)
@@ -200,11 +199,25 @@ impl CausalLm for Qwen4Llm {
                 sp,
             )
         };
+        let t_ver = t2.elapsed().as_secs_f64();
+        let t3 = std::time::Instant::now();
         if accepted_len < ids.len()
             && let Some(s) = snap.as_mut()
         {
             self.session
                 .spec_rollback(&self.model, backend, s, accepted_len)?;
+        }
+        if prof {
+            eprintln!(
+                "Q4_SPEC t={} accepted_draft={}/{} snap {:.0} fwd {:.0} verify {:.0} rollback {:.0} ms",
+                ids.len(),
+                accepted_len.saturating_sub(1),
+                draft.len(),
+                t_snap * 1e3,
+                t_fwd * 1e3,
+                t_ver * 1e3,
+                t3.elapsed().as_secs_f64() * 1e3
+            );
         }
         let row_idx = accepted_len - 1;
         let total = ids.len();

@@ -507,3 +507,154 @@ extern "C" __global__ void gdn_delta_rule_rpt_f32(
         out[(size_t)(tt * hv + h) * s + j] = o;
     }
 }
+
+// Qwen4 GDN output gate (sigmoid): y = rmsnorm(x)·w·sigmoid(z) по отрезкам hd.
+extern "C" __global__ void gdn_norm_sigmoid_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ z,
+    const float* __restrict__ w,
+    float* __restrict__ y,
+    int hd, float eps)
+{
+    extern __shared__ float ssum[];
+    const size_t base = (size_t)blockIdx.x * (size_t)hd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float v = x[base + i];
+        acc += v * v;
+    }
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(ssum[0] / (float)hd + eps);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float zz = z[base + i];
+        y[base + i] = x[base + i] * inv * w[i] * (1.0f / (1.0f + expf(-zz)));
+    }
+}
+
+// Qwen4 GDN tail: causal depthwise conv + silu + сдвиг conv-стейта ОДНИМ
+// кернелом (x [t, c] → y [t, c] = silu(conv), ns [c, k-1]).
+extern "C" __global__ void gdn_qwen4_conv_silu_state_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ state,
+    float* __restrict__ y,
+    float* __restrict__ ns,
+    int t, int c, int k)
+{
+    const int nconv = t * c;
+    const int total = nconv + c * (k - 1);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    if (idx < nconv) {
+        const int tt = idx / c;
+        const int ch = idx - tt * c;
+        const float* wch = w + (size_t)ch * (size_t)k;
+        float acc = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            const int p = tt + j;
+            const float v = (p < k - 1) ? state[(size_t)ch * (size_t)(k - 1) + (size_t)p]
+                                        : x[(size_t)(p - (k - 1)) * (size_t)c + (size_t)ch];
+            acc += wch[j] * v;
+        }
+        y[idx] = acc / (1.0f + expf(-acc));
+    } else {
+        const int j = idx - nconv;
+        const int ch = j / (k - 1);
+        const int s = j - ch * (k - 1);
+        const int p = t + s;
+        ns[j] = (p < k - 1) ? state[(size_t)ch * (size_t)(k - 1) + (size_t)p]
+                            : x[(size_t)(p - (k - 1)) * (size_t)c + (size_t)ch];
+    }
+}
+
+// Qwen4 delta rule по УПАКОВАННОМУ qkv [t, in_stride] (q|k|v в одной строке,
+// q/k уже l2-нормированы): state инкрементируется НА МЕСТЕ (без копии 2 МБ).
+extern "C" __global__ void gdn_qwen4_delta_packed_f32(
+    const float* __restrict__ qkv,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int t, int hk, int hv, int s,
+    int q_off, int k_off, int v_off, int in_stride)
+{
+    const int ROWS = 16;
+    const int h = blockIdx.x;
+    const int j0 = blockIdx.y * ROWS;
+    const int tid = threadIdx.x;
+    extern __shared__ float sh[];
+    float* sS = sh;
+    float* qs = sS + ROWS * s;
+    float* ks = qs + s;
+    float* gs = ks + s;
+    float* bs = gs + 1;
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const float qscale = rsqrtf((float)s);
+    float* st_g = state + (size_t)h * (size_t)s * (size_t)s + (size_t)j0 * (size_t)s;
+    for (int i = tid; i < ROWS * s; i += blockDim.x) sS[i] = st_g[i];
+    const int lane_in_row = tid & 7;
+    const int rlocal = tid >> 3;
+    if (rlocal >= ROWS) return;
+    float* Srow = sS + rlocal * s;
+    const int j = j0 + rlocal;
+    for (int tt = 0; tt < t; ++tt) {
+        const float* row = qkv + (size_t)tt * (size_t)in_stride;
+        for (int d = tid; d < s; d += blockDim.x) {
+            qs[d] = row[q_off + hq * s + d] * qscale;
+            ks[d] = row[k_off + hq * s + d];
+        }
+        if (tid == 0) {
+            gs[0] = g[(size_t)tt * (size_t)hv + (size_t)h];
+            bs[0] = beta[(size_t)tt * (size_t)hv + (size_t)h];
+        }
+        __syncthreads();
+        const float eg = expf(gs[0]);
+        const float b = bs[0];
+        float kv = 0.0f;
+        for (int d = lane_in_row; d < s; d += 8) kv += Srow[d] * ks[d];
+        kv *= eg;
+        kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+        kv += __shfl_xor_sync(0xffffffffu, kv, 4);
+        const float vv = row[v_off + h * s + j];
+        const float delta = (vv - kv) * b;
+        float o = 0.0f;
+        for (int d = lane_in_row; d < s; d += 8) {
+            const float sv = Srow[d] * eg + delta * ks[d];
+            Srow[d] = sv;
+            o += sv * qs[d];
+        }
+        o += __shfl_xor_sync(0xffffffffu, o, 1);
+        o += __shfl_xor_sync(0xffffffffu, o, 2);
+        o += __shfl_xor_sync(0xffffffffu, o, 4);
+        if (lane_in_row == 0) out[((size_t)tt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)j] = o;
+        __syncthreads();
+    }
+    for (int i = tid; i < ROWS * s; i += blockDim.x) st_g[i] = sS[i];
+}
+
+// Гейты GDN по построчной раскладке [t, 2·Hv] ([a | b] в строке).
+extern "C" __global__ void gdn_gates_row_f32(
+    const float* __restrict__ ba,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ a,
+    float* __restrict__ g,
+    float* __restrict__ b,
+    int n, int h)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int tok = i / h;
+    const int hh = i - tok * h;
+    const float* row = ba + (size_t)tok * 2 * (size_t)h;
+    const float x = row[hh] + dt_bias[hh];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    g[i] = sp * a[hh];
+    b[i] = 1.0f / (1.0f + expf(-row[h + hh]));
+}

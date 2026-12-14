@@ -99,8 +99,8 @@ impl DevSession {
                 let conv_dim =
                     cfg.lin_k_heads * cfg.lin_k_dim * 2 + cfg.lin_v_heads * cfg.lin_v_dim;
                 gdn.push(Some(DevGdnState {
-                    conv: b.zeros(vec![conv_dim, cfg.conv_k - 1])?,
-                    ssm: b.zeros(vec![cfg.lin_v_heads, cfg.lin_v_dim, cfg.lin_k_dim])?,
+                    conv: b.zeros_clean(vec![conv_dim, cfg.conv_k - 1])?,
+                    ssm: b.zeros_clean(vec![cfg.lin_v_heads, cfg.lin_v_dim, cfg.lin_k_dim])?,
                     last_proj: None,
                     last_q: None,
                     last_k: None,
@@ -114,7 +114,7 @@ impl DevSession {
             let width = cfg.hc_count * cfg.hidden;
             let pad = (cfg.conv_k - 1) * cfg.ngram_size;
             Some(DevPleState {
-                ring: b.zeros(vec![pad, width])?,
+                ring: b.zeros_clean(vec![pad, width])?,
                 last_normed: None,
             })
         } else {
@@ -227,6 +227,23 @@ impl DevSession {
         chunk: usize,
         max_rows: usize,
     ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        let (last_t, extract) = self.forward_extract_windowed_chunked_tensor(
+            model, b, ids, tap_layers, chunk, max_rows,
+        )?;
+        Ok((b.to_cpu_f32(&last_t)?, extract))
+    }
+
+    /// То же, но логиты последней строки остаются на устройстве ([1,1,vocab]):
+    /// сервисному/спек-пути не нужен D2H-круг ради повторной загрузки.
+    pub fn forward_extract_windowed_chunked_tensor(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+        chunk: usize,
+        max_rows: usize,
+    ) -> Result<(Tensor, Vec<Tensor>), BackendError> {
         if ids.is_empty() {
             return Err(BackendError::Shape("forward: пустой ids".into()));
         }
@@ -248,19 +265,20 @@ impl DevSession {
         let tail_start = t_all - w;
         let mut extract: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
         for _ in tap_layers {
-            extract.push(b.zeros(vec![w, h])?);
+            extract.push(b.empty(vec![w, h])?);
         }
-        let mut last = Vec::new();
+        let mut last: Option<Tensor> = None;
         let mut start = 0usize;
         while start < t_all {
             let end = (start + chunk).min(t_all);
             let t = end - start;
-            let (logits, taps) = self.forward_inner(
+            let (logits, taps, _) = self.forward_inner_core(
                 model,
                 b,
                 &ids[start..end],
                 end == t_all,
                 tap_layers,
+                false,
             )?;
             if end > tail_start {
                 let ov_start = start.max(tail_start);
@@ -285,7 +303,46 @@ impl DevSession {
             }
             start = end;
         }
+        let last = last.ok_or_else(|| {
+            BackendError::Shape("forward_extract_windowed: нет логитов последнего чанка".into())
+        })?;
         Ok((last, extract))
+    }
+
+    /// Префилл с тапами и логитами последней строки на устройстве:
+    /// оконный захват (DFlash2 sliding_window) с дефолтным чанком.
+    pub fn forward_extract_last_tensor(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+        max_rows: usize,
+    ) -> Result<(Tensor, Vec<Tensor>), BackendError> {
+        let chunk = std::env::var("QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(2048usize);
+        self.forward_extract_windowed_chunked_tensor(
+            model, b, ids, tap_layers, chunk, max_rows,
+        )
+    }
+
+    /// Префилл с полными тапами и логитами последней строки на устройстве.
+    pub fn forward_extract_chunked_tensor(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        tap_layers: &[usize],
+    ) -> Result<(Tensor, Vec<Tensor>), BackendError> {
+        let chunk = std::env::var("QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(2048usize);
+        self.forward_chunked_core(model, b, ids, chunk, tap_layers)
     }
 
     fn forward_chunked(
@@ -296,6 +353,47 @@ impl DevSession {
         chunk: usize,
         tap_layers: &[usize],
     ) -> Result<(Vec<f32>, Vec<Tensor>), BackendError> {
+        let (last, extract) = self.forward_chunked_tensor(model, b, ids, chunk, tap_layers)?;
+        Ok((b.to_cpu_f32(&last)?, extract))
+    }
+
+    /// Префилл чанками, логиты последней строки остаются на устройстве.
+    pub fn forward_chunked_tensor(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        chunk: usize,
+        tap_layers: &[usize],
+    ) -> Result<(Tensor, Vec<Tensor>), BackendError> {
+        self.forward_chunked_core(model, b, ids, chunk, tap_layers)
+    }
+
+    /// Логиты последней позиции после префилла/декода `ids` тензором
+    /// [1,1,vocab] на устройстве (без D2H/H2D-круга).
+    pub fn forward_last_tensor(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+    ) -> Result<Tensor, BackendError> {
+        let chunk = std::env::var("QWEN4_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(2048usize);
+        let (last, _) = self.forward_chunked_core(model, b, ids, chunk, &[])?;
+        Ok(last)
+    }
+
+    fn forward_chunked_core(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        chunk: usize,
+        tap_layers: &[usize],
+    ) -> Result<(Tensor, Vec<Tensor>), BackendError> {
         if ids.is_empty() {
             return Err(BackendError::Shape("forward: пустой ids".into()));
         }
@@ -314,19 +412,20 @@ impl DevSession {
         let t_all = ids.len();
         let mut extract: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
         for _ in tap_layers {
-            extract.push(b.zeros(vec![t_all, h])?);
+            extract.push(b.empty(vec![t_all, h])?);
         }
-        let mut last = Vec::new();
+        let mut last: Option<Tensor> = None;
         let mut start = 0usize;
         while start < t_all {
             let end = (start + chunk).min(t_all);
             let t = end - start;
-            let (logits, taps) = self.forward_inner(
+            let (logits, taps, _) = self.forward_inner_core(
                 model,
                 b,
                 &ids[start..end],
                 end == t_all,
                 tap_layers,
+                false,
             )?;
             for (li, tap) in taps.iter().enumerate() {
                 b.copy_range(tap, 0, &extract[li], start * h, t * h)?;
@@ -336,6 +435,9 @@ impl DevSession {
             }
             start = end;
         }
+        let last = last.ok_or_else(|| {
+            BackendError::Shape("forward_chunked: нет логитов последнего чанка".into())
+        })?;
         Ok((last, extract))
     }
 
@@ -360,6 +462,24 @@ impl DevSession {
         tap_layers: &[usize],
         all_logits: bool,
     ) -> Result<(Vec<f32>, Vec<Tensor>, Option<Tensor>), BackendError> {
+        let (lt, taps, la) =
+            self.forward_inner_core(model, b, ids, want_logits, tap_layers, all_logits)?;
+        let logits = match lt {
+            Some(t) => b.to_cpu_f32(&t)?,
+            None => Vec::new(),
+        };
+        Ok((logits, taps, la))
+    }
+
+    fn forward_inner_core(
+        &mut self,
+        model: &DevModel,
+        b: &dyn Backend,
+        ids: &[u32],
+        want_logits: bool,
+        tap_layers: &[usize],
+        all_logits: bool,
+    ) -> Result<(Option<Tensor>, Vec<Tensor>, Option<Tensor>), BackendError> {
         let t = ids.len();
         if t == 0 {
             return Err(BackendError::Shape("Qwen4Session::forward: пустой ввод".into()));
@@ -394,23 +514,23 @@ impl DevSession {
         let dbg_emb = std::env::var("QWEN4_PROF2").is_ok();
         let mut te = std::time::Instant::now();
         let mut em_t: [f64; 4] = [0.0; 4];
-        let emb = {
-            let mut e = b.zeros(vec![t, h])?;
-            b.embedding(ids, &model.embed, &mut e)?;
-            e
-        };
         let x = {
-            let row = b.to_cpu_f32(&emb)?;
-            if dbg_emb { em_t[0] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
-            let mut buf = vec![0.0f32; t * width];
-            for r in 0..t {
-                for s in 0..hc {
-                    buf[r * width + s * h..r * width + (s + 1) * h]
-                        .copy_from_slice(&row[r * h..(r + 1) * h]);
+            let mut xx = b.empty(vec![t, width])?;
+            if !b.embed_hc(ids, &model.embed, &xx, hc)? {
+                let mut emb = b.empty(vec![t, h])?;
+                b.embedding(ids, &model.embed, &mut emb)?;
+                let row = b.to_cpu_f32(&emb)?;
+                if dbg_emb { em_t[0] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
+                let mut buf = vec![0.0f32; t * width];
+                for r in 0..t {
+                    for s in 0..hc {
+                        buf[r * width + s * h..r * width + (s + 1) * h]
+                            .copy_from_slice(&row[r * h..(r + 1) * h]);
+                    }
                 }
+                xx = b.from_cpu_f32(&buf, vec![t, width])?;
+                if dbg_emb { em_t[1] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
             }
-            let xx = b.from_cpu_f32(&buf, vec![t, width])?;
-            if dbg_emb { em_t[1] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
             xx
         };
 
@@ -419,14 +539,14 @@ impl DevSession {
         let ple_dim = nheads * hd;
         let ple_emb = match &model.ple_table {
             DevPleTable::F32(tbl) => {
-                let mut e = b.zeros(vec![t * nheads, hd])?;
+                let mut e = b.empty(vec![t * nheads, hd])?;
                 b.embedding(&nids, tbl, &mut e)?;
                 e
             }
             DevPleTable::Fp8 { table, scale } => {
-                let mut e = b.zeros(vec![t * nheads, hd])?;
+                let mut e = b.empty(vec![t * nheads, hd])?;
                 b.embedding_f8(&nids, table, &mut e)?;
-                let mut e2 = b.zeros(vec![t * nheads, hd])?;
+                let mut e2 = b.empty(vec![t * nheads, hd])?;
                 b.scale(&e, &mut e2, *scale)?;
                 e2
             }
@@ -455,6 +575,36 @@ impl DevSession {
             c.ensure(b, pos0 + t)?;
         }
 
+        // RoPE-таблица позиций чанка одна для всех full-attention слоёв:
+        // считаем/грузим один раз на forward вместо ×10 слоёв.
+        let rope_tables: Option<(Tensor, Tensor, usize)> = if model
+            .layers
+            .iter()
+            .any(|l| l.attn.is_some())
+        {
+            let (cos, sin) = crate::qwen4_attn::rope_tables_at(
+                pos0,
+                t,
+                cfg.head_dim,
+                cfg.partial_rotary,
+                cfg.rope_theta,
+            );
+            let rot = cos.len() / t;
+            let half = rot / 2;
+            let mut ch = vec![0.0f32; t * half];
+            let mut sh = vec![0.0f32; t * half];
+            for r in 0..t {
+                ch[r * half..(r + 1) * half].copy_from_slice(&cos[r * rot..r * rot + half]);
+                sh[r * half..(r + 1) * half].copy_from_slice(&sin[r * rot..r * rot + half]);
+            }
+            Some((
+                b.from_cpu_f32(&ch, vec![t, half])?,
+                b.from_cpu_f32(&sh, vec![t, half])?,
+                rot,
+            ))
+        } else {
+            None
+        };
         let mut x = x;
         let mut tap_next = 0usize;
         let mut taps: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
@@ -472,12 +622,13 @@ impl DevSession {
                     eps,
                     self.ple.as_mut(),
                 )?;
-                let mut nx = b.zeros(vec![t, width])?;
+                let mut nx = b.empty(vec![t, width])?;
                 b.add(&x, &ple_add, &mut nx)?;
                 x = nx;
                 stage!(1);
             }
-            let (mixed, inj) = model.hc(b, &layer.attn_hc, &x, t, h, hc, eps)?;
+            let (mixed, hc_normed) =
+                model.hc_forward_fused(b, &layer.attn_hc, &x, t, h, hc, eps)?;
             if tap_next < tap_layers.len() && tap_layers[tap_next] == i {
                 taps.push(mixed.clone());
                 tap_next += 1;
@@ -486,7 +637,7 @@ impl DevSession {
             let block = if let Some(g) = layer.gdn.as_ref() {
                 model.gdn_forward_state(b, g, &mixed, t, h, eps, self.gdn[i].as_mut())?
             } else if let Some(a) = layer.attn.as_ref() {
-                model.attn_forward_state(
+                model.attn_forward_state_rope(
                     b,
                     a,
                     &mixed,
@@ -495,6 +646,7 @@ impl DevSession {
                     eps,
                     self.kv[i].as_mut(),
                     self.qsa[i].as_mut(),
+                    rope_tables.as_ref().map(|(c, s, r)| (c, s, *r)),
                 )?
             } else {
                 return Err(BackendError::Shape("слой без GDN и attention".into()));
@@ -504,26 +656,42 @@ impl DevSession {
             } else {
                 stage!(4);
             }
-            x = model.inject(b, &x, &block, &inj, t, h, hc)?;
+            if let (Some(iw), Some(normed)) =
+                (layer.attn_hc.inject.as_ref(), hc_normed.as_ref())
+            {
+                x = model.inject_forward_fused(b, &x, &block, normed, iw, t, h, hc)?;
+            }
             stage!(5);
-            let (mixed, inj) = model.hc(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
+            let (mixed, hc_normed) =
+                model.hc_forward_fused(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
             stage!(6);
             let cls = model.moe_forward(b, &layer.moe, &mixed, t, h)?;
             stage!(7);
-            x = model.inject(b, &x, &cls, &inj, t, h, hc)?;
+            if let (Some(iw), Some(normed)) =
+                (layer.mlp_hc.inject.as_ref(), hc_normed.as_ref())
+            {
+                x = model.inject_forward_fused(b, &x, &cls, normed, iw, t, h, hc)?;
+            }
             stage!(8);
         }
-        let mut logits = Vec::new();
+        let mut logits: Option<Tensor> = None;
         let mut logits_all_opt: Option<Tensor> = None;
         if want_logits {
-            let (hidden, _) = model.hc(b, &model.final_hc, &x, t, h, hc, eps)?;
+            let (hidden, _) = model.hc_forward_fused(b, &model.final_hc, &x, t, h, hc, eps)?;
             stage!(9);
             if all_logits {
-                let mut la = b.zeros(vec![t, cfg.vocab])?;
+                let mut la = b.empty(vec![t, cfg.vocab])?;
                 b.gemm_nt(&hidden, &model.lm_head, &mut la)?;
                 logits_all_opt = Some(la);
             } else {
-                logits = model.logits_last(b, &hidden, t)?;
+                // Логиты последней строки остаёмся на устройстве: прежний
+                // путь гонял 1 МБ D2H -> Vec -> H2D обратно (и ещё раз D2H
+                // в сэмплере), это ~несколько мс на каждый декод-токен.
+                let last = b.row_view(&hidden, t, h, t - 1)?;
+                let last2 = last.view(vec![1, h]);
+                let mut lg = b.empty(vec![1, 1, cfg.vocab])?;
+                b.gemm_nt(&last2, &model.lm_head, &mut lg)?;
+                logits = Some(lg);
             }
             stage!(10);
         }
@@ -553,7 +721,7 @@ impl DevSession {
         for i in 0..cfg.n_layers {
             if let Some(q) = self.qsa[i].as_ref() {
                 let n = cfg.idx_ratio * cfg.idx_head_dim;
-                let p = b.zeros(vec![cfg.idx_ratio, cfg.idx_head_dim])?;
+                let p = b.empty(vec![cfg.idx_ratio, cfg.idx_head_dim])?;
                 b.copy_range(&q.pending, 0, &p, 0, n)?;
                 qsa_snaps.push(Some(QsaSnap {
                     nblocks: q.nblocks,
@@ -564,9 +732,9 @@ impl DevSession {
                 qsa_snaps.push(None);
             }
             if let Some(g) = self.gdn[i].as_ref() {
-                let conv = b.zeros(g.conv.shape().to_vec())?;
+                let conv = b.empty(g.conv.shape().to_vec())?;
                 b.copy_range(&g.conv, 0, &conv, 0, g.conv.numel())?;
-                let ssm = b.zeros(g.ssm.shape().to_vec())?;
+                let ssm = b.empty(g.ssm.shape().to_vec())?;
                 b.copy_range(&g.ssm, 0, &ssm, 0, g.ssm.numel())?;
                 gdn_snaps.push(Some(GdnSnap { conv, ssm }));
             } else {
@@ -574,7 +742,7 @@ impl DevSession {
             }
         }
         let ple_snap = if let Some(p) = self.ple.as_ref() {
-            let ring = b.zeros(p.ring.shape().to_vec())?;
+            let ring = b.empty(p.ring.shape().to_vec())?;
             b.copy_range(&p.ring, 0, &ring, 0, p.ring.numel())?;
             Some(PleSnap { ring })
         } else {
@@ -636,11 +804,60 @@ impl DevSession {
                     )?;
                 }
             }
-            if let (Some(st), Some(gdn_snap)) =
+            if let (Some(st), Some(mut gdn_snap)) =
                 (self.gdn[i].as_mut(), snap.gdn_snaps[i].take())
             {
                 if accepted_len == 0 {
                     st.conv = gdn_snap.conv;
+                    st.ssm = gdn_snap.ssm;
+                } else if st.last_q.is_none()
+                    && st.last_proj.is_some()
+                    && st.last_g.is_some()
+                    && st.last_beta.is_some()
+                {
+                    // Fused-хвост: переигрываем tail по префиксу proj от
+                    // базовых состояний снимка (ssm мутируется на месте).
+                    let g = model.layers[i]
+                        .gdn
+                        .as_ref()
+                        .ok_or_else(|| BackendError::Shape("gdn без весов".into()))?;
+                    let conv_dim = g.k_heads * g.k_dim * 2 + g.v_heads * g.v_dim;
+                    let nk = g.k_heads * g.k_dim;
+                    let proj = st.last_proj.as_ref().unwrap();
+                    let proj_pref = proj.view_restricted(vec![accepted_len, conv_dim]);
+                    let hv = g.v_heads;
+                    let gv = st
+                        .last_g
+                        .as_ref()
+                        .unwrap()
+                        .view_restricted(vec![accepted_len, hv]);
+                    let bv = st
+                        .last_beta
+                        .as_ref()
+                        .unwrap()
+                        .view_restricted(vec![accepted_len, hv]);
+                    let (_, new_conv) = b
+                        .gdn_qwen4_tail(
+                            &proj_pref,
+                            &g.conv,
+                            &gdn_snap.conv,
+                            &gdn_snap.ssm,
+                            &gv,
+                            &bv,
+                            accepted_len,
+                            conv_dim,
+                            g.conv_k,
+                            g.k_dim,
+                            nk,
+                            hv,
+                            1e-6,
+                        )?
+                        .ok_or_else(|| {
+                            BackendError::Shape(
+                                "gdn rollback: fused tail недоступен".into(),
+                            )
+                        })?;
+                    st.conv = new_conv;
                     st.ssm = gdn_snap.ssm;
                 } else {
                     let g = model.layers[i]

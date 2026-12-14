@@ -194,11 +194,31 @@ macro_rules! cuda_backend_gemm {
         // fp16/bf16 cast) — gemm_halfw_splitk_{f32,f16,bf16}_{f16,bf16}.
         if let crate::backend::TensorInner::CudaBF16Rows(b16) = &b.inner {
             if m >= 1
-                && m <= 32
+                && m <= 8
                 && k >= 8
                 && k.is_multiple_of(8)
                 && matches!(a.inner, crate::backend::TensorInner::Cuda(_))
             {
+                if n <= 1024 && k >= 1024 {
+                    let f = self.function("gemv_bf16_rows_small_n_f32")?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (n as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let (n32, k32, m32) = (n as i32, k as i32, m as i32);
+                    let r0 = 0i32;
+                    let mut la = self.launcher(&f);
+                    la.arg(a.as_cuda());
+                    la.arg(b16);
+                    la.arg(c.as_cuda());
+                    la.arg(&n32);
+                    la.arg(&k32);
+                    la.arg(&m32);
+                    la.arg(&r0);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                    return Ok(());
+                }
                 let f = self.function("gemv_bf16_rows_multi_f32")?;
                 let cfg = LaunchConfig {
                     grid_dim: (n.div_ceil(8) as u32, 1, 1),

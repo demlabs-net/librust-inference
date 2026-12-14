@@ -133,6 +133,15 @@ impl DFlashModel {
             );
             upload_f16(backend, &f, shape)
         };
+        // base-конв читается кернелом dflash2_conv напрямую как f32 —
+        // f16-юpload оставляем только для gemm-весов (proj/слои).
+        let up_f32 = |name: &str, shape: Vec<usize>| -> Result<Tensor, BackendError> {
+            let f = dequant_f32(
+                w.get(name)
+                    .ok_or_else(|| BackendError::Shape(format!("missing tensor {name}")))?,
+            );
+            backend.from_cpu_f32(&f, shape)
+        };
         // N (iter-9): load_with_selector is pub — guard here too (not just
         // in load_gguf): conv_group == 0 is a div-by-zero below, and a
         // kernel of 0 with conv tensors present makes degenerate shapes
@@ -160,7 +169,7 @@ impl DFlashModel {
                 // ggml-порядок base: [2, kernel, n_embd] (side·k·D + tap·D + i);
                 // v1-драфтеры не имеют conv — base/proj опциональны.
                 base: if w.get(&p("attn_conv_base")).is_some() {
-                    Some(up_q(&p("attn_conv_base"), vec![2, conv_kernel, cfg.dim])?)
+                    Some(up_f32(&p("attn_conv_base"), vec![2, conv_kernel, cfg.dim])?)
                 } else {
                     None
                 },
@@ -175,7 +184,7 @@ impl DFlashModel {
             };
             let ffn_conv = DFlashConv {
                 base: if w.get(&p("ffn_conv_base")).is_some() {
-                    Some(up_q(&p("ffn_conv_base"), vec![2, conv_kernel, cfg.dim])?)
+                    Some(up_f32(&p("ffn_conv_base"), vec![2, conv_kernel, cfg.dim])?)
                 } else {
                     None
                 },

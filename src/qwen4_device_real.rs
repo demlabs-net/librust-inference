@@ -107,6 +107,36 @@ fn load_gemm_bf16(
         return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
     }
     let v = to_bf16(&fmt, &bytes, name)?;
+    // Экспериментальная квантизация плотных bf16-весов в int8 (per-32-block
+    // симметрично, kb-major под существующий int8-путь CUDA): рычаг перфа
+    // AR/верификации против падения точности — включается только env.
+    let qmode = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
+    if qmode.contains("int8")
+        && !(qmode.contains("nolm") && name.contains("lm_head"))
+        && shape.len() == 2
+        && shape[1].is_multiple_of(32)
+    {
+        let (rows, cols) = (shape[0], shape[1]);
+        let nblk = cols / 32;
+        let mut q = vec![0i8; rows * cols];
+        let mut sc = vec![0f32; nblk * rows];
+        for r in 0..rows {
+            for kb in 0..nblk {
+                let base = r * cols + kb * 32;
+                let mut mx = 0f32;
+                for j in 0..32 {
+                    mx = mx.max(f32::from(v[base + j]).abs());
+                }
+                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                sc[kb * rows + r] = s;
+                for j in 0..32 {
+                    let x = (f32::from(v[base + j]) / s).round().clamp(-127.0, 127.0);
+                    q[(kb * rows + r) * 32 + j] = x as i8;
+                }
+            }
+        }
+        return b.from_cpu_i8(&q, &sc, shape).map_err(|e| be(name, e));
+    }
     b.from_cpu_bf16_rows(&v, shape)
         .map_err(|e| be(name, e))
 }
@@ -532,6 +562,26 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             let z = load_gemm_bf16(b, n, &format!("{g}in_proj_z.weight"), vec![vh * vd, h])?;
             let bproj = load_gemm_bf16(b, n, &format!("{g}in_proj_b.weight"), vec![vh, h])?;
             let aproj = load_gemm_bf16(b, n, &format!("{g}in_proj_a.weight"), vec![vh, h])?;
+            // Совмещённая [a; b] для гейтов одним GEMM (не при int8-эксперименте —
+            // там нужен общий int8-путь проекций).
+            let ab = if std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| v.contains("int8")) {
+                None
+            } else {
+                let (_, fa, ba) = dense_bytes(n, &format!("{g}in_proj_a.weight"))?;
+                let (_, fb, bb) = dense_bytes(n, &format!("{g}in_proj_b.weight"))?;
+                let va = to_bf16(&fa, &ba, "in_proj_a")?;
+                let vb = to_bf16(&fb, &bb, "in_proj_b")?;
+                if va.len() != vh * h || vb.len() != vh * h {
+                    return Err(format!("in_proj_a/b: форма не [{vh},{h}]"));
+                }
+                let mut all = Vec::with_capacity(2 * vh * h);
+                all.extend_from_slice(&va);
+                all.extend_from_slice(&vb);
+                Some(
+                    b.from_cpu_bf16_rows(&all, vec![2 * vh, h])
+                        .map_err(|e| be("in_proj_ab", e))?,
+                )
+            };
             let conv = load_f32_reshaped(
                 b,
                 n,
@@ -554,6 +604,7 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                     z,
                     bproj,
                     aproj,
+                    ab,
                     conv,
                     a_neg,
                     dt_bias,

@@ -333,3 +333,63 @@ extern "C" __global__ void layernorm_head_f32(
     for (int j = 0; j < hd; ++j) out[j] = (row[j] - mean) * inv * w[j] + b[j];
 }
 
+
+// Qwen4 attention: RMSNorm(head_dim, вес 1+w) + частичный RoPE одним
+// кернелом (тот же порядок редукции, что rmsnorm_grouped_f32: блок 64).
+extern "C" __global__ void rmsnorm_rope_head_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ cos_buf,
+    const float* __restrict__ sin_buf,
+    float* __restrict__ y,
+    int rows, int heads, int hd, int rot, float eps, int one_plus)
+{
+    __shared__ float sh[64];
+    __shared__ float sn[256];
+    const int rh = blockIdx.x;
+    const int row = rh / heads;
+    const int head = rh - row * heads;
+    const int tid = threadIdx.x;
+    const size_t base = (size_t)row * (size_t)heads * (size_t)hd + (size_t)head * (size_t)hd;
+    float ss = 0.0f;
+    for (int i = tid; i < hd; i += 64) {
+        const float v = x[base + i];
+        ss += v * v;
+    }
+    sh[tid] = ss;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sh[0] / (float)hd + eps);
+    for (int i = tid; i < hd; i += 64) {
+        float wi = w[(size_t)head * (size_t)hd + (size_t)i];
+        if (one_plus) wi = 1.0f + wi;
+        sn[i] = x[base + i] * inv * wi;
+    }
+    __syncthreads();
+    if (rot <= 0) {
+        for (int i = tid; i < hd; i += 64) y[base + i] = sn[i];
+        return;
+    }
+    const int half = rot >> 1;
+    const float* cr = cos_buf + (size_t)row * (size_t)half;
+    const float* sr = sin_buf + (size_t)row * (size_t)half;
+    for (int i = tid; i < hd; i += 64) {
+        if (i < rot) {
+            if (i < half) {
+                const float c = cr[i];
+                const float s = sr[i];
+                y[base + i] = sn[i] * c - sn[i + half] * s;
+            } else {
+                const int j = i - half;
+                const float c = cr[j];
+                const float s = sr[j];
+                y[base + i] = sn[j] * s + sn[i] * c;
+            }
+        } else {
+            y[base + i] = sn[i];
+        }
+    }
+}

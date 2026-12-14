@@ -622,7 +622,7 @@ fn cpt_tolower(cpt: u32) -> u32 {
 /// Разбиение текста на слова — порт `unicode_regex_split_custom_qwen2`
 /// (и `_qwen35`) llama.cpp. Работает по кодовым точкам; возвращает срезы
 /// исходной строки.
-fn pre_split(text: &str, pre: PreTokenizer) -> Vec<&str> {
+pub(crate) fn pre_split(text: &str, pre: PreTokenizer) -> Vec<&str> {
     if pre == PreTokenizer::Olmo {
         return pre_split_olmo(text);
     }

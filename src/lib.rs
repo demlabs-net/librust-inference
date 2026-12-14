@@ -108,6 +108,7 @@ pub mod qwen4;
 pub mod rope;
 pub mod spec;
 pub mod tokenizer;
+pub mod tokenizer_qwen4;
 pub mod tp;
 pub mod train;
 pub mod train_qwen3;

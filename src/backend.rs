@@ -2882,6 +2882,21 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Prefill-GEMM по `nvfp4_rg16`: `C[m,n] = gs · A[m,k] · Wᵀ`, W —
+    /// упакованные строки `[n, k]`. FFMA-плитки (риск-трек M1.4: FP4-MMA
+    /// отдельно; ворота FFMA — ≥1.2K tok/s префилла на GB10).
+    fn gemm_nvfp4(
+        &self,
+        _a: &Tensor,
+        _w: &Tensor,
+        _c: &Tensor,
+        _global_scale: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "gemm_nvfp4: бэкенд не умеет префилл-GEMM по nvfp4_rg16".into(),
+        ))
+    }
+
     /// Сумма групп подряд идущих строк: X (rows, D) → Y (rows/groups, D),
     /// `y[i] = Σ_{c<groups} x[i*groups + c]`. Опора hyper-connections
     /// qwen4exp: остаточный поток — hc строк [hc, dim] на токен, свёртка

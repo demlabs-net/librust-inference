@@ -317,3 +317,85 @@ fn gemv_nvfp4_bandwidth() {
         );
     }
 }
+
+/// Prefill-GEMM `C[m,n] = gs·A[m,k]·Wᵀ` по упакованным весам: паритет с
+/// CPU-эталоном (деквант + наивное произведение) на формах с краями.
+#[test]
+fn gemm_nvfp4_matches_cpu_reference() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    for (m, n, k, gs) in [
+        (1usize, 512usize, 2048usize, 1.6494024e-4f32),
+        (7, 512, 2048, 9.264265e-5),
+        (64, 64, 2048, 1.0),
+        (65, 77, 2048, 3.0e-4),
+        (128, 512, 512, 1.0),
+    ] {
+        let packed = make_packed(n, k, (m * 7 + n) as u64);
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 13 + 5) % 89) as f32 / 44.0 - 1.0)
+            .collect();
+        let w = dequant_nvfp4_rg16(&packed, n, k, gs);
+        let mut want = vec![0f32; m * n];
+        for r in 0..m {
+            for col in 0..n {
+                let mut acc = 0f32;
+                for i in 0..k {
+                    acc += a[r * k + i] * w[col * k + i];
+                }
+                want[r * n + col] = acc;
+            }
+        }
+        let at = gpu.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let wt = gpu.from_quantized(&packed, vec![n, k], WeightFormat::Nvfp4Rg16).unwrap();
+        let ct = gpu.zeros(vec![m, n]).unwrap();
+        gpu.gemm_nvfp4(&at, &wt, &ct, gs).unwrap();
+        let got = gpu.to_cpu_f32(&ct).unwrap();
+        let scale = want.iter().fold(0f32, |x, v| x.max(v.abs())).max(1e-30);
+        let worst = got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        eprintln!("gemm nvfp4 m={m} n={n} k={k}: Δmax {worst:.3e} (отн {:.2e})", worst / scale);
+        assert!(worst / scale < 1e-4, "m={m} n={n} k={k}: Δ {worst:.3e} при |c| {scale:.3e}");
+    }
+}
+
+/// Оценка префилл-пропускной: одна проекция слоя [m,512]×[512,2048] в tok/s
+/// (слой = 3 проекции, 40 слоёв). Ворота M1.4 — ≥1.2K tok/s на GB10.
+#[test]
+fn gemm_nvfp4_prefill_throughput() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let (m, n, k) = (512usize, 512usize, 2048usize);
+    let packed = make_packed(n, k, 11);
+    let a: Vec<f32> = (0..m * k).map(|i| ((i * 7) % 31) as f32 / 15.0 - 1.0).collect();
+    let at = gpu.from_cpu_f32(&a, vec![m, k]).unwrap();
+    let wt = gpu.from_quantized(&packed, vec![n, k], WeightFormat::Nvfp4Rg16).unwrap();
+    let ct = gpu.zeros(vec![m, n]).unwrap();
+    for _ in 0..5 {
+        gpu.gemm_nvfp4(&at, &wt, &ct, 1e-4).unwrap();
+    }
+    gpu.synchronize().unwrap();
+    let mut best = f64::MAX;
+    for _round in 0..3 {
+        let iters = 50;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            gpu.gemm_nvfp4(&at, &wt, &ct, 1e-4).unwrap();
+        }
+        gpu.synchronize().unwrap();
+        best = best.min(t0.elapsed().as_secs_f64() / iters as f64);
+    }
+    // Слой Qwen4: gate/up/down — 3 таких GEMM'а; 40 слоёв.
+    let per_layer = best * 3.0;
+    let tok_s = m as f64 / (per_layer * 40.0);
+    // FLOPs/s одной проекции (2·m·n·k) — для сравнения с пиком карты.
+    let tflops = 2.0 * (m * n * k) as f64 / best / 1e12;
+    eprintln!(
+        "gemm nvfp4 {m}x{n}x{k}: {:.2} мс/GEMM, {tflops:.2} TFLOP/s → префилл-потолок {tok_s:.0} tok/s",
+        best * 1e3
+    );
+    assert!(tok_s > 10.0, "префилл {tok_s:.0} tok/s — ядро не работает?");
+}

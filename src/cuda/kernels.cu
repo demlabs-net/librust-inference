@@ -32,3 +32,4 @@
 #include "kernels/15_inkling.cu.inc"
 #include "kernels/16_quant_common.cu.inc"
 #include "kernels/17_nvfp4_moe.cu.inc"
+#include "kernels/18_nvfp4_gemm.cu.inc"

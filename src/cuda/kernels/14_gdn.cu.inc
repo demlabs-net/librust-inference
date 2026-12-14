@@ -382,3 +382,57 @@ extern "C" __global__ void gdn_norm_gated_f32(const float* __restrict__ x,
     }
 }
 
+
+// Gated delta rule Qwen4 (repeat_interleave): v-голова h берёт q/k-голову
+// h / (hv/hk) — в отличие от ggml-ядра (h % hk) это НЕ одна и та же
+// перестановка при hv != hk, поэтому отдельное ядро. Состояние — транспонированное
+// [v_dim, k_dim] на голову (строка j: S[j][d] = S_orig[d][j]); q/k уже
+// l2-нормированы, масштаб q (1/√k_dim) — внутри.
+// Точный порядок reference: S ← S·e^g; kv = Sᵀk; δ = (v−kv)·β; S += k⊗δ;
+// o = Sᵀq. Один блок на v-голову, поток на строку v_dim.
+extern "C" __global__ void gdn_delta_rule_rpt_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    float* __restrict__ state,
+    float* __restrict__ out,
+    int t, int hk, int hv, int s)
+{
+    extern __shared__ float sh[];
+    float* qs = sh;
+    float* ks = sh + s;
+    float* gs = sh + 2 * s;
+    float* bs = sh + 2 * s + 1;
+    const int h = blockIdx.x;
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const int j = threadIdx.x;
+    const float qscale = rsqrtf((float)s);
+    float* S = state + (size_t)h * s * s;
+    for (int tt = 0; tt < t; ++tt) {
+        __syncthreads();
+        if (j == 0) {
+            gs[0] = g[tt * hv + h];
+            bs[0] = beta[tt * hv + h];
+        }
+        for (int d = j; d < s; d += blockDim.x) {
+            qs[d] = q[(size_t)(tt * hk + hq) * s + d] * qscale;
+            ks[d] = k[(size_t)(tt * hk + hq) * s + d];
+        }
+        __syncthreads();
+        const float eg = expf(gs[0]);
+        const float b = bs[0];
+        float kv = 0.0f;
+        for (int d = 0; d < s; ++d) kv += (S[j * s + d] * eg) * ks[d];
+        const float delta = (v[(size_t)(tt * hv + h) * s + j] - kv) * b;
+        float o = 0.0f;
+        for (int d = 0; d < s; ++d) {
+            const float sv = S[j * s + d] * eg + delta * ks[d];
+            S[j * s + d] = sv;
+            o += sv * qs[d];
+        }
+        out[(size_t)(tt * hv + h) * s + j] = o;
+    }
+}

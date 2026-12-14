@@ -1524,6 +1524,24 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Рекуррентный gated delta rule с маппингом голов Qwen4
+    /// (repeat_interleave: v-голова h → q/k-голова h / (hv/hk)), в отличие от
+    /// ggml-опа (`h % hk`). q/k уже l2-нормированы, масштаб q — внутри.
+    /// state [hv, v_dim, k_dim] транспонированный; возврат — (out [t, hv, v_dim], state).
+    fn gdn_delta_rule_rpt(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _g: &Tensor,
+        _beta: &Tensor,
+        _state: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "gdn_delta_rule_rpt: бэкенд не умеет".into(),
+        ))
+    }
+
     /// Рекуррентный gated delta rule (ggml_gated_delta_net). q/k [T, Hk, S],
     /// v [T, Hv, S], g/b [T, Hv]; state [Hv, S, S] ТРАНСПОНИРОВАН как в ggml
     /// (s[j·S + i] = S[i][j]). Голова q/k для v-головы h — h % Hk. Возврат —
@@ -2691,6 +2709,21 @@ pub trait Backend: Send + Sync {
 
     // ── embedding ──
     /// Gather rows of `table` (V, D) by `idx` → Y (len(idx), D). f32-compute.
+    /// Загрузить таблицу FP8 E4M3 сырыми байтами (без декванта): [rows, cols].
+    /// Нужна PLE-таблице Qwen4 (160M×128 = 20 ГиБ; f32-копия невозможна).
+    fn from_cpu_f8e4m3(&self, _data: &[u8], _shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "from_cpu_f8e4m3: бэкенд не держит FP8-таблицы сырыми байтами".into(),
+        ))
+    }
+
+    /// Gather строк таблицы FP8 E4M3: y[r, :] = e4m3(table[idx[r], :]).
+    fn embedding_f8(&self, _idx: &[u32], _table: &Tensor, _y: &Tensor) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "embedding_f8: бэкенд не умеет gather FP8".into(),
+        ))
+    }
+
     fn embedding(&self, idx: &[u32], table: &Tensor, y: &Tensor) -> Result<(), BackendError>;
 
     /// Эмбеддинги из таблицы, загруженной через [`Backend::from_quantized`]
@@ -2894,6 +2927,25 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedFormat(
             "gemm_nvfp4: бэкенд не умеет префилл-GEMM по nvfp4_rg16".into(),
+        ))
+    }
+
+    /// Групповая RMSNorm Qwen4: X (rows, width) режется на группы по `group`,
+    /// каждая нормализуется отдельно; `one_plus` — 1-центрированный вес
+    /// (y = x̂·(1+w), как Qwen4ExpTextRMSNorm), иначе y = x̂·w.
+    /// Дефолт — не поддержано (CUDA считает ядром; host-эталон живёт в
+    /// `qwen4_ops::rmsnorm_grouped_1p`).
+    fn rmsnorm_grouped(
+        &self,
+        _x: &Tensor,
+        _w: &Tensor,
+        _y: &Tensor,
+        _group: usize,
+        _eps: f32,
+        _one_plus: bool,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "rmsnorm_grouped: бэкенд не умеет".into(),
         ))
     }
 

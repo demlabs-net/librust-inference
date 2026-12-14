@@ -382,6 +382,33 @@ impl Ninfer {
         Ok(out)
     }
 
+    /// Прочитать диапазон БАЙТ биндинга (объект может пересекать тома).
+    /// Нужно ленивым загрузчикам: экспертный банк — один объект на 150 МиБ,
+    /// и тянуть его целиком ради 8 выбранных экспертов незачем.
+    pub fn read_bytes(&self, name: &str, off: u64, len: u64) -> Result<Vec<u8>, String> {
+        let obj = self
+            .object_by_name(name)
+            .ok_or_else(|| format!("bindings: нет {name}"))?;
+        if off + len > obj.bytes {
+            return Err(format!(
+                "{name}: диапазон {off}+{len} за объектом ({} байт)",
+                obj.bytes
+            ));
+        }
+        let part = Object {
+            offset: obj.offset + off,
+            bytes: len,
+            ..obj.clone()
+        };
+        let mut out = Vec::with_capacity(len as usize);
+        for r in self.slice_ranges(&part)? {
+            let map = &self.maps[r.volume];
+            let a = r.file_offset as usize;
+            out.extend_from_slice(&map[a..a + r.len as usize]);
+        }
+        Ok(out)
+    }
+
     /// Прочитать логический тензор в сырых байтах, приведя диапазоны
     /// элементов к байтам по геометрии блока кванта.
     ///

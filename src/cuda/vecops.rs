@@ -204,5 +204,94 @@ macro_rules! cuda_backend_vecops {
     // Дефолтные реализации Backend гоняли тензоры на хост и обратно на
     // каждом GDN-слое (48 из 64 у 27B): профиль дал 97 мс из 142 мс на
     // токен. Семантика — как у CPU-эталона в backend.rs.
+
+    /// Сумма групп строк (hyper-connections): X [rows, D] → Y [rows/groups, D].
+    fn sum_rows_grouped(&self, x: &Tensor, y: &Tensor, groups: usize) -> Result<(), BackendError> {
+        if groups == 0 || !x.shape()[0].is_multiple_of(groups) {
+            return Err(BackendError::Shape(format!(
+                "sum_rows_grouped: rows {} не кратны {groups}",
+                x.shape()[0]
+            )));
+        }
+        let rows = x.shape()[0];
+        let d = x.shape()[1];
+        let f = self.function("sum_rows_grouped_f32")?;
+        const BLOCK: usize = 128;
+        let cfg = LaunchConfig {
+            grid_dim: ((rows / groups) as u32, d.div_ceil(BLOCK) as u32, 1),
+            block_dim: (BLOCK as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (r32, d32, g32) = (rows as i32, d as i32, groups as i32);
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        la.arg(y.as_cuda());
+        la.arg(&r32);
+        la.arg(&d32);
+        la.arg(&g32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    /// Раскладка выхода блока по потокам HC: block [T, D] × w [T, groups] → Y [T, groups·D].
+    fn hc_scatter(&self, block: &Tensor, w: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        let t = block.shape()[0];
+        let d = block.shape()[1];
+        let groups = w.shape()[1];
+        if y.numel() != t * groups * d {
+            return Err(BackendError::Shape(format!(
+                "hc_scatter: y {} != {t}×{groups}×{d}",
+                y.numel()
+            )));
+        }
+        let f = self.function("hc_scatter_f32")?;
+        let total = t * groups * d;
+        let cfg = LaunchConfig::for_num_elems(total as u32);
+        let (t32, d32, g32) = (t as i32, d as i32, groups as i32);
+        let mut la = self.launcher(&f);
+        la.arg(block.as_cuda());
+        la.arg(w.as_cuda());
+        la.arg(y.as_cuda());
+        la.arg(&t32);
+        la.arg(&d32);
+        la.arg(&g32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
+    /// Групповая RMSNorm (HC/PLE Qwen4): группы по `group`, `one_plus` — (1+w).
+    fn rmsnorm_grouped(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        y: &Tensor,
+        group: usize,
+        eps: f32,
+        one_plus: bool,
+    ) -> Result<(), BackendError> {
+        let (rows, width) = (x.shape()[0], x.shape()[1]);
+        if group == 0 || !width.is_multiple_of(group) {
+            return Err(BackendError::Shape(format!(
+                "rmsnorm_grouped: width {width} не кратна {group}"
+            )));
+        }
+        let f = self.function("rmsnorm_grouped_f32")?;
+        let block = 64usize.min(group.next_power_of_two().max(32));
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, (width / group) as u32, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: (block * 4) as u32,
+        };
+        let (r32, w32, g32) = (rows as i32, width as i32, group as i32);
+        let one32 = i32::from(one_plus);
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        la.arg(w.as_cuda());
+        la.arg(y.as_cuda());
+        la.arg(&r32);
+        la.arg(&w32);
+        la.arg(&g32);
+        la.arg(&eps);
+        la.arg(&one32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
     };
 }

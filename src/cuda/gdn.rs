@@ -451,5 +451,59 @@ macro_rules! cuda_backend_gdn {
 
     // ── Inkling-2 (ADR-ИНК-1, этап 1.3): пять операций посещения ──
     // Раскладки и семантика — контракт CPU-дефолтов (src/backend.rs).
+
+    /// Qwen4 delta rule (repeat_interleave голов): блок на v-голову.
+    fn gdn_delta_rule_rpt(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (hv, vdim, kdim) = (state.shape()[0], state.shape()[1], state.shape()[2]);
+        if vdim != kdim {
+            return Err(BackendError::Shape(format!(
+                "gdn_delta_rule_rpt: состояние {vdim}×{kdim} не квадрат"
+            )));
+        }
+        let s = kdim;
+        let hk = q.shape()[1];
+        let t = v.shape()[0];
+        if hv % hk != 0 {
+            return Err(BackendError::Shape(format!(
+                "gdn_delta_rule_rpt: hv {hv} не кратно hk {hk}"
+            )));
+        }
+        let out = self.zeros(vec![t, hv, vdim])?;
+        let st_out = self.zeros(vec![hv, vdim, kdim])?;
+        // состояние копируем: оп не мутирует вход
+        let sv = self.to_cpu_f32(state)?;
+        let st = self.from_cpu_f32(&sv, vec![hv, vdim, kdim])?;
+        let f = self.function("gdn_delta_rule_rpt_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (hv as u32, 1, 1),
+            block_dim: (vdim.min(256) as u32, 1, 1),
+            shared_mem_bytes: ((2 * s + 2) * 4) as u32,
+        };
+        let (t32, hk32, hv32, s32) = (t as i32, hk as i32, hv as i32, s as i32);
+        let mut la = self.launcher(&f);
+        la.arg(q.as_cuda());
+        la.arg(k.as_cuda());
+        la.arg(v.as_cuda());
+        la.arg(g.as_cuda());
+        la.arg(beta.as_cuda());
+        la.arg(st.as_cuda());
+        la.arg(out.as_cuda());
+        la.arg(&t32);
+        la.arg(&hk32);
+        la.arg(&hv32);
+        la.arg(&s32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        let got = self.to_cpu_f32(&st)?;
+        let st_out = self.from_cpu_f32(&got, vec![hv, vdim, kdim])?;
+        Ok((out, st_out))
+    }
     };
 }

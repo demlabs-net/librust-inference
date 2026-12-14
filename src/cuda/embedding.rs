@@ -85,5 +85,39 @@ macro_rules! cuda_backend_embedding {
         la.arg(&rb32);
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
+
+    /// Gather строк таблицы FP8 E4M3 (fmt=19): деквант на чтении.
+    fn embedding_f8(&self, idx: &[u32], table: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        let Some(p) = table.as_cuda_generic_packed() else {
+            return Err(BackendError::UnsupportedFormat(
+                "embedding_f8: таблица не в packed-представлении".into(),
+            ));
+        };
+        if p.fmt != 19 {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "embedding_f8: fmt {} вместо 19 (f8e4m3)",
+                p.fmt
+            )));
+        }
+        let d = table.shape()[1];
+        let n = idx.len();
+        if let Some(&bad) = idx.iter().find(|&&i| i as usize >= table.shape()[0]) {
+            return Err(BackendError::Shape(format!(
+                "embedding_f8: index {bad} >= rows {}",
+                table.shape()[0]
+            )));
+        }
+        let idx_dev = self.stream.clone_htod(idx).map_err(map_err)?;
+        let f = self.function("embedding_f8e4m3_f32")?;
+        let cfg = LaunchConfig::for_num_elems((n * d) as u32);
+        let (n32, d32) = (n as i32, d as i32);
+        let mut la = self.launcher(&f);
+        la.arg(&idx_dev);
+        la.arg(&p.data);
+        la.arg(y.as_cuda());
+        la.arg(&n32);
+        la.arg(&d32);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
     };
 }

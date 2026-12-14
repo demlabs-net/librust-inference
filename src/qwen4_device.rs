@@ -1,0 +1,748 @@
+//! Device-forward Qwen4 (M2.6b): та же проводка, что в HostModel, но на опах
+//! `Backend`. Цель первого шага — побитово-близкий паритет с хост-эталоном на
+//! малой фикстуре (устройство vs host), затем тот же код с банками NVFP4 и
+//! реальными весами.
+//!
+//! Устройство-специфика:
+//! * q_proj переупорядочивается при загрузке в [q_all | gate_all] — в
+//!   чекпойнте строки идут [head: q|gate], а `slice_last` режет только по
+//!   непрерывному диапазону последней оси;
+//! * GDN: `gdn_conv`/`gdn_gates`/`gdn_l2norm`/`gdn_delta_rule_rpt` (маппинг
+//!   repeat_interleave Qwen4) + RMSNormGated композицией rmsnorm_grouped,
+//!   sigmoid и mul (репо-оп `gdn_norm_gated` даёт z·σ(z) — это Silu-гейт qwen35);
+//! * MoE на первом шаге — f32-эксперты через gemm_nt (проводка), продакшн —
+//!   банки `moe_experts_mv_nvfp4` + роутер `moe_route`.
+
+use crate::backend::{Backend, Tensor};
+use crate::error::BackendError;
+use crate::{qwen4::Qwen4Config, qwen4_ple::Qwen4Ngram};
+
+/// Гипер-связь на устройстве.
+pub struct DevHc {
+    pub norm: Tensor, // 1-центрированный вес
+    pub down: Tensor,
+    pub up: Tensor,
+    pub inject: Option<Tensor>,
+}
+
+pub struct DevPle {
+    pub key_proj: Tensor,
+    pub value_proj: Tensor,
+    pub norm_key: Tensor,
+    pub norm_query: Tensor,
+    pub norm_conv: Tensor,
+    pub conv: Tensor, // [C, 1, K]
+}
+
+pub struct DevGdn {
+    pub qkv: Tensor,
+    pub z: Tensor,
+    pub bproj: Tensor,
+    pub aproj: Tensor,
+    pub conv: Tensor, // [C, K] (из [C,1,K])
+    pub a_neg: Tensor, // -exp(A_log) [Hv]
+    pub dt_bias: Tensor,
+    pub norm: Tensor,
+    pub out_proj: Tensor,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
+    pub conv_k: usize,
+    pub gate_sigmoid: bool,
+}
+
+pub struct DevAttn {
+    pub q_proj: Tensor, // переупорядочен: [q_all | gate_all]
+    pub k_proj: Tensor,
+    pub v_proj: Tensor,
+    pub o_proj: Tensor,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
+    pub idx_qk: Tensor,
+    pub idx_q_ln: Tensor,
+    pub idx_k_ln: Tensor,
+    pub n_heads: usize,
+    pub n_kv: usize,
+    pub hd: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub partial: f32,
+    pub theta: f64,
+}
+
+pub struct DevMoe {
+    pub gate: Tensor,             // [E, h]
+    pub gate_up: Vec<Tensor>,     // на эксперта [2*inter, h]
+    pub down: Vec<Tensor>,        // на эксперта [h, inter]
+    pub shared_gate: Tensor,      // [si, h]
+    pub shared_up: Tensor,
+    pub shared_down: Tensor,      // [h, si]
+    pub shared_expert_gate: Tensor, // [1, h]
+    pub top_k: usize,
+    pub inter: usize,
+    pub shared_inter: usize,
+}
+
+pub struct DevLayer {
+    pub attn_hc: DevHc,
+    pub mlp_hc: DevHc,
+    pub gdn: Option<DevGdn>,
+    pub attn: Option<DevAttn>,
+    pub moe: DevMoe,
+    pub ple: Option<DevPle>,
+}
+
+pub struct DevModel {
+    pub cfg: Qwen4Config,
+    pub embed: Tensor,
+    pub final_hc: DevHc,
+    pub layers: Vec<DevLayer>,
+    pub ngram: Qwen4Ngram,
+    pub ple_table: Tensor, // [rows, head_dim] f32 (малая фикстура)
+    pub lm_head: Tensor,   // [vocab, h]
+}
+
+fn gemm_nt(b: &dyn Backend, x: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), BackendError> {
+    b.gemm_nt(x, w, out)
+}
+
+/// `y = silu(x·Wᵀ)` с 1-центрированным весом, группами `group`.
+fn norm_grouped(
+    b: &dyn Backend,
+    x: &Tensor,
+    w: &Tensor,
+    y: &Tensor,
+    group: usize,
+    eps: f32,
+    one_plus: bool,
+) -> Result<(), BackendError> {
+    b.rmsnorm_grouped(x, w, y, group, eps, one_plus)
+}
+
+impl DevModel {
+    /// Скрытые состояния последнего слоя: Tensor [t, hidden] f32.
+    pub fn hidden(&self, b: &dyn Backend, ids: &[u32]) -> Result<Tensor, BackendError> {
+        let t = ids.len();
+        let h = self.cfg.hidden;
+        let hc = self.cfg.hc_count;
+        let width = hc * h;
+        let eps = self.cfg.eps;
+        // embed [t, h] → потоки [t, hc*h]
+        let mut emb = b.zeros(vec![t, h])?;
+        b.embedding(ids, &self.embed, &mut emb)?;
+        let mut x = b.zeros(vec![t, width])?;
+        {
+            // раскладка по потокам: каждый поток = копия строки
+            let row = b.to_cpu_f32(&emb)?;
+            let mut buf = vec![0.0f32; t * width];
+            for r in 0..t {
+                for s in 0..hc {
+                    buf[r * width + s * h..r * width + (s + 1) * h]
+                        .copy_from_slice(&row[r * h..(r + 1) * h]);
+                }
+            }
+            x = b.from_cpu_f32(&buf, vec![t, width])?;
+        }
+        // PLE-эмбеддинги (общие на последовательность)
+        let ngram_ids = self.ngram.ids(ids);
+        let nheads = self.ngram.ngram_heads;
+        let hd = self.ngram.head_dim;
+        let ple_dim = nheads * hd;
+        let ple_emb = {
+            let mut e = b.zeros(vec![t * nheads, hd])?;
+            b.embedding(&ngram_ids, &self.ple_table, &mut e)?;
+            e
+        };
+        // [t*nheads, hd] тот же буфер, но опы ниже ждут ФОРМУ [t, ple_dim]
+        // (gemm_nt берёт m,k из формы, а не из numel).
+        let ple_emb = ple_emb.view_offset(vec![t, ple_dim], 0);
+
+        for layer in &self.layers {
+            // ── PLE ──
+            if let Some(ple) = layer.ple.as_ref() {
+                let ple_add = self.ple_forward(b, ple, &x, &ple_emb, t, h, hc, ple_dim, eps)?;
+                let mut nx = b.zeros(vec![t, width])?;
+                b.add(&x, &ple_add, &mut nx)?;
+                x = nx;
+            }
+            // ── attn блок ──
+            let (mixed, inj) = self.hc(b, &layer.attn_hc, &x, t, h, hc, eps)?;
+            let block = if let Some(g) = layer.gdn.as_ref() {
+                self.gdn_forward(b, g, &mixed, t, h, eps)?
+            } else if let Some(a) = layer.attn.as_ref() {
+                self.attn_forward(b, a, &mixed, t, h, eps)?
+            } else {
+                return Err(BackendError::Shape("слой без GDN и attention".into()));
+            };
+            x = self.inject(b, &x, &block, &inj, t, h, hc)?;
+            // ── MoE блок ──
+            let (mixed, inj) = self.hc(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
+            let cls = self.moe_forward(b, &layer.moe, &mixed, t, h)?;
+            x = self.inject(b, &x, &cls, &inj, t, h, hc)?;
+        }
+        // финальный микшер
+        let (hidden, _) = self.hc(b, &self.final_hc, &x, t, h, hc, eps)?;
+        Ok(hidden)
+    }
+
+    /// Логиты последней позиции (host f32): hidden[t-1] · lm_headᵀ.
+    pub fn logits_last(&self, b: &dyn Backend, hidden: &Tensor, t: usize) -> Result<Vec<f32>, BackendError> {
+        let h = self.cfg.hidden;
+        let last = {
+            let all = b.to_cpu_f32(&hidden)?;
+            all[(t - 1) * h..t * h].to_vec()
+        };
+        let vocab = self.cfg.vocab;
+        let mut logits = vec![0.0f32; vocab];
+        // строчными блоками, чтобы не держать [vocab,h] на устройстве дважды
+        let chunk = 4096usize;
+        let mut lh = vec![0.0f32; chunk * h];
+        for lo in (0..vocab).step_by(chunk) {
+            let hi = (lo + chunk).min(vocab);
+            let rows = hi - lo;
+            let raw = b.to_cpu_f32(&self.lm_head)?;
+            lh[..rows * h].copy_from_slice(&raw[lo * h..hi * h]);
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for i in 0..h {
+                    acc += last[i] * lh[r * h + i];
+                }
+                logits[lo + r] = acc;
+            }
+        }
+        Ok(logits)
+    }
+
+    /// Гипер-связь: mixed [t,h] и injection [t,hc].
+    pub fn hc(
+        &self,
+        b: &dyn Backend,
+        w: &DevHc,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        hc: usize,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let width = hc * h;
+        let lowrank = self.cfg.hc_lowrank;
+        let mut normed = b.zeros(vec![t, width])?;
+        norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
+        let mut d = b.zeros(vec![t, lowrank])?;
+        gemm_nt(b, &normed, &w.down, &mut d)?;
+        // d/hc → silu
+        let mut d2 = b.zeros(vec![t, lowrank])?;
+        b.scale(&d, &mut d2, 1.0 / hc as f32)?;
+        let mut ds = b.zeros(vec![t, lowrank])?;
+        b.silu(&d2, &mut ds)?;
+        let mut mix = b.zeros(vec![t, width])?;
+        gemm_nt(b, &ds, &w.up, &mut mix)?;
+        let mut m = b.zeros(vec![t, width])?;
+        b.sigmoid(&mix, &mut m)?;
+        let mut prod = b.zeros(vec![t, width])?;
+        b.mul(&m, &normed, &mut prod)?;
+        // Потоки — это ГРУППЫ КОЛОНОК строки [t, hc*h] (как unflatten(hc, h) в
+        // reference). sum_rows_grouped суммирует группы СТРОК — поэтому
+        // смотрим тот же буфер как [t*hc, h]: строки (t,s), группы по hc.
+        let prod2 = prod.view_offset(vec![t * hc, h], 0);
+        let mut summed = b.zeros(vec![t, h])?;
+        b.sum_rows_grouped(&prod2, &mut summed, hc)?;
+        let mut mixed = b.zeros(vec![t, h])?;
+        b.scale(&summed, &mut mixed, 1.0 / hc as f32)?;
+        let Some(inject_w) = w.inject.as_ref() else {
+            // финальный микшер: инъекции нет
+            return Ok((mixed, b.zeros(vec![t, hc])?));
+        };
+        let mut inj = b.zeros(vec![t, hc])?;
+        gemm_nt(b, &normed, inject_w, &mut inj)?;
+        let mut inj2 = b.zeros(vec![t, hc])?;
+        b.scale(&inj, &mut inj2, 1.0 / hc as f32)?;
+        let mut inj3 = b.zeros(vec![t, hc])?;
+        b.sigmoid(&inj2, &mut inj3)?;
+        let mut inj4 = b.zeros(vec![t, hc])?;
+        b.scale(&inj3, &mut inj4, 2.0)?;
+        Ok((mixed, inj4))
+    }
+
+    /// x += hc_scatter(block, inj)
+    pub fn inject(
+        &self,
+        b: &dyn Backend,
+        x: &Tensor,
+        block: &Tensor,
+        inj: &Tensor,
+        t: usize,
+        h: usize,
+        hc: usize,
+    ) -> Result<Tensor, BackendError> {
+        let mut scat = b.zeros(vec![t, hc * h])?;
+        b.hc_scatter(block, inj, &mut scat)?;
+        let mut out = b.zeros(vec![t, hc * h])?;
+        b.add(x, &scat, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn ple_forward(
+        &self,
+        b: &dyn Backend,
+        w: &DevPle,
+        x: &Tensor,
+        emb: &Tensor,
+        t: usize,
+        h: usize,
+        hc: usize,
+        _ple_dim: usize,
+        eps: f32,
+    ) -> Result<Tensor, BackendError> {
+        let width = hc * h;
+        // key = norm_key(Wk·emb); q = norm_query(x)
+        let mut key = b.zeros(vec![t, width])?;
+        gemm_nt(b, emb, &w.key_proj, &mut key)?;
+        let mut key_n = b.zeros(vec![t, width])?;
+        norm_grouped(b, &key, &w.norm_key, &mut key_n, h, eps, true)?;
+        let mut val = b.zeros(vec![t, h])?;
+        gemm_nt(b, emb, &w.value_proj, &mut val)?;
+        let mut q = b.zeros(vec![t, width])?;
+        norm_grouped(b, x, &w.norm_query, &mut q, h, eps, true)?;
+        // gate[t,s] = Σ_{i<h} key·q / √h — СКАЛЯР на поток (свёртка по последней
+        // оси внутри потока): prod [t·hc, h] × ones[1,h] через gemm_nt.
+        let mut prod = b.zeros(vec![t, width])?;
+        b.mul(&key_n, &q, &mut prod)?;
+        let prod2 = prod.view_offset(vec![t * hc, h], 0);
+        let ones = b.from_cpu_f32(&vec![1.0f32; h], vec![1, h])?;
+        let mut g2 = b.zeros(vec![t * hc, 1])?;
+        gemm_nt(b, &prod2, &ones, &mut g2)?;
+        let mut g2s = b.zeros(vec![t * hc, 1])?;
+        b.scale(&g2, &mut g2s, 1.0 / (h as f32).sqrt())?;
+        // |g| = sqrt(g²), clamp ≥1e-6, sign = g/|g| → gate = sign·√|g|
+        let mut sq = b.zeros(vec![t * hc, 1])?;
+        b.mul(&g2s, &g2s, &mut sq)?;
+        let mut a = b.zeros(vec![t * hc, 1])?;
+        b.sqrt(&sq, &mut a)?;
+        let mut ac = b.zeros(vec![t * hc, 1])?;
+        b.max_scalar(&a, &mut ac, 1e-6)?;
+        let mut sign = b.zeros(vec![t * hc, 1])?;
+        b.div(&g2s, &ac, &mut sign)?;
+        let mut sq2 = b.zeros(vec![t * hc, 1])?;
+        b.sqrt(&ac, &mut sq2)?;
+        let mut gate = b.zeros(vec![t * hc, 1])?;
+        b.mul(&sign, &sq2, &mut gate)?;
+        let mut sig1 = b.zeros(vec![t * hc, 1])?;
+        b.sigmoid(&gate, &mut sig1)?;
+        let sig = sig1.view_offset(vec![t, hc], 0);
+        // gated = sig [t,hc] × value [t,h] → [t, hc*h]
+        let mut gated = b.zeros(vec![t, width])?;
+        b.hc_scatter(&val, &sig, &mut gated)?;
+        // norm_conv → dilated depthwise conv (k=4, d=ngram_size) → silu
+        let mut normed = b.zeros(vec![t, width])?;
+        norm_grouped(b, &gated, &w.norm_conv, &mut normed, h, eps, true)?;
+        let k = w.conv.shape()[2];
+        let dil = self.cfg.ngram_size;
+        let pad = (k - 1) * dil;
+        // conv1d_groups ждёт TIME-MAJOR [B, T, C]: паддинг слева pad строк
+        let mut conv_in = b.zeros(vec![1, t + pad, width])?;
+        {
+            let nv = b.to_cpu_f32(&normed)?;
+            let mut buf = vec![0.0f32; (t + pad) * width];
+            for r in 0..t {
+                buf[(pad + r) * width..(pad + r + 1) * width]
+                    .copy_from_slice(&nv[r * width..(r + 1) * width]);
+            }
+            conv_in = b.from_cpu_f32(&buf, vec![1, t + pad, width])?;
+        }
+        let mut conv_out = b.zeros(vec![1, t, width])?;
+        b.conv1d_groups(&conv_in, &w.conv, None, 1, 0, 0, dil, width, &mut conv_out)?;
+        let mut conv_s = b.zeros(vec![1, t, width])?;
+        {
+            let cv = b.to_cpu_f32(&conv_out)?;
+            let mut buf = vec![0.0f32; cv.len()];
+            for i in 0..cv.len() {
+                let v = cv[i];
+                buf[i] = v / (1.0 + (-v).exp());
+            }
+            conv_s = b.from_cpu_f32(&buf, vec![1, t, width])?;
+        }
+        // out = gated + silu(conv) (conv в [1,width,t] → [t,width])
+        let mut out = b.zeros(vec![t, width])?;
+        {
+            let gv = b.to_cpu_f32(&gated)?;
+            let cv = b.to_cpu_f32(&conv_s)?;
+            let mut buf = vec![0.0f32; t * width];
+            for r in 0..t {
+                for c in 0..width {
+                    buf[r * width + c] = gv[r * width + c] + cv[r * width + c];
+                }
+            }
+            out = b.from_cpu_f32(&buf, vec![t, width])?;
+        }
+        Ok(out)
+    }
+
+    pub fn gdn_forward(
+        &self,
+        b: &dyn Backend,
+        w: &DevGdn,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        eps: f32,
+    ) -> Result<Tensor, BackendError> {
+        let key_dim = w.k_heads * w.k_dim;
+        let value_dim = w.v_heads * w.v_dim;
+        let conv_dim = 2 * key_dim + value_dim;
+        // mixed = conv(x·Wqkv)
+        let mut proj = b.zeros(vec![t, conv_dim])?;
+        gemm_nt(b, x, &w.qkv, &mut proj)?;
+        let mut state = b.zeros(vec![conv_dim, w.conv_k - 1])?;
+        let (mut conv, _st) = b.gdn_conv(&proj, &w.conv, &state)?;
+        let mut conv_s = b.zeros(vec![t, conv_dim])?;
+        b.silu(&conv, &mut conv_s)?;
+        conv = conv_s;
+        // z [t, value_dim]; a/b [t, Hv]
+        let mut z = b.zeros(vec![t, value_dim])?;
+        gemm_nt(b, x, &w.z, &mut z)?;
+        let hv = w.v_heads;
+        let mut a = b.zeros(vec![t, hv])?;
+        gemm_nt(b, x, &w.aproj, &mut a)?;
+        let mut bb = b.zeros(vec![t, hv])?;
+        gemm_nt(b, x, &w.bproj, &mut bb)?;
+        // ba: CUDA-ядро gdn_gates ждёт ПЛОСКУЮ раскладку [a_all | b_all]
+        // (первая половина буфера — a, вторая — b), а не построчное [a|b].
+        let mut ba = b.zeros(vec![t, 2 * hv])?;
+        {
+            let av = b.to_cpu_f32(&a)?;
+            let bv = b.to_cpu_f32(&bb)?;
+            let mut buf = vec![0.0f32; t * 2 * hv];
+            buf[..t * hv].copy_from_slice(&av);
+            buf[t * hv..].copy_from_slice(&bv);
+            ba = b.from_cpu_f32(&buf, vec![t, 2 * hv])?;
+        }
+        let (g, beta) = b.gdn_gates(&ba, &w.dt_bias, &w.a_neg)?;
+        // split conv → q,k,v (непрерывные срезы)
+        let mut q = b.zeros(vec![t, w.k_heads, w.k_dim])?;
+        let mut k = b.zeros(vec![t, w.k_heads, w.k_dim])?;
+        let mut v = b.zeros(vec![t, w.v_heads, w.v_dim])?;
+        {
+            let cv = b.to_cpu_f32(&conv)?;
+            let nk = w.k_heads * w.k_dim;
+            let nv = w.v_heads * w.v_dim;
+            let mut qb = vec![0.0f32; t * nk];
+            let mut kb = vec![0.0f32; t * nk];
+            let mut vb = vec![0.0f32; t * nv];
+            for r in 0..t {
+                let row = &cv[r * conv_dim..(r + 1) * conv_dim];
+                qb[r * nk..(r + 1) * nk].copy_from_slice(&row[..nk]);
+                kb[r * nk..(r + 1) * nk].copy_from_slice(&row[nk..2 * nk]);
+                vb[r * nv..(r + 1) * nv].copy_from_slice(&row[2 * nk..]);
+            }
+            q = b.from_cpu_f32(&qb, vec![t, w.k_heads, w.k_dim])?;
+            k = b.from_cpu_f32(&kb, vec![t, w.k_heads, w.k_dim])?;
+            v = b.from_cpu_f32(&vb, vec![t, w.v_heads, w.v_dim])?;
+        }
+        // l2-норма голов
+        let q = b.gdn_l2norm(&q, w.k_dim, 1e-6)?;
+        let k = b.gdn_l2norm(&k, w.k_dim, 1e-6)?;
+        let mut st = b.zeros(vec![w.v_heads, w.v_dim, w.k_dim])?;
+        let (out3, _st2) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &st)?;
+        // norm_gated
+        let mut flat = b.zeros(vec![t * w.v_heads, w.v_dim])?;
+        {
+            let ov = b.to_cpu_f32(&out3)?;
+            flat = b.from_cpu_f32(&ov, vec![t * w.v_heads, w.v_dim])?;
+        }
+        let mut zflat = b.zeros(vec![t * w.v_heads, w.v_dim])?;
+        {
+            let zv = b.to_cpu_f32(&z)?;
+            zflat = b.from_cpu_f32(&zv, vec![t * w.v_heads, w.v_dim])?;
+        }
+        // RMSNormGated Qwen4 = RMSNorm(вес БЕЗ 1+; одна группа = vd) ⊙ sigmoid(z).
+        // Опа `gdn_norm_gated` не используем: его ядро/дефолт считают
+        // z·σ(z) (гейт qwen35), а в Qwen4 reference — просто σ(z).
+        let mut nrm = b.zeros(vec![t * w.v_heads, w.v_dim])?;
+        b.rmsnorm_grouped(&flat, &w.norm, &mut nrm, w.v_dim, eps, false)?;
+        let zv = z.view_offset(vec![t * w.v_heads, w.v_dim], 0);
+        let mut sg = b.zeros(vec![t * w.v_heads, w.v_dim])?;
+        b.sigmoid(&zv, &mut sg)?;
+        let mut gn = b.zeros(vec![t * w.v_heads, w.v_dim])?;
+        b.mul(&nrm, &sg, &mut gn)?;
+        // out_proj ждёт [t, hv·vd] (головы подряд в строке), а norm_gated дал
+        // [t·hv, vd]: тот же буфер, другая форма.
+        let gn2 = gn.view_offset(vec![t, value_dim], 0);
+        let mut y = b.zeros(vec![t, h])?;
+        gemm_nt(b, &gn2, &w.out_proj, &mut y)?;
+        Ok(y)
+    }
+
+    pub fn attn_forward(
+        &self,
+        b: &dyn Backend,
+        w: &DevAttn,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        eps: f32,
+    ) -> Result<Tensor, BackendError> {
+        let nh = w.n_heads;
+        let hd = w.hd;
+        let mut qg = b.zeros(vec![t, nh * 2 * hd])?;
+        gemm_nt(b, x, &w.q_proj, &mut qg)?;
+        let mut q = b.zeros(vec![t, nh * hd])?;
+        let mut gate = b.zeros(vec![t, nh * hd])?;
+        b.slice_last(&qg, &mut q, 0)?;
+        b.slice_last(&qg, &mut gate, nh * hd)?;
+        let mut kk = b.zeros(vec![t, w.n_kv * hd])?;
+        gemm_nt(b, x, &w.k_proj, &mut kk)?;
+        let mut vv = b.zeros(vec![t, w.n_kv * hd])?;
+        gemm_nt(b, x, &w.v_proj, &mut vv)?;
+        // Нормы голов: вес в чекпойнте — [hd] и ОДИН на все головы (reference:
+        // RMSNorm(head_dim)), а групповая норма индексирует w[g*group+i] —
+        // поэтому реплицируем вес по головам.
+        let rep_w = |src: &Tensor, heads: usize| -> Result<Tensor, BackendError> {
+            let v = b.to_cpu_f32(src)?;
+            let mut full = vec![0.0f32; heads * hd];
+            for hh in 0..heads {
+                full[hh * hd..(hh + 1) * hd].copy_from_slice(&v);
+            }
+            b.from_cpu_f32(&full, vec![heads * hd])
+        };
+        let q_norm_full = rep_w(&w.q_norm, nh)?;
+        let k_norm_full = rep_w(&w.k_norm, w.n_kv)?;
+        let mut qn = b.zeros(vec![t, nh * hd])?;
+        norm_grouped(b, &q, &q_norm_full, &mut qn, hd, eps, true)?;
+        let mut kn = b.zeros(vec![t, w.n_kv * hd])?;
+        norm_grouped(b, &kk, &k_norm_full, &mut kn, hd, eps, true)?;
+        // Частичный RoPE по головам (rotate_half): первые hd·partial каналов.
+        let (cos, sin) = crate::qwen4_attn::rope_tables(t, hd, w.partial, w.theta);
+        let rot = cos.len() / t;
+        let half = rot / 2;
+        // Ядро rope_head ждёт cos/sin ширины half = rope_dim/2 (не dup-таблицу).
+        let mut ch = vec![0.0f32; t * half];
+        let mut sh = vec![0.0f32; t * half];
+        for r in 0..t {
+            ch[r * half..(r + 1) * half].copy_from_slice(&cos[r * rot..r * rot + half]);
+            sh[r * half..(r + 1) * half].copy_from_slice(&sin[r * rot..r * rot + half]);
+        }
+        let ct = b.from_cpu_f32(&ch, vec![t, half])?;
+        let st = b.from_cpu_f32(&sh, vec![t, half])?;
+        // rope_head ждёт 3-Д [b, t, d] — тот же буфер в другой форме.
+        let qn3 = qn.view_offset(vec![1, t, nh * hd], 0);
+        let mut qr = b.zeros(vec![t, nh * hd])?;
+        let qr3 = qr.view_offset(vec![1, t, nh * hd], 0);
+        b.rope_head(&qn3, &ct, &st, &qr3, nh, rot)?;
+        let qn = qr;
+        let kn3 = kn.view_offset(vec![1, t, w.n_kv * hd], 0);
+        let mut kr = b.zeros(vec![t, w.n_kv * hd])?;
+        let kr3 = kr.view_offset(vec![1, t, w.n_kv * hd], 0);
+        b.rope_head(&kn3, &ct, &st, &kr3, w.n_kv, rot)?;
+        let kn = kr;
+        // индексные q/k
+        let mut idx = b.zeros(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
+        gemm_nt(b, x, &w.idx_qk, &mut idx)?;
+        let mut iq = b.zeros(vec![t, w.idx_heads * w.idx_dim])?;
+        b.slice_last(&idx, &mut iq, 0)?;
+        let mut iqn = b.zeros(vec![t, w.idx_heads * w.idx_dim])?;
+        let iq_ln_full = {
+            let v = b.to_cpu_f32(&w.idx_q_ln)?;
+            let mut full = vec![0.0f32; w.idx_heads * w.idx_dim];
+            for hh in 0..w.idx_heads {
+                full[hh * w.idx_dim..(hh + 1) * w.idx_dim].copy_from_slice(&v);
+            }
+            b.from_cpu_f32(&full, vec![w.idx_heads * w.idx_dim])?
+        };
+        norm_grouped(b, &iq, &iq_ln_full, &mut iqn, w.idx_dim, eps, true)?;
+        let mut ik = b.zeros(vec![t, w.idx_dim])?;
+        b.slice_last(&idx, &mut ik, w.idx_heads * w.idx_dim)?;
+        // QSA-маска: host (малая t); на больших — ядро (M2.cuda)
+        let mask = self.qsa_mask_host(b, &iqn, &ik, t, h, w)?;
+        // attention: attn_ar ждёт q [B,T,D]; mask — bias (0/-1e9)
+        let mut q3 = b.zeros(vec![1, t, nh * hd])?;
+        {
+            let qv = b.to_cpu_f32(&qn)?;
+            q3 = b.from_cpu_f32(&qv, vec![1, t, nh * hd])?;
+        }
+        let mut k3 = b.zeros(vec![1, t, w.n_kv * hd])?;
+        {
+            let kv = b.to_cpu_f32(&kn)?;
+            k3 = b.from_cpu_f32(&kv, vec![1, t, w.n_kv * hd])?;
+        }
+        let mut v3 = b.zeros(vec![1, t, w.n_kv * hd])?;
+        {
+            let vv2 = b.to_cpu_f32(&vv)?;
+            v3 = b.from_cpu_f32(&vv2, vec![1, t, w.n_kv * hd])?;
+        }
+        let mut mask_t = b.zeros(vec![t, t])?;
+        {
+            let mut buf = vec![0.0f32; t * t];
+            for r in 0..t {
+                for c in 0..t {
+                    buf[r * t + c] = if c > r || !mask[r * t + c] { -1e9 } else { 0.0 };
+                }
+            }
+            mask_t = b.from_cpu_f32(&buf, vec![t, t])?;
+        }
+        let mut o = b.zeros(vec![1, t, nh * hd])?;
+        b.attn_ar(&q3, &k3, &v3, Some(&mask_t), &mut o, nh, w.n_kv, hd)?;
+        // o * sigmoid(gate) → o_proj
+        let mut sig = b.zeros(vec![t, nh * hd])?;
+        b.sigmoid(&gate, &mut sig)?;
+        let mut ov = b.zeros(vec![t, nh * hd])?;
+        {
+            let oo = b.to_cpu_f32(&o)?;
+            ov = b.from_cpu_f32(&oo, vec![t, nh * hd])?;
+        }
+        let mut gated = b.zeros(vec![t, nh * hd])?;
+        b.mul(&ov, &sig, &mut gated)?;
+        let mut y = b.zeros(vec![t, h])?;
+        gemm_nt(b, &gated, &w.o_proj, &mut y)?;
+        Ok(y)
+    }
+
+    /// QSA-маска через host-эталон (нужны сырые idx-ключи и cos/sin по q).
+    fn qsa_mask_host(
+        &self,
+        b: &dyn Backend,
+        iq: &Tensor,
+        ik: &Tensor,
+        t: usize,
+        _h: usize,
+        w: &DevAttn,
+    ) -> Result<Vec<bool>, BackendError> {
+        // q уже l2-нормирован? нет: qsa_mask ждёт q ПОСЛЕ q_layernorm — iq уже
+        // нормирован; RoPE не применён (в QSA маске RoPE нужен на q и pooled k).
+        // Для первой итерации device-теста маску считаем host-эталоном по тем
+        // же числам с RoPE — переносим через to_vec.
+        let iqv = b.to_cpu_f32(&iq)?;
+        let ikv = b.to_cpu_f32(&ik)?;
+        let (cos, sin) = crate::qwen4_attn::rope_tables(t, w.hd, w.partial, w.theta);
+        // RoPE на q индексных (rot = hd*partial — как у основных голов)
+        let rot = cos.len() / t;
+        let idx_heads = w.idx_heads;
+        let idx_dim = w.idx_dim;
+        let mut q = iqv.clone();
+        for r in 0..t {
+            for hh in 0..idx_heads {
+                let off = (r * idx_heads + hh) * idx_dim;
+                let half = rot / 2;
+                for j in 0..half {
+                    let a = q[off + j];
+                    let bb = q[off + j + half];
+                    q[off + j] = a * cos[r * rot + j] - bb * sin[r * rot + j];
+                    q[off + j + half] = bb * cos[r * rot + j + half] + a * sin[r * rot + j + half];
+                }
+            }
+        }
+        let mask = crate::qwen4_attn::qsa_mask(
+            &q,
+            &ikv,
+            &b.to_cpu_f32(&w.idx_k_ln)?,
+            &cos,
+            &sin,
+            t,
+            idx_heads,
+            idx_dim,
+            self.cfg.idx_ratio,
+            self.cfg.idx_budget,
+            self.cfg.eps,
+        );
+        Ok(mask)
+    }
+
+    pub fn moe_forward(
+        &self,
+        b: &dyn Backend,
+        w: &DevMoe,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+    ) -> Result<Tensor, BackendError> {
+        let e_count = w.gate.shape()[0];
+        let inter = w.inter;
+        let si = w.shared_inter;
+        // роутер: host (t×E мал)
+        let mut logits = b.zeros(vec![t, e_count])?;
+        gemm_nt(b, x, &w.gate, &mut logits)?;
+        let lv = b.to_cpu_f32(&logits)?;
+        // эксперты все: act_e = silu(gate)·up, out_e = down·act_e
+        let mut expert_out: Vec<Vec<f32>> = Vec::with_capacity(e_count);
+        let xv = b.to_cpu_f32(&x)?;
+        for (e, (gu, dn)) in w.gate_up.iter().zip(&w.down).enumerate() {
+            let _ = e;
+            let mut gu_t = b.zeros(vec![t, 2 * inter])?;
+            gemm_nt(b, x, gu, &mut gu_t)?;
+            let gv = b.to_cpu_f32(&gu_t)?;
+            let mut act = vec![0.0f32; t * inter];
+            for r in 0..t {
+                for j in 0..inter {
+                    let g = gv[r * 2 * inter + j];
+                    let u = gv[r * 2 * inter + inter + j];
+                    let sg = g / (1.0 + (-g).exp());
+                    act[r * inter + j] = sg * u;
+                }
+            }
+            let mut at = b.zeros(vec![t, inter])?;
+            at = b.from_cpu_f32(&act, vec![t, inter])?;
+            let mut oe = b.zeros(vec![t, h])?;
+            gemm_nt(b, &at, dn, &mut oe)?;
+            expert_out.push(b.to_cpu_f32(&oe)?);
+        }
+        // shared-эксперт
+        let mut sg_t = b.zeros(vec![t, si])?;
+        gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
+        let mut su_t = b.zeros(vec![t, si])?;
+        gemm_nt(b, x, &w.shared_up, &mut su_t)?;
+        let s_g = b.to_cpu_f32(&sg_t)?;
+        let s_u = b.to_cpu_f32(&su_t)?;
+        let mut sact = vec![0.0f32; t * si];
+        for r in 0..t {
+            for j in 0..si {
+                let g = s_g[r * si + j];
+                let u = s_u[r * si + j];
+                sact[r * si + j] = (g / (1.0 + (-g).exp())) * u;
+            }
+        }
+        let mut sat = b.zeros(vec![t, si])?;
+        sat = b.from_cpu_f32(&sact, vec![t, si])?;
+        let mut shared = b.zeros(vec![t, h])?;
+        gemm_nt(b, &sat, &w.shared_down, &mut shared)?;
+        let sv = b.to_cpu_f32(&shared)?;
+        // shared_expert_gate: скаляр на токен
+        let mut gtw = b.zeros(vec![t, 1])?;
+        gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
+        let gw = b.to_cpu_f32(&gtw)?;
+        // комбинация на host (t×h мало)
+        let mut out = vec![0.0f32; t * h];
+        for r in 0..t {
+            let mut probs = vec![0.0f32; e_count];
+            let mut mx = f32::NEG_INFINITY;
+            for e in 0..e_count {
+                let v = lv[r * e_count + e];
+                probs[e] = v;
+                mx = mx.max(v);
+            }
+            let mut sum = 0.0f32;
+            for v in probs.iter_mut() {
+                *v = (*v - mx).exp();
+                sum += *v;
+            }
+            for v in probs.iter_mut() {
+                *v /= sum;
+            }
+            let mut order: Vec<usize> = (0..e_count).collect();
+            order.sort_by(|&a, &bb| probs[bb].total_cmp(&probs[a]).then(a.cmp(&bb)));
+            let sel = &order[..w.top_k];
+            let wsum: f32 = sel.iter().map(|&e| probs[e]).sum();
+            let gsc = 1.0 / (1.0 + (-gw[r]).exp());
+            for i in 0..h {
+                let mut acc = 0.0f32;
+                for &e in sel {
+                    acc += probs[e] / wsum * expert_out[e][r * h + i];
+                }
+                acc += gsc * sv[r * h + i];
+                out[r * h + i] = acc;
+            }
+            let _ = &xv;
+        }
+        b.from_cpu_f32(&out, vec![t, h])
+    }
+}

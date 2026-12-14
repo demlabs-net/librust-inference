@@ -182,6 +182,28 @@ macro_rules! cuda_backend_upload {
     /// (`embedding_quant`). Обычный `from_quantized` для Q4_K/Q6_K/Q8_0
     /// перекладывает суперблоки в kb-major под GEMM — построчный доступ
     /// после этого неверен.
+    /// FP8 E4M3 сырыми байтами: CudaPacked с fmt=19 и row_bytes=cols.
+    fn from_cpu_f8e4m3(&self, data: &[u8], shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        if shape.len() != 2 {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_f8e4m3: форма {shape:?} не [rows, cols]"
+            )));
+        }
+        let cols = shape[1];
+        if data.len() != shape[0] * cols {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_f8e4m3: {} байт для {:?}",
+                data.len(),
+                shape
+            )));
+        }
+        let slice = self
+            .stream
+            .clone_htod(data)
+            .map_err(|e| BackendError::Kernel(format!("from_cpu_f8e4m3: {e}")))?;
+        Ok(Tensor::from_cuda_packed(slice, 19, cols, shape))
+    }
+
     fn from_quantized_rowmajor(
         &self,
         data: &[u8],

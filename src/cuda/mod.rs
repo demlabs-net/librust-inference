@@ -331,10 +331,6 @@ enum PackedBf16Src<'a> {
 
 
 #[cfg(test)]
-
-
-
-#[cfg(test)]
 mod tests;
 
 #[macro_use]
@@ -384,6 +380,3 @@ impl Backend for CudaBackend {
     cuda_backend_upload!();
     cuda_backend_vecops!();
 }
-
-#[cfg(test)]
-mod tests;

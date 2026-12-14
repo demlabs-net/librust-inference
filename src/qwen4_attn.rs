@@ -15,6 +15,18 @@
 /// cos/sin для частичного RoPE: `[t, rotary]`, cos продублирован как в
 /// `recomposition_frequencies` (текстовый случай: все три сетки совпадают).
 pub fn rope_tables(t: usize, head_dim: usize, partial: f32, theta: f64) -> (Vec<f32>, Vec<f32>) {
+    rope_tables_at(0, t, head_dim, partial, theta)
+}
+
+/// cos/sin для `t` позиций, начиная с абсолютной `pos0` (инкрементальный
+/// декод/продолжение префилла: позиции pos0 .. pos0+t).
+pub fn rope_tables_at(
+    pos0: usize,
+    t: usize,
+    head_dim: usize,
+    partial: f32,
+    theta: f64,
+) -> (Vec<f32>, Vec<f32>) {
     let rotary = ((head_dim as f32) * partial) as usize;
     let half = rotary / 2;
     let inv_freq: Vec<f32> = (0..half)
@@ -22,14 +34,15 @@ pub fn rope_tables(t: usize, head_dim: usize, partial: f32, theta: f64) -> (Vec<
         .collect();
     let mut cos = vec![0.0f32; t * rotary];
     let mut sin = vec![0.0f32; t * rotary];
-    for pos in 0..t {
+    for r in 0..t {
+        let pos = pos0 + r;
         for j in 0..half {
             let f = pos as f32 * inv_freq[j];
             let (c, s) = (f.cos(), f.sin());
-            cos[pos * rotary + j] = c;
-            cos[pos * rotary + half + j] = c;
-            sin[pos * rotary + j] = s;
-            sin[pos * rotary + half + j] = s;
+            cos[r * rotary + j] = c;
+            cos[r * rotary + half + j] = c;
+            sin[r * rotary + j] = s;
+            sin[r * rotary + half + j] = s;
         }
     }
     (cos, sin)

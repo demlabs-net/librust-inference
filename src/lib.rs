@@ -91,6 +91,7 @@ pub mod moe;
 pub mod mtp;
 /// Чтение контейнера NINFER (артефакт Infernix), только чтение.
 pub mod ninfer;
+pub mod nvfp4_quant;
 /// Раскладки контейнера NINFER → ggml row-major.
 pub mod ninfer_layout;
 pub mod nn;
@@ -113,6 +114,7 @@ pub mod qwen4_model;
 pub mod qwen4_ops;
 pub mod qwen4_ple;
 pub mod qwen4_real;
+pub mod qwen4_session;
 pub mod rope;
 pub mod spec;
 pub mod tokenizer;

@@ -14,6 +14,9 @@ use rust_inference::cuda::CudaBackend;
 use rust_inference::ninfer::Ninfer;
 use rust_inference::qwen4::Qwen4Config;
 use rust_inference::qwen4_device_real::load_real;
+use rust_inference::dtype::KvFormat;
+use rust_inference::qwen4_real::RealQwen4;
+use rust_inference::qwen4_session::DevSession;
 use rust_inference::tokenizer_qwen4::Tiktoken;
 
 #[test]
@@ -91,5 +94,94 @@ fn device_real_first_token_matches_oracle() {
     let diff = (logprob(logits[order[0]]) - want_lp).abs();
     assert!(diff < 0.05, "logprob верхнего токена разошёлся на {diff:.4}");
     // идемпотентный синк, чтобы ошибки ядер всплыли до выхода
+    gpu.synchronize().expect("synchronize");
+}
+
+
+/// Сверка device-сборки на РЕАЛЬНЫХ весах с нашим же host-эталоном (f32,
+/// W4A16): тот же промпт, KV f32 — расхождение должно быть только порядком
+/// суммирования (bf16-веса в чекпойнте точны в f32). Это независимый от
+/// недетерминированного vLLM-оракула гейт корректности device-пути.
+#[test]
+fn device_logits_match_host_reference() {
+    let (Ok(np), Ok(op), Ok(td)) = (
+        std::env::var("QWEN4_NINFER"),
+        std::env::var("QWEN4_ORACLE"),
+        std::env::var("QWEN4_TOKENIZER"),
+    ) else {
+        eprintln!("QWEN4_NINFER/QWEN4_ORACLE/QWEN4_TOKENIZER не заданы — пропуск");
+        return;
+    };
+    let case_id = std::env::var("QWEN4_CASE").unwrap_or_else(|_| "short_ru".to_string());
+    let gpu = match CudaBackend::new(0) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("CUDA недоступен — пропуск: {e}");
+            return;
+        }
+    };
+    let n = Ninfer::open(std::path::Path::new(&np)).expect("NINFER");
+    let cfg = Qwen4Config::from_ninfer(&n).expect("конфиг");
+    let raw = std::fs::read_to_string(&op).expect("oracle.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("json");
+    let case = doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some(case_id.as_str()))
+        .unwrap_or_else(|| panic!("нет кейса {case_id}"));
+    let ids: Vec<u32> = case["prompt_token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    eprintln!("кейс {case_id}: {} токенов", ids.len());
+
+    // host-эталон (f32, ленивое чтение весов)
+    let host = RealQwen4::new(&n, cfg.clone()).expect("host-провайдер");
+    let t0 = std::time::Instant::now();
+    let host_logits = host.forward_last(&ids).expect("host forward");
+    eprintln!("host forward за {:.1} с", t0.elapsed().as_secs_f64());
+
+    // device-путь
+    let model = load_real(&n, cfg, &gpu).expect("загрузка весов");
+    let mut sess = DevSession::new_with_kv(&model, &gpu, KvFormat::F32, KvFormat::F32)
+        .expect("сессия");
+    let t1 = std::time::Instant::now();
+    let dev_logits = sess.forward(&model, &gpu, &ids).expect("device forward");
+    eprintln!("device prefill за {:.2} с", t1.elapsed().as_secs_f64());
+    assert_eq!(dev_logits.len(), host_logits.len());
+
+    let scale = host_logits
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+        .max(1e-30);
+    let worst = dev_logits
+        .iter()
+        .zip(&host_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let mut ord_h: Vec<usize> = (0..host_logits.len()).collect();
+    ord_h.sort_by(|&a, &b| host_logits[b].total_cmp(&host_logits[a]).then(a.cmp(&b)));
+    let mut ord_d: Vec<usize> = (0..dev_logits.len()).collect();
+    ord_d.sort_by(|&a, &b| dev_logits[b].total_cmp(&dev_logits[a]).then(a.cmp(&b)));
+    eprintln!(
+        "device vs host: Δmax {worst:.3e} при |x|max {scale:.3e} (отн {:.2e}); top1 {} vs {}",
+        worst / scale,
+        ord_h[0],
+        ord_d[0]
+    );
+    assert_eq!(ord_d[0], ord_h[0], "argmax device != host");
+    let overlap = ord_d[..5]
+        .iter()
+        .filter(|id| ord_h[..5].contains(id))
+        .count();
+    assert!(overlap >= 4, "top5 device/host пересекаются на {overlap}/5");
+    assert!(
+        worst / scale < 5e-3,
+        "device vs host логits: отн {:.2e}",
+        worst / scale
+    );
     gpu.synchronize().expect("synchronize");
 }

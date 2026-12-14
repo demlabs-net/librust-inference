@@ -477,10 +477,11 @@ macro_rules! cuda_backend_gdn {
             )));
         }
         let out = self.zeros(vec![t, hv, vdim])?;
-        let st_out = self.zeros(vec![hv, vdim, kdim])?;
-        // состояние копируем: оп не мутирует вход
-        let sv = self.to_cpu_f32(state)?;
-        let st = self.from_cpu_f32(&sv, vec![hv, vdim, kdim])?;
+        // состояние копируем device-копией (scale=1): оп не мутирует вход,
+        // а ядро обновляет `state` на месте — хост-круг 2 МБ на слой/токен
+        // (был to_cpu/from_cpu) для декода неприемлем.
+        let st = self.zeros(vec![hv, vdim, kdim])?;
+        self.scale(state, &st, 1.0)?;
         let f = self.function("gdn_delta_rule_rpt_f32")?;
         let cfg = LaunchConfig {
             grid_dim: (hv as u32, 1, 1),
@@ -501,9 +502,7 @@ macro_rules! cuda_backend_gdn {
         la.arg(&hv32);
         la.arg(&s32);
         unsafe { la.launch(cfg) }.map_err(map_err)?;
-        let got = self.to_cpu_f32(&st)?;
-        let st_out = self.from_cpu_f32(&got, vec![hv, vdim, kdim])?;
-        Ok((out, st_out))
+        Ok((out, st))
     }
     };
 }

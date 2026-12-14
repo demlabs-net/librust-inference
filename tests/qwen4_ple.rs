@@ -76,6 +76,33 @@ fn ngram_ids_match_reference_model() {
 }
 
 #[test]
+fn ids_last_matches_full_ids_every_position() {
+    let (_doc, ng) = fixture();
+    // последовательности с EOS внутри (сброс контекста) и в начале
+    let eos = ng.eos;
+    let seqs: Vec<Vec<u32>> = vec![
+        vec![3, 17, 41, 999, 5, 8],
+        vec![eos, 7, 11, eos, 2, 300, 4],
+        vec![9, eos, eos, 55, 66],
+        vec![123],
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        vec![400, 500, 600, eos, eos, eos, 777, eos],
+    ];
+    let mut checked = 0usize;
+    for toks in &seqs {
+        let full = ng.ids(toks);
+        for pos in 0..toks.len() {
+            let got = ng.ids_last(&toks[..=pos]);
+            let want = &full[pos * ng.ngram_heads..(pos + 1) * ng.ngram_heads];
+            assert_eq!(got, want, "ids_last разошёлся на pos={pos} в {toks:?}");
+            checked += 1;
+        }
+    }
+    eprintln!("ids_last: {checked} позиций совпали с ids()");
+    assert!(checked >= 20);
+}
+
+#[test]
 fn shard_layout_covers_table() {
     let (_doc, ng) = fixture();
     // 128 шардов по 1_250_028 строк из чекпойнта.

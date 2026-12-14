@@ -205,4 +205,50 @@ impl Qwen4Ngram {
         }
         out
     }
+
+    /// ngram-id только для ПОСЛЕДНЕЙ позиции `tokens` (декод): те же правила
+    /// сброса по EOS, что и в `ids`, но O(ngram_size) вместо O(len).
+    pub fn ids_last(&self, tokens: &[u32]) -> Vec<u32> {
+        let t = tokens.len();
+        assert!(t > 0, "ids_last: пустая последовательность");
+        let ctx = self.ngram_size - 1;
+        // hist = [eos; ctx] ++ tokens; ht = ctx + t − 1 — позиция последнего.
+        let ht = ctx + t - 1;
+        let mut prev_eos: isize = -1;
+        for p in (0..t - 1).rev() {
+            if tokens[p] == self.eos {
+                prev_eos = (ctx + p) as isize;
+                break;
+            }
+        }
+        let seg_start = if prev_eos < 0 { 0 } else { (prev_eos + 1) as usize };
+        let mut shifted = [0u32; 8];
+        for s in 0..self.ngram_size {
+            let hi = ht - s;
+            shifted[s] = if hi >= seg_start {
+                if hi < ctx {
+                    self.eos
+                } else {
+                    tokens[hi - ctx]
+                }
+            } else {
+                self.eos
+            };
+        }
+        let mut out = Vec::with_capacity(self.ngram_heads);
+        for ngram in 2..=self.ngram_size {
+            let mut mixed: i64 = 0;
+            for s in 0..ngram {
+                let term = (shifted[s] as i64).wrapping_mul(self.multipliers[s]);
+                mixed = if s == 0 { term } else { mixed ^ term };
+            }
+            let start = (ngram - 2) * self.heads_per_ngram;
+            for h in 0..self.heads_per_ngram {
+                let i = start + h;
+                let r = mixed.rem_euclid(self.vocab_sizes[i]);
+                out.push((r + self.offsets[i]) as u32);
+            }
+        }
+        out
+    }
 }

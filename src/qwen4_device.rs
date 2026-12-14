@@ -125,6 +125,19 @@ pub struct DevModel {
     pub lm_head: Tensor, // [vocab, h] (f32-фикстура или bf16-веса gemm_nt)
 }
 
+/// Состояние GDN-слоя для инкрементального декода: хвост свёртки
+/// [conv_dim, k−1] и рекуррентное состояние S [hv, vd, kd] (f32).
+pub struct DevGdnState {
+    pub conv: Tensor,
+    pub ssm: Tensor,
+}
+
+/// Состояние PLE-conv: кольцо последних `pad = (k−1)·dil` строк normed
+/// (на хосте, [pad, hc·h] f32) — для t=1 декода и продолжения префилла.
+pub struct DevPleState {
+    pub ring: Vec<f32>,
+}
+
 fn gemm_nt(b: &dyn Backend, x: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), BackendError> {
     b.gemm_nt(x, w, out)
 }
@@ -306,8 +319,25 @@ impl DevModel {
         t: usize,
         h: usize,
         hc: usize,
+        ple_dim: usize,
+        eps: f32,
+    ) -> Result<Tensor, BackendError> {
+        self.ple_forward_state(b, w, x, emb, t, h, hc, ple_dim, eps, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_forward_state(
+        &self,
+        b: &dyn Backend,
+        w: &DevPle,
+        x: &Tensor,
+        emb: &Tensor,
+        t: usize,
+        h: usize,
+        hc: usize,
         _ple_dim: usize,
         eps: f32,
+        mut st: Option<&mut DevPleState>,
     ) -> Result<Tensor, BackendError> {
         let width = hc * h;
         // key = norm_key(Wk·emb); q = norm_query(x)
@@ -354,16 +384,24 @@ impl DevModel {
         let k = w.conv.shape()[2];
         let dil = self.cfg.ngram_size;
         let pad = (k - 1) * dil;
-        // conv1d_groups ждёт TIME-MAJOR [B, T, C]: паддинг слева pad строк
-        let mut conv_in = b.zeros(vec![1, t + pad, width])?;
-        {
-            let nv = b.to_cpu_f32(&normed)?;
-            let mut buf = vec![0.0f32; (t + pad) * width];
-            for r in 0..t {
-                buf[(pad + r) * width..(pad + r + 1) * width]
-                    .copy_from_slice(&nv[r * width..(r + 1) * width]);
+        // conv1d_groups ждёт TIME-MAJOR [B, T, C]: слева pad строк истории
+        // (кольцо предыдущих normed-строк; на старте — нули).
+        let nv = b.to_cpu_f32(&normed)?;
+        let ring: Vec<f32> = match st.as_ref() {
+            Some(s) => s.ring.clone(),
+            None => vec![0.0f32; pad * width],
+        };
+        let mut buf = vec![0.0f32; (t + pad) * width];
+        buf[..pad * width].copy_from_slice(&ring[..pad * width]);
+        buf[pad * width..].copy_from_slice(&nv);
+        let conv_in = b.from_cpu_f32(&buf, vec![1, t + pad, width])?;
+        if let Some(s) = st.as_deref_mut() {
+            if t >= pad {
+                s.ring.copy_from_slice(&nv[(t - pad) * width..]);
+            } else {
+                s.ring.copy_within(t * width.., 0);
+                s.ring[(pad - t) * width..].copy_from_slice(&nv);
             }
-            conv_in = b.from_cpu_f32(&buf, vec![1, t + pad, width])?;
         }
         let mut conv_out = b.zeros(vec![1, t, width])?;
         b.conv1d_groups(&conv_in, &w.conv, None, 1, 0, 0, dil, width, &mut conv_out)?;
@@ -402,17 +440,43 @@ impl DevModel {
         h: usize,
         eps: f32,
     ) -> Result<Tensor, BackendError> {
+        self.gdn_forward_state(b, w, x, t, h, eps, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_forward_state(
+        &self,
+        b: &dyn Backend,
+        w: &DevGdn,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        eps: f32,
+        mut st: Option<&mut DevGdnState>,
+    ) -> Result<Tensor, BackendError> {
         let key_dim = w.k_heads * w.k_dim;
         let value_dim = w.v_heads * w.v_dim;
         let conv_dim = 2 * key_dim + value_dim;
-        // mixed = conv(x·Wqkv)
+        // mixed = conv(x·Wqkv) с переносом conv-хвоста
         let mut proj = b.zeros(vec![t, conv_dim])?;
         gemm_nt(b, x, &w.qkv, &mut proj)?;
-        let mut state = b.zeros(vec![conv_dim, w.conv_k - 1])?;
-        let (mut conv, _st) = b.gdn_conv(&proj, &w.conv, &state)?;
+        let (conv, new_conv) = match st.as_deref() {
+            Some(s) => {
+                let (y, ns) = b.gdn_conv(&proj, &w.conv, &s.conv)?;
+                (y, Some(ns))
+            }
+            None => {
+                let z = b.zeros(vec![conv_dim, w.conv_k - 1])?;
+                let (y, _) = b.gdn_conv(&proj, &w.conv, &z)?;
+                (y, None)
+            }
+        };
+        if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_conv) {
+            s.conv = ns;
+        }
         let mut conv_s = b.zeros(vec![t, conv_dim])?;
         b.silu(&conv, &mut conv_s)?;
-        conv = conv_s;
+        let conv = conv_s;
         // z [t, value_dim]; a/b [t, Hv]
         let mut z = b.zeros(vec![t, value_dim])?;
         gemm_nt(b, x, &w.z, &mut z)?;
@@ -457,8 +521,20 @@ impl DevModel {
         // l2-норма голов
         let q = b.gdn_l2norm(&q, w.k_dim, 1e-6)?;
         let k = b.gdn_l2norm(&k, w.k_dim, 1e-6)?;
-        let mut st = b.zeros(vec![w.v_heads, w.v_dim, w.k_dim])?;
-        let (out3, _st2) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &st)?;
+        let (out3, new_ssm) = match st.as_deref() {
+            Some(s) => {
+                let (o, ns) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &s.ssm)?;
+                (o, Some(ns))
+            }
+            None => {
+                let z = b.zeros(vec![w.v_heads, w.v_dim, w.k_dim])?;
+                let (o, _) = b.gdn_delta_rule_rpt(&q, &k, &v, &g, &beta, &z)?;
+                (o, None)
+            }
+        };
+        if let (Some(s), Some(ns)) = (st.as_deref_mut(), new_ssm) {
+            s.ssm = ns;
+        }
         // norm_gated
         let mut flat = b.zeros(vec![t * w.v_heads, w.v_dim])?;
         {
@@ -497,8 +573,23 @@ impl DevModel {
         h: usize,
         eps: f32,
     ) -> Result<Tensor, BackendError> {
+        self.attn_forward_state(b, w, x, t, h, eps, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_forward_state(
+        &self,
+        b: &dyn Backend,
+        w: &DevAttn,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        eps: f32,
+        kv: Option<&mut crate::nn::KvCache>,
+    ) -> Result<Tensor, BackendError> {
         let nh = w.n_heads;
         let hd = w.hd;
+        let kindex = kv.as_deref().map(|c| c.pos).unwrap_or(0);
         let mut qg = b.zeros(vec![t, nh * 2 * hd])?;
         gemm_nt(b, x, &w.q_proj, &mut qg)?;
         let mut q = b.zeros(vec![t, nh * hd])?;
@@ -527,7 +618,7 @@ impl DevModel {
         let mut kn = b.zeros(vec![t, w.n_kv * hd])?;
         norm_grouped(b, &kk, &k_norm_full, &mut kn, hd, eps, true)?;
         // Частичный RoPE по головам (rotate_half): первые hd·partial каналов.
-        let (cos, sin) = crate::qwen4_attn::rope_tables(t, hd, w.partial, w.theta);
+        let (cos, sin) = crate::qwen4_attn::rope_tables_at(kindex, t, hd, w.partial, w.theta);
         let rot = cos.len() / t;
         let half = rot / 2;
         // Ядро rope_head ждёт cos/sin ширины half = rope_dim/2 (не dup-таблицу).
@@ -550,6 +641,55 @@ impl DevModel {
         let kr3 = kr.view_offset(vec![1, t, w.n_kv * hd], 0);
         b.rope_head(&kn3, &ct, &st, &kr3, w.n_kv, rot)?;
         let kn = kr;
+        if let Some(cache) = kv {
+            // QSA: для короткого контекста (visible ≤ (budget/ratio+1)·ratio−1)
+            // все блоки попадают в top-k → маска чисто каузальная.
+            let block_topk = self.cfg.idx_budget / self.cfg.idx_ratio;
+            let causal_limit = (block_topk + 1) * self.cfg.idx_ratio - 1;
+            let tkv = kindex + t;
+            if tkv > causal_limit {
+                return Err(BackendError::UnsupportedFormat(format!(
+                    "QSA sparse-маска для visible={tkv} > {causal_limit} не реализована (M2.cuda)"
+                )));
+            }
+            // k/v — в кэш (f32→f16 на записи), attn читает весь префикс
+            let k3 = kn.view(vec![1, t, w.n_kv * hd]);
+            let v3 = vv.view(vec![1, t, w.n_kv * hd]);
+            cache.update(b, &k3, &v3)?;
+            let q3 = qn.view(vec![1, t, nh * hd]);
+            let mask_t = if t > 1 {
+                let mut buf = vec![0.0f32; t * tkv];
+                for i in 0..t {
+                    for j in 0..tkv {
+                        if j > kindex + i {
+                            buf[i * tkv + j] = -1e9;
+                        }
+                    }
+                }
+                Some(b.from_cpu_f32(&buf, vec![t, tkv])?)
+            } else {
+                None
+            };
+            let mut o = b.zeros(vec![1, t, nh * hd])?;
+            b.attn_ar(
+                &q3,
+                &cache.view(),
+                &cache.view_v(),
+                mask_t.as_ref(),
+                &mut o,
+                nh,
+                w.n_kv,
+                hd,
+            )?;
+            let o2 = o.view(vec![t, nh * hd]);
+            let mut sig = b.zeros(vec![t, nh * hd])?;
+            b.sigmoid(&gate, &mut sig)?;
+            let mut gated = b.zeros(vec![t, nh * hd])?;
+            b.mul(&o2, &sig, &mut gated)?;
+            let mut y = b.zeros(vec![t, h])?;
+            gemm_nt(b, &gated, &w.o_proj, &mut y)?;
+            return Ok(y);
+        }
         // индексные q/k
         let mut idx = b.zeros(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
         gemm_nt(b, x, &w.idx_qk, &mut idx)?;

@@ -71,13 +71,35 @@ pub struct DevAttn {
     pub theta: f64,
 }
 
+/// Таблица PLE: малая фикстура — f32, реальная модель — FP8 E4M3 (+ skейл).
+pub enum DevPleTable {
+    F32(Tensor),
+    Fp8 { table: Tensor, scale: f32 },
+}
+
+/// Эксперты MoE: малая фикстура — f32-матрицы на эксперта, реальная
+/// модель — банки `nvfp4_rg16` [E·rows, cols] + per-expert global scales.
+pub enum DevExperts {
+    F32 {
+        gate_up: Vec<Tensor>, // на эксперта [2*inter, h]
+        down: Vec<Tensor>,    // на эксперта [h, inter]
+    },
+    Nvfp4 {
+        gate: Tensor, // [E*inter, h]
+        up: Tensor,   // [E*inter, h]
+        down: Tensor, // [E*h, inter]
+        gate_gs: Tensor,
+        up_gs: Tensor,
+        down_gs: Tensor,
+    },
+}
+
 pub struct DevMoe {
-    pub gate: Tensor,             // [E, h]
-    pub gate_up: Vec<Tensor>,     // на эксперта [2*inter, h]
-    pub down: Vec<Tensor>,        // на эксперта [h, inter]
-    pub shared_gate: Tensor,      // [si, h]
+    pub gate: Tensor, // роутер [E, h]
+    pub experts: DevExperts,
+    pub shared_gate: Tensor, // [si, h]
     pub shared_up: Tensor,
-    pub shared_down: Tensor,      // [h, si]
+    pub shared_down: Tensor, // [h, si]
     pub shared_expert_gate: Tensor, // [1, h]
     pub top_k: usize,
     pub inter: usize,
@@ -99,8 +121,8 @@ pub struct DevModel {
     pub final_hc: DevHc,
     pub layers: Vec<DevLayer>,
     pub ngram: Qwen4Ngram,
-    pub ple_table: Tensor, // [rows, head_dim] f32 (малая фикстура)
-    pub lm_head: Tensor,   // [vocab, h]
+    pub ple_table: DevPleTable,
+    pub lm_head: Tensor, // [vocab, h] (f32-фикстура или bf16-веса gemm_nt)
 }
 
 fn gemm_nt(b: &dyn Backend, x: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), BackendError> {
@@ -149,10 +171,19 @@ impl DevModel {
         let nheads = self.ngram.ngram_heads;
         let hd = self.ngram.head_dim;
         let ple_dim = nheads * hd;
-        let ple_emb = {
-            let mut e = b.zeros(vec![t * nheads, hd])?;
-            b.embedding(&ngram_ids, &self.ple_table, &mut e)?;
-            e
+        let ple_emb = match &self.ple_table {
+            DevPleTable::F32(tbl) => {
+                let mut e = b.zeros(vec![t * nheads, hd])?;
+                b.embedding(&ngram_ids, tbl, &mut e)?;
+                e
+            }
+            DevPleTable::Fp8 { table, scale } => {
+                let mut e = b.zeros(vec![t * nheads, hd])?;
+                b.embedding_f8(&ngram_ids, table, &mut e)?;
+                let mut e2 = b.zeros(vec![t * nheads, hd])?;
+                b.scale(&e, &mut e2, *scale)?;
+                e2
+            }
         };
         // [t*nheads, hd] тот же буфер, но опы ниже ждут ФОРМУ [t, ple_dim]
         // (gemm_nt берёт m,k из формы, а не из numel).
@@ -186,32 +217,15 @@ impl DevModel {
         Ok(hidden)
     }
 
-    /// Логиты последней позиции (host f32): hidden[t-1] · lm_headᵀ.
+    /// Логиты последней позиции: hidden[t-1] · lm_headᵀ (gemm_nt на устройстве;
+    /// lm_head может быть f32-фикстурой или bf16-весами реальной модели).
     pub fn logits_last(&self, b: &dyn Backend, hidden: &Tensor, t: usize) -> Result<Vec<f32>, BackendError> {
         let h = self.cfg.hidden;
-        let last = {
-            let all = b.to_cpu_f32(&hidden)?;
-            all[(t - 1) * h..t * h].to_vec()
-        };
-        let vocab = self.cfg.vocab;
-        let mut logits = vec![0.0f32; vocab];
-        // строчными блоками, чтобы не держать [vocab,h] на устройстве дважды
-        let chunk = 4096usize;
-        let mut lh = vec![0.0f32; chunk * h];
-        for lo in (0..vocab).step_by(chunk) {
-            let hi = (lo + chunk).min(vocab);
-            let rows = hi - lo;
-            let raw = b.to_cpu_f32(&self.lm_head)?;
-            lh[..rows * h].copy_from_slice(&raw[lo * h..hi * h]);
-            for r in 0..rows {
-                let mut acc = 0.0f32;
-                for i in 0..h {
-                    acc += last[i] * lh[r * h + i];
-                }
-                logits[lo + r] = acc;
-            }
-        }
-        Ok(logits)
+        let last = b.row_view(hidden, t, h, t - 1)?;
+        let last2 = last.view(vec![1, h]);
+        let mut logits = b.zeros(vec![1, self.cfg.vocab])?;
+        gemm_nt(b, &last2, &self.lm_head, &mut logits)?;
+        b.to_cpu_f32(&logits)
     }
 
     /// Гипер-связь: mixed [t,h] и injection [t,hc].
@@ -659,33 +673,10 @@ impl DevModel {
         let e_count = w.gate.shape()[0];
         let inter = w.inter;
         let si = w.shared_inter;
-        // роутер: host (t×E мал)
+        // роутер: логиты на устройстве, разбор строк — на хосте
         let mut logits = b.zeros(vec![t, e_count])?;
         gemm_nt(b, x, &w.gate, &mut logits)?;
         let lv = b.to_cpu_f32(&logits)?;
-        // эксперты все: act_e = silu(gate)·up, out_e = down·act_e
-        let mut expert_out: Vec<Vec<f32>> = Vec::with_capacity(e_count);
-        let xv = b.to_cpu_f32(&x)?;
-        for (e, (gu, dn)) in w.gate_up.iter().zip(&w.down).enumerate() {
-            let _ = e;
-            let mut gu_t = b.zeros(vec![t, 2 * inter])?;
-            gemm_nt(b, x, gu, &mut gu_t)?;
-            let gv = b.to_cpu_f32(&gu_t)?;
-            let mut act = vec![0.0f32; t * inter];
-            for r in 0..t {
-                for j in 0..inter {
-                    let g = gv[r * 2 * inter + j];
-                    let u = gv[r * 2 * inter + inter + j];
-                    let sg = g / (1.0 + (-g).exp());
-                    act[r * inter + j] = sg * u;
-                }
-            }
-            let mut at = b.zeros(vec![t, inter])?;
-            at = b.from_cpu_f32(&act, vec![t, inter])?;
-            let mut oe = b.zeros(vec![t, h])?;
-            gemm_nt(b, &at, dn, &mut oe)?;
-            expert_out.push(b.to_cpu_f32(&oe)?);
-        }
         // shared-эксперт
         let mut sg_t = b.zeros(vec![t, si])?;
         gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
@@ -701,17 +692,16 @@ impl DevModel {
                 sact[r * si + j] = (g / (1.0 + (-g).exp())) * u;
             }
         }
-        let mut sat = b.zeros(vec![t, si])?;
-        sat = b.from_cpu_f32(&sact, vec![t, si])?;
+        let sat = b.from_cpu_f32(&sact, vec![t, si])?;
         let mut shared = b.zeros(vec![t, h])?;
         gemm_nt(b, &sat, &w.shared_down, &mut shared)?;
         let sv = b.to_cpu_f32(&shared)?;
-        // shared_expert_gate: скаляр на токен
         let mut gtw = b.zeros(vec![t, 1])?;
         gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
         let gw = b.to_cpu_f32(&gtw)?;
-        // комбинация на host (t×h мало)
-        let mut out = vec![0.0f32; t * h];
+
+        // роутинг: softmax по всем, top-k (ничьи — меньший индекс), ренорм
+        let mut routings: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(t);
         for r in 0..t {
             let mut probs = vec![0.0f32; e_count];
             let mut mx = f32::NEG_INFINITY;
@@ -730,18 +720,84 @@ impl DevModel {
             }
             let mut order: Vec<usize> = (0..e_count).collect();
             order.sort_by(|&a, &bb| probs[bb].total_cmp(&probs[a]).then(a.cmp(&bb)));
-            let sel = &order[..w.top_k];
+            let sel: Vec<usize> = order[..w.top_k].to_vec();
             let wsum: f32 = sel.iter().map(|&e| probs[e]).sum();
-            let gsc = 1.0 / (1.0 + (-gw[r]).exp());
-            for i in 0..h {
-                let mut acc = 0.0f32;
-                for &e in sel {
-                    acc += probs[e] / wsum * expert_out[e][r * h + i];
+            let ws: Vec<f32> = sel.iter().map(|&e| probs[e] / wsum).collect();
+            routings.push((sel, ws));
+        }
+
+        let mut out = vec![0.0f32; t * h];
+        match &w.experts {
+            DevExperts::F32 { gate_up, down } => {
+                // все эксперты сразу (малая фикстура)
+                let mut expert_out: Vec<Vec<f32>> = Vec::with_capacity(e_count);
+                for (gu, dn) in gate_up.iter().zip(down.iter()) {
+                    let mut gu_t = b.zeros(vec![t, 2 * inter])?;
+                    gemm_nt(b, x, gu, &mut gu_t)?;
+                    let gv = b.to_cpu_f32(&gu_t)?;
+                    let mut act = vec![0.0f32; t * inter];
+                    for r in 0..t {
+                        for j in 0..inter {
+                            let g = gv[r * 2 * inter + j];
+                            let u = gv[r * 2 * inter + inter + j];
+                            act[r * inter + j] = (g / (1.0 + (-g).exp())) * u;
+                        }
+                    }
+                    let at = b.from_cpu_f32(&act, vec![t, inter])?;
+                    let mut oe = b.zeros(vec![t, h])?;
+                    gemm_nt(b, &at, dn, &mut oe)?;
+                    expert_out.push(b.to_cpu_f32(&oe)?);
                 }
-                acc += gsc * sv[r * h + i];
-                out[r * h + i] = acc;
+                for r in 0..t {
+                    let (sel, ws) = &routings[r];
+                    let gsc = 1.0 / (1.0 + (-gw[r]).exp());
+                    for i in 0..h {
+                        let mut acc = 0.0f32;
+                        for (k, &e) in sel.iter().enumerate() {
+                            acc += ws[k] * expert_out[e][r * h + i];
+                        }
+                        out[r * h + i] = acc + gsc * sv[r * h + i];
+                    }
+                }
             }
-            let _ = &xv;
+            DevExperts::Nvfp4 {
+                gate,
+                up,
+                down,
+                gate_gs,
+                up_gs,
+                down_gs,
+            } => {
+                // реальные банки: поэкспертный GEMV через nvfp4-ядро
+                let one = b.from_cpu_f32(&[1.0f32], vec![1])?;
+                for r in 0..t {
+                    let (sel, ws) = &routings[r];
+                    let xr = b.row_view(x, t, h, r)?; // [1,1,h]
+                    let gsc = 1.0 / (1.0 + (-gw[r]).exp());
+                    let mut acc_row = vec![0.0f32; h];
+                    for (k, &e) in sel.iter().enumerate() {
+                        let ids = b.from_cpu_f32(&[e as f32], vec![1])?;
+                        let mut g = b.zeros(vec![inter])?;
+                        b.moe_experts_mv_nvfp4(&xr, gate, &ids, &one, gate_gs, &mut g, inter, 1)?;
+                        let mut u = b.zeros(vec![inter])?;
+                        b.moe_experts_mv_nvfp4(&xr, up, &ids, &one, up_gs, &mut u, inter, 1)?;
+                        let mut sg = b.zeros(vec![inter])?;
+                        b.silu(&g, &mut sg)?;
+                        let mut act = b.zeros(vec![inter])?;
+                        b.mul(&sg, &u, &mut act)?;
+                        let tw = b.from_cpu_f32(&[ws[k]], vec![1])?;
+                        let mut ye = b.zeros(vec![h])?;
+                        b.moe_experts_mv_nvfp4(&act, down, &ids, &tw, down_gs, &mut ye, h, 1)?;
+                        let yv = b.to_cpu_f32(&ye)?;
+                        for i in 0..h {
+                            acc_row[i] += yv[i];
+                        }
+                    }
+                    for i in 0..h {
+                        out[r * h + i] = acc_row[i] + gsc * sv[r * h + i];
+                    }
+                }
+            }
         }
         b.from_cpu_f32(&out, vec![t, h])
     }

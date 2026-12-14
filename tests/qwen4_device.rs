@@ -6,7 +6,9 @@ use rust_inference::Backend;
 use rust_inference::cuda::CudaBackend;
 use rust_inference::qwen4::Qwen4Config;
 use rust_inference::qwen4_attn::AttnWeights;
-use rust_inference::qwen4_device::{DevAttn, DevGdn, DevHc, DevLayer, DevModel, DevMoe, DevPle};
+use rust_inference::qwen4_device::{
+    DevAttn, DevExperts, DevGdn, DevHc, DevLayer, DevModel, DevMoe, DevPle, DevPleTable,
+};
 use rust_inference::qwen4_gdn::GateAct;
 use rust_inference::qwen4_gdn::GdnWeights;
 use rust_inference::qwen4_ops::{GatedResidualW, MoeWeights, PleWeights};
@@ -182,8 +184,7 @@ fn device_model_matches_reference() {
         }
         let moe = DevMoe {
             gate: up(&f32s(moe_j, "gate"), vec![n_exp, h]),
-            gate_up,
-            down,
+            experts: DevExperts::F32 { gate_up, down },
             shared_gate: up(&f32s(moe_j, "shared_gate_proj"), vec![shared, h]),
             shared_up: up(&f32s(moe_j, "shared_up_proj"), vec![shared, h]),
             shared_down: up(&f32s(moe_j, "shared_down_proj"), vec![h, shared]),
@@ -262,11 +263,11 @@ fn device_model_matches_reference() {
         final_hc: hc_dev(&m["final_hc"], false),
         layers,
         ngram: ng,
-        ple_table: {
+        ple_table: DevPleTable::F32({
             let rows = ple["table"].as_array().unwrap().len();
             let cols = ple_dim / ((ngram_size - 1) * hpn);
             up(&f32s(ple, "table"), vec![rows, cols])
-        },
+        }),
         lm_head: up(&f32s(m, "lm_head"), vec![vocab, h]),
     };
     let ids: Vec<u32> = m["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
@@ -326,7 +327,7 @@ fn device_blocks_vs_host() {
         layers: Vec::new(),
         ngram: Qwen4Ngram::new(3, 2, 999, vec![1, 2, 3], vec![0, 0, 0, 0], vec![10, 10, 10, 10], 32, 2, 16)
             .unwrap(),
-        ple_table: up(&vec![0.0f32; 8], vec![1, 8]),
+        ple_table: DevPleTable::F32(up(&vec![0.0f32; 8], vec![1, 8])),
         lm_head: up(&vec![0.0f32; h], vec![1, h]),
     };
 
@@ -467,8 +468,7 @@ fn device_blocks_vs_host() {
     }
     let devm = DevMoe {
         gate: up(&f32s(mj, "gate"), vec![4, h]),
-        gate_up,
-        down,
+        experts: DevExperts::F32 { gate_up, down },
         shared_gate: up(&f32s(mj, "shared_gate_proj"), vec![8, h]),
         shared_up: up(&f32s(mj, "shared_up_proj"), vec![8, h]),
         shared_down: up(&f32s(mj, "shared_down_proj"), vec![h, 8]),

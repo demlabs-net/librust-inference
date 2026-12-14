@@ -1,0 +1,558 @@
+//! Загрузка реальных весов Qwen4-35B-A3B из NINFER в device-модель (M2.6b).
+//!
+//! Раскладка по устройству:
+//! * плотные GEMM-веса (attention/GDN/PLE/HC/MoE-роутер/shared/lm_head) —
+//!   bf16 «как в чекпойнте», через `from_cpu_bf16` (kb-major под half-weight
+//!   gemm_nt): байт-в-байт значения чекпойнта, в 2 раза меньше полосы и VRAM,
+//!   чем f32-копия;
+//! * нормы/гейты/свёртки/`A_log` — f32 (опы их читают как f32);
+//! * эксперты — банки `nvfp4_rg16` [E·rows, cols] сырыми байтами конвертера +
+//!   per-expert `weight_scale_2` [E] (деквант в ядре);
+//! * PLE-таблица — FP8 E4M3 (128 шардов склеиваются в плоскую [rows, 128]),
+//!   плюс глобальный `weight_scale`;
+//! * `embed_tokens` — bf16→f32 (gather-ядро читает f32; таблица нужна один раз).
+
+use half::bf16;
+
+use crate::backend::{Backend, Tensor};
+use crate::dtype::WeightFormat;
+use crate::ninfer::Ninfer;
+use crate::qwen4::Qwen4Config;
+use crate::qwen4_device::{
+    DevAttn, DevExperts, DevGdn, DevHc, DevLayer, DevModel, DevMoe, DevPle, DevPleTable,
+};
+use crate::qwen4_ple::Qwen4Ngram;
+
+fn be(ctx: &str, e: impl std::fmt::Display) -> String {
+    format!("{ctx}: {e}")
+}
+
+fn shape_of(n: &Ninfer, name: &str) -> Result<(Vec<usize>, String), String> {
+    let o = n
+        .object_by_name(name)
+        .ok_or_else(|| format!("нет биндинга {name}"))?;
+    let shape: Vec<usize> = o.shape.iter().map(|&v| v as usize).collect();
+    Ok((shape, o.format.clone()))
+}
+
+/// Сырые байты плотного тензора (bf16/fp16/fp32/f8e4m3/i64).
+fn dense_bytes(n: &Ninfer, name: &str) -> Result<(Vec<usize>, String, Vec<u8>), String> {
+    let (shape, fmt) = shape_of(n, name)?;
+    let elem: usize = match fmt.as_str() {
+        "bf16" | "fp16" => 2,
+        "fp32" => 4,
+        "f8e4m3" => 1,
+        "i64" => 8,
+        other => return Err(format!("{name}: формат {other} не плотный")),
+    };
+    let bytes = n
+        .read_name_blocks(name, 1, elem as u64)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let want: usize = shape.iter().product::<usize>() * elem;
+    if bytes.len() != want {
+        return Err(format!("{name}: {} байт вместо {want}", bytes.len()));
+    }
+    Ok((shape, fmt, bytes))
+}
+
+fn to_bf16(fmt: &str, bytes: &[u8], name: &str) -> Result<Vec<bf16>, String> {
+    match fmt {
+        "bf16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+            .collect()),
+        "fp16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|b| {
+                bf16::from_f32(crate::ninfer_layout::f16_to_f32(u16::from_le_bytes([
+                    b[0], b[1],
+                ])))
+            })
+            .collect()),
+        "fp32" => Ok(bytes
+            .chunks_exact(4)
+            .map(|b| bf16::from_f32(f32::from_le_bytes(b.try_into().unwrap())))
+            .collect()),
+        other => Err(format!("{name}: формат {other} не переводится в bf16")),
+    }
+}
+
+fn to_f32(fmt: &str, bytes: &[u8], name: &str) -> Result<Vec<f32>, String> {
+    match fmt {
+        "bf16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+            .collect()),
+        "fp16" => Ok(bytes
+            .chunks_exact(2)
+            .map(|b| crate::ninfer_layout::f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .collect()),
+        "fp32" => Ok(bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()),
+        other => Err(format!("{name}: формат {other} не переводится в f32")),
+    }
+}
+
+/// bf16 GEMM-вес для `gemm_nt` (`from_cpu_bf16` сам кладёт kb-major).
+fn load_gemm_bf16(
+    b: &dyn Backend,
+    n: &Ninfer,
+    name: &str,
+    shape: Vec<usize>,
+) -> Result<Tensor, String> {
+    let (got, fmt, bytes) = dense_bytes(n, name)?;
+    if got != shape {
+        return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
+    }
+    let v = to_bf16(&fmt, &bytes, name)?;
+    b.from_cpu_bf16(&v, shape).map_err(|e| be(name, e))
+}
+
+/// f32-тензор (нормы, гейты, свёртки, `A_log`, `dt_bias`) с проверкой формы.
+fn load_f32(b: &dyn Backend, n: &Ninfer, name: &str, shape: Vec<usize>) -> Result<Tensor, String> {
+    let (got, fmt, bytes) = dense_bytes(n, name)?;
+    if got != shape {
+        return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
+    }
+    let v = to_f32(&fmt, &bytes, name)?;
+    b.from_cpu_f32(&v, shape).map_err(|e| be(name, e))
+}
+
+/// f32-тензор с переупаковкой формы (conv1d [C,1,K] → [C,K]).
+fn load_f32_reshaped(
+    b: &dyn Backend,
+    n: &Ninfer,
+    name: &str,
+    from_shape: Vec<usize>,
+    to_shape: Vec<usize>,
+) -> Result<Tensor, String> {
+    let (got, fmt, bytes) = dense_bytes(n, name)?;
+    if got != from_shape {
+        return Err(format!("{name}: форма {got:?} вместо {from_shape:?}"));
+    }
+    let v = to_f32(&fmt, &bytes, name)?;
+    b.from_cpu_f32(&v, to_shape).map_err(|e| be(name, e))
+}
+
+/// bf16-таблица, развёрнутая в f32 (embedding-ядро читает f32).
+fn load_bf16_as_f32(
+    b: &dyn Backend,
+    n: &Ninfer,
+    name: &str,
+    shape: Vec<usize>,
+) -> Result<Tensor, String> {
+    let (got, fmt, bytes) = dense_bytes(n, name)?;
+    if got != shape {
+        return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
+    }
+    let v = to_f32(&fmt, &bytes, name)?;
+    b.from_cpu_f32(&v, shape).map_err(|e| be(name, e))
+}
+
+/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E].
+fn load_bank(
+    b: &dyn Backend,
+    n: &Ninfer,
+    name: &str,
+    gs_name: &str,
+    e_count: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<(Tensor, Tensor), String> {
+    let (got, fmt) = shape_of(n, name)?;
+    let want = vec![e_count, rows, cols];
+    if got != want {
+        return Err(format!("{name}: форма {got:?} вместо {want:?}"));
+    }
+    if fmt != "nvfp4_rg16" {
+        return Err(format!("{name}: формат {fmt} вместо nvfp4_rg16"));
+    }
+    let rb = WeightFormat::Nvfp4Rg16.row_bytes(cols);
+    let total = e_count * rows * rb;
+    let bytes = n
+        .read_bytes(name, 0, total as u64)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let w = b
+        .from_quantized(&bytes, vec![e_count * rows, cols], WeightFormat::Nvfp4Rg16)
+        .map_err(|e| be(name, e))?;
+    let (gs_shape, gs_fmt, gs_bytes) = dense_bytes(n, gs_name)?;
+    if gs_shape != vec![e_count] || gs_fmt != "fp32" {
+        return Err(format!(
+            "{gs_name}: {gs_shape:?} {gs_fmt}, ждали [{e_count}] fp32"
+        ));
+    }
+    let gs: Vec<f32> = gs_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let gs_t = b.from_cpu_f32(&gs, vec![e_count]).map_err(|e| be(gs_name, e))?;
+    Ok((w, gs_t))
+}
+
+/// Склеить PLE-шарды FP8 в одну таблицу [rows, hd] + глобальный скейл.
+fn load_ple_table(
+    b: &dyn Backend,
+    n: &Ninfer,
+    base: &str,
+    ngram: &Qwen4Ngram,
+) -> Result<DevPleTable, String> {
+    let hd = ngram.head_dim;
+    let mut rows_per_shard = Vec::with_capacity(ngram.shards);
+    let mut total_rows = 0usize;
+    for s in 0..ngram.shards {
+        let name = format!("{base}.shard_{s}.weight");
+        let (shape, fmt) = shape_of(n, &name)?;
+        if fmt != "f8e4m3" {
+            return Err(format!("{name}: формат {fmt} вместо f8e4m3"));
+        }
+        if shape.len() != 2 || shape[1] != hd {
+            return Err(format!("{name}: форма {shape:?}, ждали [rows, {hd}]"));
+        }
+        rows_per_shard.push(shape[0] as u64);
+        total_rows += shape[0];
+    }
+    ngram.check_shards(&rows_per_shard)?;
+    if (total_rows as u64) < ngram.total_vocab {
+        return Err(format!(
+            "PLE-таблица {total_rows} строк < total_vocab {}",
+            ngram.total_vocab
+        ));
+    }
+    let mut table = vec![0u8; total_rows * hd];
+    let mut off = 0usize;
+    for s in 0..ngram.shards {
+        let name = format!("{base}.shard_{s}.weight");
+        let rows = rows_per_shard[s] as usize;
+        let len = rows * hd;
+        let bytes = n
+            .read_bytes(&name, 0, len as u64)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if bytes.len() != len {
+            return Err(format!("{name}: {} байт вместо {len}", bytes.len()));
+        }
+        table[off..off + len].copy_from_slice(&bytes);
+        off += len;
+    }
+    let tbl = b
+        .from_cpu_f8e4m3(&table, vec![total_rows, hd])
+        .map_err(|e| be("ple_table", e))?;
+    drop(table);
+    let scale_name = format!("{base}.weight_scale");
+    let (ss, sf, sb) = dense_bytes(n, &scale_name)?;
+    if ss != vec![1] || sf != "fp32" {
+        return Err(format!("{scale_name}: {ss:?} {sf}, ждали [1] fp32"));
+    }
+    let scale = f32::from_le_bytes(sb[0..4].try_into().unwrap());
+    Ok(DevPleTable::Fp8 { table: tbl, scale })
+}
+
+/// Загрузить всю модель Qwen4-35B-A3B из NINFER в device-структуры.
+/// Память: пик на хосте — одна PLE-таблица (мелкие тензоры — по одному).
+pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevModel, String> {
+    let h = cfg.hidden;
+    let hc = cfg.hc_count;
+    let width = hc * h;
+    let lr = cfg.hc_lowrank;
+    if cfg.idx_kv_heads != 1 {
+        return Err(format!(
+            "device-путь Qwen4: idx_kv_heads={} (ждём 1)",
+            cfg.idx_kv_heads
+        ));
+    }
+    let ngram = Qwen4Ngram::from_artifact(n, &cfg)?;
+
+    let embed = load_bf16_as_f32(
+        b,
+        n,
+        "model.language_model.embed_tokens.weight",
+        vec![cfg.vocab, h],
+    )?;
+    let lm_head = load_gemm_bf16(b, n, "lm_head.weight", vec![cfg.vocab, h])?;
+
+    let hc_load = |prefix: &str, with_inject: bool| -> Result<DevHc, String> {
+        let norm = load_f32(b, n, &format!("{prefix}.hc_norm.weight"), vec![width])?;
+        let down = load_gemm_bf16(
+            b,
+            n,
+            &format!("{prefix}.input_mix_weight_down.weight"),
+            vec![lr, width],
+        )?;
+        let up = load_gemm_bf16(
+            b,
+            n,
+            &format!("{prefix}.input_mix_weight_up.weight"),
+            vec![width, lr],
+        )?;
+        let inject = if with_inject {
+            Some(load_gemm_bf16(
+                b,
+                n,
+                &format!("{prefix}.block_inject_weight.weight"),
+                vec![hc, width],
+            )?)
+        } else {
+            None
+        };
+        Ok(DevHc {
+            norm,
+            down,
+            up,
+            inject,
+        })
+    };
+    let final_hc = hc_load("model.language_model.hyper_connection_mixer", false)?;
+
+    let mut layers = Vec::with_capacity(cfg.n_layers);
+    for i in 0..cfg.n_layers {
+        let ln = format!("model.language_model.layers.{i}.");
+        let attn_hc = hc_load(&format!("{ln}attn_hyper_connection"), true)?;
+        let mlp_hc = hc_load(&format!("{ln}mlp_hyper_connection"), true)?;
+
+        // ── MoE ──
+        let moe_base = format!("{ln}mlp");
+        let gate = load_gemm_bf16(
+            b,
+            n,
+            &format!("{moe_base}.gate.weight"),
+            vec![cfg.n_experts, h],
+        )?;
+        let shared_gate = load_gemm_bf16(
+            b,
+            n,
+            &format!("{moe_base}.shared_expert.gate_proj.weight"),
+            vec![cfg.shared_inter, h],
+        )?;
+        let shared_up = load_gemm_bf16(
+            b,
+            n,
+            &format!("{moe_base}.shared_expert.up_proj.weight"),
+            vec![cfg.shared_inter, h],
+        )?;
+        let shared_down = load_gemm_bf16(
+            b,
+            n,
+            &format!("{moe_base}.shared_expert.down_proj.weight"),
+            vec![h, cfg.shared_inter],
+        )?;
+        let shared_expert_gate = load_gemm_bf16(
+            b,
+            n,
+            &format!("{moe_base}.shared_expert_gate.weight"),
+            vec![1, h],
+        )?;
+        let (eg, egg) = load_bank(
+            b,
+            n,
+            &format!("{moe_base}.experts.gate_proj.weight"),
+            &format!("{moe_base}.experts.gate_proj.weight_scale_2"),
+            cfg.n_experts,
+            cfg.moe_inter,
+            h,
+        )?;
+        let (eu, eug) = load_bank(
+            b,
+            n,
+            &format!("{moe_base}.experts.up_proj.weight"),
+            &format!("{moe_base}.experts.up_proj.weight_scale_2"),
+            cfg.n_experts,
+            cfg.moe_inter,
+            h,
+        )?;
+        let (ed, edg) = load_bank(
+            b,
+            n,
+            &format!("{moe_base}.experts.down_proj.weight"),
+            &format!("{moe_base}.experts.down_proj.weight_scale_2"),
+            cfg.n_experts,
+            h,
+            cfg.moe_inter,
+        )?;
+        let moe = DevMoe {
+            gate,
+            experts: DevExperts::Nvfp4 {
+                gate: eg,
+                up: eu,
+                down: ed,
+                gate_gs: egg,
+                up_gs: eug,
+                down_gs: edg,
+            },
+            shared_gate,
+            shared_up,
+            shared_down,
+            shared_expert_gate,
+            top_k: cfg.top_k,
+            inter: cfg.moe_inter,
+            shared_inter: cfg.shared_inter,
+        };
+
+        // ── attention / GDN ──
+        let (gdn, attn) = if cfg.is_full_attention(i) {
+            let a = format!("{ln}self_attn.");
+            let nh = cfg.n_heads;
+            let hd = cfg.head_dim;
+            // q_proj: строки чекпойнта [head: q|gate] → [q_all | gate_all]
+            let (qs, qf, qb) = dense_bytes(n, &format!("{a}q_proj.weight"))?;
+            if qs != vec![nh * 2 * hd, h] {
+                return Err(format!("{a}q_proj.weight: форма {qs:?}"));
+            }
+            let qraw = to_bf16(&qf, &qb, "q_proj")?;
+            let mut qr = vec![bf16::default(); nh * 2 * hd * h];
+            for head in 0..nh {
+                for d in 0..hd {
+                    let sq = (head * 2 * hd + d) * h;
+                    let sg = (head * 2 * hd + hd + d) * h;
+                    let dq = (head * hd + d) * h;
+                    let dg = (nh * hd + head * hd + d) * h;
+                    qr[dq..dq + h].copy_from_slice(&qraw[sq..sq + h]);
+                    qr[dg..dg + h].copy_from_slice(&qraw[sg..sg + h]);
+                }
+            }
+            let q_proj = b
+                .from_cpu_bf16(&qr, vec![nh * 2 * hd, h])
+                .map_err(|e| be("q_proj", e))?;
+            let k_proj = load_gemm_bf16(
+                b,
+                n,
+                &format!("{a}k_proj.weight"),
+                vec![cfg.n_kv * hd, h],
+            )?;
+            let v_proj = load_gemm_bf16(
+                b,
+                n,
+                &format!("{a}v_proj.weight"),
+                vec![cfg.n_kv * hd, h],
+            )?;
+            let o_proj = load_gemm_bf16(
+                b,
+                n,
+                &format!("{a}o_proj.weight"),
+                vec![h, nh * hd],
+            )?;
+            let q_norm = load_f32(b, n, &format!("{a}q_norm.weight"), vec![hd])?;
+            let k_norm = load_f32(b, n, &format!("{a}k_norm.weight"), vec![hd])?;
+            let idx = format!("{a}indexer.");
+            let idx_qk = load_gemm_bf16(
+                b,
+                n,
+                &format!("{idx}index_qk_proj.weight"),
+                vec![(cfg.idx_n_heads + cfg.idx_kv_heads) * cfg.idx_head_dim, h],
+            )?;
+            let idx_q_ln = load_f32(b, n, &format!("{idx}q_layernorm.weight"), vec![cfg.idx_head_dim])?;
+            let idx_k_ln = load_f32(b, n, &format!("{idx}k_layernorm.weight"), vec![cfg.idx_head_dim])?;
+            (
+                None,
+                Some(DevAttn {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    q_norm,
+                    k_norm,
+                    idx_qk,
+                    idx_q_ln,
+                    idx_k_ln,
+                    n_heads: nh,
+                    n_kv: cfg.n_kv,
+                    hd,
+                    idx_heads: cfg.idx_n_heads,
+                    idx_dim: cfg.idx_head_dim,
+                    partial: cfg.partial_rotary,
+                    theta: cfg.rope_theta,
+                }),
+            )
+        } else {
+            let g = format!("{ln}linear_attn.");
+            let (kh, vh, kd, vd) = (cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim);
+            let conv_dim = kh * kd * 2 + vh * vd;
+            let qkv = load_gemm_bf16(b, n, &format!("{g}in_proj_qkv.weight"), vec![conv_dim, h])?;
+            let z = load_gemm_bf16(b, n, &format!("{g}in_proj_z.weight"), vec![vh * vd, h])?;
+            let bproj = load_gemm_bf16(b, n, &format!("{g}in_proj_b.weight"), vec![vh, h])?;
+            let aproj = load_gemm_bf16(b, n, &format!("{g}in_proj_a.weight"), vec![vh, h])?;
+            let conv = load_f32_reshaped(
+                b,
+                n,
+                &format!("{g}conv1d.weight"),
+                vec![conv_dim, 1, cfg.conv_k],
+                vec![conv_dim, cfg.conv_k],
+            )?;
+            let (_, afmt, abytes) = dense_bytes(n, &format!("{g}A_log"))?;
+            let a_log = to_f32(&afmt, &abytes, &format!("{g}A_log"))?;
+            let a_neg: Vec<f32> = a_log.iter().map(|v| -v.exp()).collect();
+            let a_neg = b
+                .from_cpu_f32(&a_neg, vec![vh])
+                .map_err(|e| be("A_log", e))?;
+            let dt_bias = load_f32(b, n, &format!("{g}dt_bias"), vec![vh])?;
+            let norm = load_f32(b, n, &format!("{g}norm.weight"), vec![vd])?;
+            let out_proj = load_gemm_bf16(b, n, &format!("{g}out_proj.weight"), vec![h, vh * vd])?;
+            (
+                Some(DevGdn {
+                    qkv,
+                    z,
+                    bproj,
+                    aproj,
+                    conv,
+                    a_neg,
+                    dt_bias,
+                    norm,
+                    out_proj,
+                    k_heads: kh,
+                    v_heads: vh,
+                    k_dim: kd,
+                    v_dim: vd,
+                    conv_k: cfg.conv_k,
+                    gate_sigmoid: cfg.output_gate_sigmoid,
+                }),
+                None,
+            )
+        };
+
+        // ── PLE (только на своём слое) ──
+        let ple = if i == cfg.ple_layer {
+            let pl = format!("{ln}ple.");
+            let pd = cfg.ple_dim;
+            Some(DevPle {
+                key_proj: load_gemm_bf16(b, n, &format!("{pl}key_proj.weight"), vec![width, pd])?,
+                value_proj: load_gemm_bf16(b, n, &format!("{pl}value_proj.weight"), vec![h, pd])?,
+                norm_key: load_f32(b, n, &format!("{pl}norm_key.weight"), vec![width])?,
+                norm_query: load_f32(b, n, &format!("{pl}norm_query.weight"), vec![width])?,
+                norm_conv: load_f32(b, n, &format!("{pl}norm_conv.weight"), vec![width])?,
+                conv: load_f32(
+                    b,
+                    n,
+                    &format!("{pl}conv1d.weight"),
+                    vec![width, 1, cfg.conv_k],
+                )?,
+            })
+        } else {
+            None
+        };
+
+        layers.push(DevLayer {
+            attn_hc,
+            mlp_hc,
+            gdn,
+            attn,
+            moe,
+            ple,
+        });
+    }
+
+    let ple_base = format!(
+        "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding",
+        cfg.ple_layer
+    );
+    let ple_table = load_ple_table(b, n, &ple_base, &ngram)?;
+
+    Ok(DevModel {
+        cfg,
+        embed,
+        final_hc,
+        layers,
+        ngram,
+        ple_table,
+        lm_head,
+    })
+}

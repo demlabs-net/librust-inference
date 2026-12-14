@@ -491,6 +491,8 @@ pub fn reference_gemv(mat: &Iq3sMatrix, x: &[f32]) -> Vec<f64> {
 /// `run` делает только `clSetKernelArg` + запуск + чтение результата.
 pub struct Iq3sGemv {
     kern: super::ClKernel,
+    /// программа живёт в кэше `Ocl::program_opts`; здесь только для порядка
+    #[allow(dead_code)]
     prog: super::ClProgram,
     gbuf: super::ClMem,
     wbuf: super::ClMem,
@@ -591,8 +593,7 @@ impl Iq3sGemv {
 impl Drop for Iq3sGemv {
     fn drop(&mut self) {
         unsafe {
-            (self.rel.0)(self.kern);
-            (self.rel.1)(self.prog);
+            // ядро и программу не освобождаем: оба в кэшах `Ocl`
             for b in [self.gbuf, self.wbuf, self.xbuf, self.ybuf] {
                 (self.rel.2)(b);
             }
@@ -672,6 +673,8 @@ impl ExpertsPlan {
 /// Fused MoE-GEMM: один запуск на срез строк `[row0, row0+n_rows)` всех групп.
 pub struct Iq3sExpertsGemm {
     kern: super::ClKernel,
+    /// программа живёт в кэше `Ocl::program_opts`
+    #[allow(dead_code)]
     prog: super::ClProgram,
     gbuf: super::ClMem,
     wbuf: super::ClMem,
@@ -795,8 +798,7 @@ impl Iq3sExpertsGemm {
 impl Drop for Iq3sExpertsGemm {
     fn drop(&mut self) {
         unsafe {
-            (self.rel.0)(self.kern);
-            (self.rel.1)(self.prog);
+            // ядро и программу не освобождаем: оба в кэшах `Ocl`
             for b in [
                 self.gbuf,
                 self.wbuf,

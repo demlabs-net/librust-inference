@@ -108,19 +108,24 @@ __kernel void situ(__global const float* GU, __global float* Y,
 }
 
 // QK-клип по головам: v = x·scale (по каналу), затем v · t/max(‖v‖, t).
+// 08.12: вход может быть ШИРЕ и со СДВИГОМ (слитные проекции q‖rel: X —
+// [T, h·d + h·nr], клип режет либо q-часть, либо rel-часть). Поэтому у ядра
+// отдельные xstride/xoff для входа и обычная раскладка выхода [T, heads·dim].
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 void clip_heads(__global const float* X, __global const float* S, __global float* Y,
-                const int heads, const int dim, const float t, const int has_scale)
+                const int heads, const int dim, const float t, const int has_scale,
+                const int xstride, const int xoff)
 {
     __local float red[NT];
     const int r = (int)get_group_id(0);
     const int hh = (int)get_group_id(1);
     const int lid = (int)get_local_id(0);
-    const size_t base = (size_t)r * (size_t)(heads * dim) + (size_t)hh * (size_t)dim;
+    const size_t ibase = (size_t)r * (size_t)xstride + (size_t)hh * (size_t)dim + (size_t)xoff;
+    const size_t obase = (size_t)r * (size_t)(heads * dim) + (size_t)hh * (size_t)dim;
     float s = 0.0f;
     for (int i = lid; i < dim; i += NT) {
         const float sc = has_scale ? S[hh * dim + i] : 1.0f;
-        const float v = X[base + i] * sc;
+        const float v = X[ibase + i] * sc;
         s += v * v;
     }
     red[lid] = s;
@@ -133,7 +138,7 @@ void clip_heads(__global const float* X, __global const float* S, __global float
     const float f = t / fmax(nrm, t);
     for (int i = lid; i < dim; i += NT) {
         const float sc = has_scale ? S[hh * dim + i] : 1.0f;
-        Y[base + i] = X[base + i] * sc * f;
+        Y[obase + i] = X[ibase + i] * sc * f;
     }
 }
 
@@ -249,6 +254,8 @@ pub fn situ(
 }
 
 /// QK-клип по головам; `scale = None` — без per-channel множителя.
+/// `xstride`/`xoff` — шаг строки и смещение столбца ВХОДА (слитные проекции).
+#[allow(clippy::too_many_arguments)]
 pub fn clip_heads(
     o: &Ocl,
     x: &[f32],
@@ -257,30 +264,35 @@ pub fn clip_heads(
     dim: usize,
     scale: Option<&[f32]>,
     t: f32,
+    xstride: usize,
+    xoff: usize,
 ) -> Result<Vec<f32>, String> {
-    assert_eq!(x.len(), rows * heads * dim);
+    assert_eq!(x.len(), rows * xstride);
     let prog = o.program(SRC)?;
     let kern = o.kernel(prog, "clip_heads")?;
     let xb = o.buffer(x, false)?;
     let dummy = vec![1.0f32; heads * dim];
     let sb = o.buffer(scale.unwrap_or(&dummy), false)?;
-    let yb = o.buffer_out::<f32>(x.len())?;
+    let yb = o.buffer_out::<f32>(rows * heads * dim)?;
     let (hh, d) = (heads as i32, dim as i32);
     let has = i32::from(scale.is_some());
+    let (xs, xo) = (xstride as i32, xoff as i32);
     let sz = std::mem::size_of::<super::ClMem>();
-    let args: [(usize, *const c_void); 6] = [
+    let args: [(usize, *const c_void); 8] = [
         (sz, &xb as *const _ as *const _),
         (sz, &sb as *const _ as *const _),
         (sz, &yb as *const _ as *const _),
         (std::mem::size_of::<i32>(), &hh as *const _ as *const _),
         (std::mem::size_of::<i32>(), &d as *const _ as *const _),
         (std::mem::size_of::<f32>(), &t as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xs as *const _ as *const _),
     ];
     let mut all = args.to_vec();
-    all.push((std::mem::size_of::<i32>(), &has as *const _ as *const _));
+    all.push((std::mem::size_of::<i32>(), &xo as *const _ as *const _));
     o.set_args(kern, &all)?;
     o.run2d(kern, rows * 64, heads, &[64, 1])?;
-    let mut y = vec![0f32; x.len()];
+    let mut y = vec![0f32; rows * heads * dim];
     o.read(yb, &mut y)?;
     o.finish()?;
     Ok(y)
@@ -445,6 +457,8 @@ pub fn situ_dev(
 }
 
 /// QK-клип голов по буферам (`has_scale = false` — без per-channel множителя).
+/// `xstride`/`xoff` — шаг строки и смещение столбца ВХОДА: позволяет резать
+/// клип из слитной проекции (q‖rel) без вид-тензоров.
 #[allow(clippy::too_many_arguments)]
 pub fn clip_heads_dev(
     o: &Ocl,
@@ -456,13 +470,16 @@ pub fn clip_heads_dev(
     dim: usize,
     t: f32,
     has_scale: bool,
+    xstride: usize,
+    xoff: usize,
 ) -> Result<(), String> {
     let prog = o.program(SRC)?;
     let kern = o.kernel(prog, "clip_heads")?;
     let (hh, d) = (heads as i32, dim as i32);
     let has = i32::from(has_scale);
+    let (xs, xo) = (xstride as i32, xoff as i32);
     let sz = std::mem::size_of::<super::ClMem>();
-    let args: [(usize, *const c_void); 7] = [
+    let args: [(usize, *const c_void); 9] = [
         (sz, &x.buf as *const _ as *const _),
         (sz, &scale.buf as *const _ as *const _),
         (sz, &y.buf as *const _ as *const _),
@@ -470,6 +487,8 @@ pub fn clip_heads_dev(
         (std::mem::size_of::<i32>(), &d as *const _ as *const _),
         (std::mem::size_of::<f32>(), &t as *const _ as *const _),
         (std::mem::size_of::<i32>(), &has as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xs as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xo as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     o.run2d(kern, rows * 64, heads, &[64, 1])
@@ -568,6 +587,8 @@ mod tests {
                 dim,
                 if use_scale { Some(&sc) } else { None },
                 22.63,
+                heads * dim,
+                0,
             )
             .expect("clip");
             let mut max = 0f32;
@@ -602,6 +623,38 @@ mod tests {
         }
         eprintln!("embedding max|Δ|={max:.3e}");
         assert_eq!(max, 0.0);
+    }
+
+    /// Смещение столбца: клип из ШИРОКОЙ матрицы окном [off, off+heads·dim)
+    /// обязан побитово совпасть с клипом отдельного среза.
+    #[test]
+    fn opencl_clip_heads_offset_matches_slice() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (rows, heads, dim) = (3usize, 4usize, 8usize);
+        // Слитная матрица: окно q в начале, окно rel — со сдвигом heads·dim.
+        let stride = 2 * heads * dim;
+        let xw = lcg(rows * stride, 0x0FF5);
+        let xoff = heads * dim;
+        let wide =
+            clip_heads(&o, &xw, rows, heads, dim, None, 22.63, stride, xoff).expect("offset clip");
+        let narrow: Vec<f32> = (0..rows)
+            .flat_map(|r| xw[r * stride + xoff..r * stride + xoff + heads * dim].to_vec())
+            .collect();
+        let want = clip_heads(&o, &narrow, rows, heads, dim, None, 22.63, heads * dim, 0)
+            .expect("plain clip");
+        let max = wide
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!("clip_heads offset: max|Δ|={max:.3e}");
+        assert_eq!(max, 0.0, "окно клипа расходится с отдельным срезом: {max}");
     }
 
     #[test]

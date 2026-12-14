@@ -122,6 +122,11 @@ required-features = ["metal"]
 metal = { version = "0.31", optional = true }
 objc = { version = "0.2", optional = true }
 
+# posix_fadvise для сброса page cache GGUF при загрузке шарда на телефоне
+# (кэш весов поверх GPU-буферов = reclaim-трэш; см. drop_page_cache_range).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 metal = "0.31"
 

@@ -25,8 +25,14 @@ pub struct DeviceWeights {
     pub out: Tensor,
     pub out_norm: Tensor,
     pub out_res_query: Tensor,
+    /// Слои шарда: `layers[phys - layer_base]`. Для полной модели base = 0.
     pub layers: Vec<DeviceLayer>,
+    /// Цикловые тензоры ядра: `loops[phys - loop_base]`.
     pub loops: Vec<DeviceLoop>,
+    /// Первый физический слой, лежащий в этом шарде (конвейер по узлам).
+    pub layer_base: usize,
+    /// Первый физический слой ядра, лежащий в этом шарде.
+    pub loop_base: usize,
 }
 
 pub struct DeviceLayer {
@@ -36,6 +42,10 @@ pub struct DeviceLayer {
     pub attn_output: Tensor,
     pub attn_gate: Tensor,
     pub attn_rel: Tensor,
+    /// Слитная проекция q‖rel: [h·d + h·nr, e] одним gemm-вызовом (важно для
+    /// Adreno, где запуск ядра ~5 мс). `Some` — слои с той же шириной строки,
+    /// разрезы — `inkling_clip_heads_off` (off = h·d для rel-части).
+    pub qrel: Option<Tensor>,
     pub attn_rel_bias: Tensor,
     pub q_clip: Tensor,
     pub rel_clip: Tensor,
@@ -64,6 +74,12 @@ pub struct DeviceLayer {
     pub gu_row_bytes: usize,
     pub dn_fmt: u32,
     pub dn_row_bytes: usize,
+    /// EP (expert parallelism): глобальный id первого ЛОКАЛЬНОГО эксперта и
+    /// их число. `n_local == expert_count` (по умолчанию) — узел держит все
+    /// эксперты слоя. Меньше — узел владеет только `[e_base, e_base+n_local)`,
+    /// остальные приходят партиалами от участников EP-группы.
+    pub e_base: usize,
+    pub n_local: usize,
 }
 
 pub struct DeviceLoop {
@@ -81,7 +97,8 @@ pub struct DeviceState {
     /// Слот → четыре conv-состояния (k_conv, v_conv, attn_post, ffn_post).
     conv: Vec<[Tensor; 4]>,
     /// per-чанк: стек block-start'ов (слой, `[T, E]`), порядок вставки.
-    blocks: Vec<(usize, Tensor)>,
+    /// Публично только для чтения — конвейер переносит его между узлами.
+    pub blocks: Vec<(usize, Tensor)>,
     /// банк прохода: состояния блоков и финальный выход.
     bank_prev: Option<(Vec<Tensor>, Tensor)>,
 }
@@ -100,13 +117,18 @@ impl DeviceState {
         let mut kv = Vec::with_capacity(n_visits);
         let mut conv = Vec::with_capacity(n_visits);
         for _ in 0..n_visits {
-            // kv_update ждёт (B, cap, D) — держим [1, cap, g]
-            kv.push((b.zeros(vec![1, cap, g])?, b.zeros(vec![1, cap, g])?));
+            // kv_update ждёт (B, cap, D) — держим [1, cap, g]. Эти буферы
+            // читаются ДО полной записи (KV-строки, состояние свёртки), поэтому
+            // именно здесь нужны честные нули.
+            kv.push((
+                b.zeros_clean(vec![1, cap, g])?,
+                b.zeros_clean(vec![1, cap, g])?,
+            ));
             conv.push([
-                b.zeros(vec![g, k1])?,
-                b.zeros(vec![g, k1])?,
-                b.zeros(vec![e, k1])?,
-                b.zeros(vec![e, k1])?,
+                b.zeros_clean(vec![g, k1])?,
+                b.zeros_clean(vec![g, k1])?,
+                b.zeros_clean(vec![e, k1])?,
+                b.zeros_clean(vec![e, k1])?,
             ]);
         }
         let _ = hkv;
@@ -168,6 +190,27 @@ pub mod prof {
     }
 }
 
+/// Журнал выбора экспертов для статистики роутера (`INKLING_EXPERT_LOG=<путь>`):
+/// одна строка на визит — слой, t, k и id экспертов роутера. Только для
+/// замеров (перекос, ко-активация, промахи тира): добавляет чтение ids на
+/// хост в каждом визите, на скорость не ориентирован.
+fn expert_log() -> Option<std::sync::MutexGuard<'static, std::fs::File>> {
+    static CELL: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        std::env::var_os("INKLING_EXPERT_LOG").and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+                .map(std::sync::Mutex::new)
+        })
+    })
+    .as_ref()
+    .and_then(|m| m.lock().ok())
+}
+
 pub struct InklingDevice<'a> {
     pub b: &'a dyn Backend,
     pub cfg: InklingConfig,
@@ -176,6 +219,34 @@ pub struct InklingDevice<'a> {
     /// требует тензор веса.
     ones: Tensor,
     passes: u32,
+    /// Границы шарда по физическим слоям `[lo, hi)`: узел конвейера считает
+    /// только свои посещения и передаёт скрытое состояние дальше.
+    pub lo: usize,
+    pub hi: usize,
+    /// EP-группа: если задана, MoE считает свой диапазон экспертов локально,
+    /// а вклады соседей забирает через этот интерфейс (реализация — сервер).
+    ep: Option<std::sync::Arc<dyn EpClient>>,
+}
+
+/// Вклады соседей по EP-группе для одного MoE-вызова.
+///
+/// Контракт: `ids`/`wts` — ГЛОБАЛЬНЫЕ (от роутера владельца визита), вход
+/// `m_in [t, e]`. Реализация обязана вернуть либо `None` (соседей нет),
+/// либо `dn_batch [t·k, e]` — строки чужих экспертов нулевые, своих —
+/// посчитаны. Суммирование по возрастанию `e_base` даёт полный MoE
+/// (гейт `ep_partials_sum_to_full`).
+pub trait EpClient: Send + Sync {
+    fn partials(
+        &self,
+        layer: usize,
+        ids: &[u32],
+        wts: &[f32],
+        t: usize,
+        k: usize,
+        e: usize,
+        f: usize,
+        m_in: &Tensor,
+    ) -> Result<Option<Tensor>, BackendError>;
 }
 
 /// Маркер стадии: при выключенном `INKLING_PROF` — один атомарный флаг.
@@ -199,13 +270,45 @@ impl<'a> InklingDevice<'a> {
         let d = cfg.key_length as usize;
         let ones = b.from_cpu_f32(&vec![1.0f32; d], vec![d])?;
         let passes = cfg.loop_count;
+        let lo = 0usize;
+        let hi = cfg.block_count as usize;
         Ok(Self {
             b,
             cfg,
             w,
             ones,
             passes,
+            lo,
+            hi,
+            ep: None,
         })
+    }
+
+    /// Включить EP-группу: вклады соседей по экспертам забирает `ep`.
+    /// Свои эксперты слоя уже ограничены `INKLING_EXPERT_RANGE` при загрузке.
+    pub fn set_ep(&mut self, ep: Option<std::sync::Arc<dyn EpClient>>) {
+        self.ep = ep;
+    }
+
+    /// Шард конвейера: модель содержит только слои `[lo, hi)` (см.
+    /// `load_device_range`). Полная модель — частный случай `[0, block_count)`.
+    pub fn shard(
+        b: &'a dyn Backend,
+        cfg: InklingConfig,
+        w: DeviceWeights,
+        lo: usize,
+        hi: usize,
+    ) -> Result<Self, BackendError> {
+        if w.layer_base != lo {
+            return Err(BackendError::Shape(format!(
+                "InklingDevice::shard: веса с base {}, а диапазон с {lo}",
+                w.layer_base
+            )));
+        }
+        let mut m = Self::new(b, cfg, w)?;
+        m.lo = lo;
+        m.hi = hi;
+        Ok(m)
     }
 
     pub fn set_passes(&mut self, passes: u32) {
@@ -214,6 +317,103 @@ impl<'a> InklingDevice<'a> {
 
     pub fn n_visits(&self) -> u32 {
         self.cfg.block_count + self.passes.saturating_sub(1) * self.cfg.loop_len()
+    }
+
+    /// Голова модели: depth-mix стека → out_norm → lm_head. Вызывается на
+    /// ПОСЛЕДНЕМ шарде конвейера (или на полной модели).
+    pub fn head(&self, st: &DeviceState, y: &Tensor, t: usize) -> Result<Tensor, BackendError> {
+        let b = self.b;
+        let e = self.cfg.embedding_length as usize;
+        let nrm = self.stack_blocks(st, y, t, e)?;
+        let q = &self.w.out_res_query;
+        let nq = q.numel() / e;
+        let mixed = self.take_mixed(&nrm, q, nq, e)?;
+        let normed = b.zeros(vec![t, e])?;
+        b.rmsnorm(&mixed, &self.w.out_norm, &normed, self.cfg.rms_eps)?;
+        let vocab = self.w.out.shape()[0];
+        let logits = b.zeros(vec![t, vocab])?;
+        b.gemm_nt(&normed, &self.w.out, &logits)?;
+        // Тот же хвост, что у полной модели: softcap + обрезка словаря.
+        self.finish_logits(logits, t, vocab)
+    }
+
+    /// Считает ТОЛЬКО свои слои `[lo, hi)` конвейера: вход — скрытое состояние
+    /// от предыдущего узла (или эмбеддинги на первом), выход — состояние для
+    /// следующего узла. Без lm_head (его делает последний узел через `head`).
+    ///
+    /// `carry_in` — входы block-start слоёв от предыдущих узлов (банк depth-mix
+    /// стека): на границе шарда следующий узел обязан знать ВСЕ предыдущие
+    /// block-start входы, иначе его depth-mix увидит неполный стек. На декоде
+    /// это ~9 КБ на вектор — по NCM незаметно.
+    ///
+    /// Проходы 2–3 требуют банка состояний всех core-блоков, то есть обмена
+    /// между узлами; пока шард работает в режиме одного прохода.
+    pub fn forward_segment(
+        &self,
+        st: &mut DeviceState,
+        x: &Tensor,
+        pos0: usize,
+        t: usize,
+        carry_in: &[(usize, Tensor)],
+    ) -> Result<Tensor, BackendError> {
+        if self.passes > 1
+            && self.lo < self.cfg.loop_end as usize
+            && self.hi > self.cfg.loop_start as usize
+        {
+            return Err(BackendError::UnsupportedFormat(
+                "шард конвейера: режимы 2–3 проходов требуют банка состояний между узлами \
+                 (пока поддерживается 1 проход)"
+                    .into(),
+            ));
+        }
+        let start = self.cfg.loop_start as usize;
+        let end = self.cfg.loop_end as usize;
+        st.pos = pos0;
+        // ВАЖНО: st.blocks наполняет сам `visit` (входы block-start слоёв,
+        // `stack_push_dev`) — здесь ничего пушить нельзя, иначе стек depth-mix
+        // задвоится и выход разойдётся с полной моделью.
+        st.blocks.clear();
+        // банк от предыдущих узлов: только их block-start входы
+        for (layer, x) in carry_in {
+            stack_push_dev(&mut st.blocks, *layer, x.clone());
+        }
+        st.bank_prev = None;
+        // Дамп посещений сегмента (бисект кросс-драйверных расхождений):
+        // тот же формат, что у forward_chunk — по одному e-вектору последней
+        // позиции на посещение, файл перезаписывается каждым forward.
+        let dump_path = std::env::var("INKLING_VISIT_DUMP").ok();
+        let mut trace: Vec<f32> = Vec::new();
+        let e_seg = self.cfg.embedding_length as usize;
+        let rec = |x: &Tensor, tr: &mut Vec<f32>| -> Result<(), BackendError> {
+            if dump_path.is_some() {
+                let v = self.b.to_cpu_f32(x)?;
+                tr.extend_from_slice(&v[(t - 1) * e_seg..t * e_seg]);
+            }
+            Ok(())
+        };
+        let mut cur = x.clone();
+        for il in self.lo..self.hi.min(start) {
+            cur = self.visit(st, il, il, 0, &cur, t, pos0, None)?;
+            rec(&cur, &mut trace)?;
+        }
+        if self.lo < end && self.hi > start {
+            for ip in self.lo.max(start)..self.hi.min(end) {
+                cur = self.visit(st, ip, ip, 0, &cur, t, pos0, None)?;
+                rec(&cur, &mut trace)?;
+            }
+        }
+        for il in self.lo.max(end)..self.hi {
+            cur = self.visit(st, il, il, 0, &cur, t, pos0, None)?;
+            rec(&cur, &mut trace)?;
+        }
+        if let Some(p) = &dump_path {
+            let mut bytes = Vec::with_capacity(trace.len() * 4);
+            for v in &trace {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let _ = std::fs::write(p, &bytes);
+        }
+        Ok(cur)
     }
 
     /// Один чанк токенов: логиты `[T, vocab]` (f32, на устройстве).
@@ -237,7 +437,9 @@ impl<'a> InklingDevice<'a> {
 
         // ── эмбеддинги + emb-норма ──
         let y = b.zeros(vec![t, e])?;
-        b.embedding(tokens, &self.w.embed, &y)?;
+        // embedding_quant: упакованная IQ3_S-таблица деквантуется построчно
+        // на устройстве (f32-таблица на OpenCL — 1,85 ГБ, неподъёмно для S21).
+        b.embedding_quant(tokens, &self.w.embed, &y)?;
         let x0 = b.zeros(vec![t, e])?;
         b.rmsnorm(&y, &self.w.embed_norm, &x0, cfg.rms_eps)?;
 
@@ -316,24 +518,40 @@ impl<'a> InklingDevice<'a> {
         // Softcap логитов (s·tanh(l/s)) и обрезка до неполного словаря —
         // ровно как host-оракул. Softcap пока на хосте: T·vocab чисел на
         // чанк, это не горячий путь (на декоде T=1).
-        let unpadded = cfg.vocab_size_unpadded as usize;
-        if cfg.final_logit_softcapping > 0.0 || unpadded != vocab {
-            let lv = b.to_cpu_f32(&logits)?;
-            let mut out = Vec::with_capacity(t * unpadded);
-            for j in 0..t {
-                let row = &lv[j * vocab..(j + 1) * vocab];
-                let mut r: Vec<f32> = row[..unpadded].to_vec();
-                if cfg.final_logit_softcapping > 0.0 {
-                    let sc = cfg.final_logit_softcapping;
-                    for v in r.iter_mut() {
-                        *v = sc * (*v / sc).tanh();
-                    }
-                }
-                out.extend_from_slice(&r);
-            }
-            return b.from_cpu_f32(&out, vec![t, unpadded]);
-        }
+        let logits = self.finish_logits(logits, t, vocab)?;
         Ok(logits)
+    }
+
+    /// Хвост логитов: softcap + обрезка до неполного словаря. ОДНА
+    /// реализация для полной модели (`forward_chunk`) и `head()` шарда:
+    /// шард-копия без этих шагов давала на последнем узле цепочки логиты,
+    /// отличные от полной модели (в т.ч. padded-строки словаря могли выиграть
+    /// argmax) — шов цепочки расходился с оракулом.
+    fn finish_logits(
+        &self,
+        logits: Tensor,
+        t: usize,
+        vocab: usize,
+    ) -> Result<Tensor, BackendError> {
+        let b = self.b;
+        let unpadded = self.cfg.vocab_size_unpadded as usize;
+        if self.cfg.final_logit_softcapping <= 0.0 && unpadded == vocab {
+            return Ok(logits);
+        }
+        let lv = b.to_cpu_f32(&logits)?;
+        let mut out = Vec::with_capacity(t * unpadded);
+        for j in 0..t {
+            let row = &lv[j * vocab..(j + 1) * vocab];
+            let mut r: Vec<f32> = row[..unpadded].to_vec();
+            if self.cfg.final_logit_softcapping > 0.0 {
+                let sc = self.cfg.final_logit_softcapping;
+                for v in r.iter_mut() {
+                    *v = sc * (*v / sc).tanh();
+                }
+            }
+            out.extend_from_slice(&r);
+        }
+        b.from_cpu_f32(&out, vec![t, unpadded])
     }
 
     /// Стек блоков + текущее состояние → `[ns, T, E]` (newest first), как в
@@ -392,9 +610,10 @@ impl<'a> InklingDevice<'a> {
         self.visit(st, phys, slot, pas, x, t, pos0, msg)
     }
 
-    /// Одно посещение слоя (аналог `InklingModel::visit`).
+    /// Одно посещение слоя (аналог `InklingModel::visit`). Публичный: это
+    /// единица работы узла конвейера (host-оркестратор гоняет visit'ы сам).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn visit(
+    pub fn visit(
         &self,
         st: &mut DeviceState,
         phys: usize,
@@ -418,7 +637,7 @@ impl<'a> InklingDevice<'a> {
         let s_exp = cfg.expert_count as usize;
         let k_used = cfg.expert_used_count as usize;
         let swa = cfg.is_swa(phys as u32);
-        let lw = &self.w.layers[phys];
+        let lw = &self.w.layers[phys - self.w.layer_base];
 
         let mut stage_t = std::time::Instant::now();
         #[cfg(test)]
@@ -455,7 +674,7 @@ impl<'a> InklingDevice<'a> {
             iv = x.clone();
         }
         if let (Some((states, out)), true) = (&msg, pas > 0) {
-            let lw_loop = &self.w.loops[phys - cfg.loop_start as usize];
+            let lw_loop = &self.w.loops[phys - self.w.loop_base];
             let m = self.messages(lw_loop, states, out, e, t)?;
             iq = b.inkling_control(
                 &iq,
@@ -498,17 +717,36 @@ impl<'a> InklingDevice<'a> {
         }
         stage!(b, stage_t, "1_mix+norm");
         // ── проекции ──
-        let qp = b.zeros(vec![t, h * d])?;
-        b.gemm_nt(&iq, &lw.attn_q, &qp)?;
+        // 08.12: q‖rel — ОДНИМ gemm (у Adreno запуск ядра ~5 мс). Слитная
+        // матрица есть только на квантованных весах с равной шириной строки;
+        // иначе — прежние два вызова.
+        let (mut q, mut r) = if let Some(qrel) = lw.qrel.as_ref() {
+            let both = b.zeros(vec![t, h * d + h * nr])?;
+            b.gemm_nt(&iq, qrel, &both)?;
+            let q = b.inkling_clip_heads_off(&both, Some(&lw.q_clip), h, d, cfg.qk_clip, 0)?;
+            let r = b.inkling_clip_heads_off(
+                &both,
+                Some(&lw.rel_clip),
+                h,
+                nr,
+                cfg.relative_clip,
+                h * d,
+            )?;
+            (q, r)
+        } else {
+            let qp = b.zeros(vec![t, h * d])?;
+            b.gemm_nt(&iq, &lw.attn_q, &qp)?;
+            let rp = b.zeros(vec![t, h * nr])?;
+            b.gemm_nt(&iq, &lw.attn_rel, &rp)?;
+            (
+                b.inkling_clip_heads(&qp, Some(&lw.q_clip), h, d, cfg.qk_clip)?,
+                b.inkling_clip_heads(&rp, Some(&lw.rel_clip), h, nr, cfg.relative_clip)?,
+            )
+        };
         let kp = b.zeros(vec![t, g])?;
         b.gemm_nt(&ik, &lw.attn_k, &kp)?;
         let vp = b.zeros(vec![t, g])?;
         b.gemm_nt(&iv, &lw.attn_v, &vp)?;
-        let rp = b.zeros(vec![t, h * nr])?;
-        b.gemm_nt(&iq, &lw.attn_rel, &rp)?;
-
-        let mut q = b.inkling_clip_heads(&qp, Some(&lw.q_clip), h, d, cfg.qk_clip)?;
-        let mut r = b.inkling_clip_heads(&rp, Some(&lw.rel_clip), h, nr, cfg.relative_clip)?;
 
         // ── conv K/V (с динамическими кранами на full-слоях) ──
         let (kdyn, vdyn) = if swa {
@@ -550,8 +788,8 @@ impl<'a> InklingDevice<'a> {
             let (kck, vck) = &st.kv[slot];
             let ksrc = k.view(vec![1, t, g]);
             let vsrc = v.view(vec![1, t, g]);
-            b.kv_update(kck, &ksrc, pos0)?;
-            b.kv_update(vck, &vsrc, pos0)?;
+            // Один запуск на пару K/V (у Adreno запуск ядра дорогой).
+            b.kv_update2(kck, vck, &ksrc, &vsrc, pos0)?;
         }
         let (kck, vck) = &st.kv[slot];
 
@@ -587,7 +825,9 @@ impl<'a> InklingDevice<'a> {
             eprintln!(
                 "D{phys}: |iq|={:.8} |qp|={:.6} |q|={:.8} |r|={:.6} |k|={:.6} |v|={:.6} |o|={:.6} |sink|={:.6} |tab|={:.6}",
                 n(&iq),
-                n(&qp),
+                // qp/rp больше не отдельные тензоры при слитной q‖rel —
+                // в отладочной трассе печатаем клипнутые q/r.
+                n(&q),
                 n(&q),
                 n(&r),
                 n(&k),
@@ -601,10 +841,8 @@ impl<'a> InklingDevice<'a> {
         // ── выходной гейт + post-conv ──
         let gate = b.zeros(vec![t, h * d])?;
         b.gemm_nt(&iq, &lw.attn_gate, &gate)?;
-        let sig = b.zeros(vec![t, h * d])?;
-        b.sigmoid(&gate, &sig)?;
         let og = b.zeros(vec![t, h * d])?;
-        b.mul(&o, &sig, &og)?;
+        b.sigmoid_mul(&o, &gate, &og)?;
         let wo = b.zeros(vec![t, e])?;
         b.gemm_nt(&og, &lw.attn_output, &wo)?;
         let (a, astate) = b.inkling_conv(&wo, &lw.attn_post_conv, None, &st.conv[slot][2])?;
@@ -644,7 +882,7 @@ impl<'a> InklingDevice<'a> {
             .b
             .inkling_mix(&states, &mq.view(vec![nq, e]), Some(0))?;
         if let (Some((bstates, out)), true) = (&msg, pas > 0) {
-            let lw_loop = &self.w.loops[phys - cfg.loop_start as usize];
+            let lw_loop = &self.w.loops[phys - self.w.loop_base];
             let msgs = self.messages(lw_loop, bstates, out, e, t)?;
             m_in = b.inkling_control(
                 &m_in,
@@ -656,7 +894,7 @@ impl<'a> InklingDevice<'a> {
         }
         m_in = self.rms(&m_in, &lw.ffn_norm, t, e)?;
         stage!(b, stage_t, "5_ffn_in");
-        let f_moe = self.moe(lw, &m_in, s_exp, k_used, f, e, t)?;
+        let f_moe = self.moe(lw, &m_in, s_exp, k_used, f, e, t, phys)?;
         stage!(b, stage_t, "6_moe");
         #[cfg(test)]
         if std::env::var("INKLING_TRACE2").is_ok() {
@@ -737,24 +975,77 @@ impl<'a> InklingDevice<'a> {
         f: usize,
         e: usize,
         t: usize,
+        layer: usize,
     ) -> Result<Tensor, BackendError> {
         let b = self.b;
         let cfg = &self.cfg;
+        // EP: узел владеет только частью экспертов. Роутер по-прежнему видит
+        // все s_exp (gate_inp полный), свои пары считаем локально, вклады
+        // соседей (их диапазоны e_base) забираем через EpClient. Без клиента
+        // — честный отказ: молча недосчитанный MoE хуже любого падения.
+        if lw.n_local != s_exp {
+            let Some(ep) = &self.ep else {
+                return Err(BackendError::UnsupportedFormat(format!(
+                    "EP: локальные эксперты [{},{}) из {s_exp}, а EP-клиент не \
+                     подключён — либо полный диапазон, либо INFER_EP_PEER у соседей",
+                    lw.e_base,
+                    lw.e_base + lw.n_local
+                )));
+            };
+            // 1) Роутер на хост: id нужны соседям.
+            let (ids, wts) = self.moe_route(lw, m_in, s_exp, k_used, f, t)?;
+            // 2) Свой вклад.
+            let (mut sum, _mask) = moe_partial_impl(
+                b,
+                &lw.gate_up_exps,
+                &lw.down_exps,
+                (lw.e_base, lw.e_base + lw.n_local),
+                lw.gu_fmt,
+                lw.gu_row_bytes,
+                lw.dn_fmt,
+                lw.dn_row_bytes,
+                cfg.situ_beta,
+                cfg.situ_linear_beta,
+                m_in,
+                &ids,
+                &wts,
+                k_used,
+                f,
+                e,
+                t,
+            )?;
+            // 3) Вклады соседей: детерминированный порядок суммирования —
+            // их диапазоны идут по возрастанию e_base (контракт EpClient).
+            if let Some(remote) = ep.partials(layer, &ids, &wts, t, k_used, e, f, m_in)? {
+                let y = b.zeros(vec![t * k_used, e])?;
+                b.add(&sum, &remote, &y)?;
+                sum = y;
+            }
+            // 4) Взвешенная сумма слотов — как в обычном пути.
+            let w_dev = b.from_cpu_f32(&wts, vec![t * k_used])?;
+            return b.inkling_moe_acc(&sum, &w_dev, t, k_used, e);
+        }
         // логиты роутера [T, S]
         let logits = b.zeros(vec![t, s_exp])?;
         b.gemm_nt(m_in, &lw.gate_inp, &logits)?;
         let ids = b.zeros(vec![t, k_used])?;
         let wts = b.zeros(vec![t, k_used])?;
-        let dev_route = b
-            .inkling_route(
-                &logits,
-                lw.exp_probs_bias.as_ref(),
-                &ids,
-                &wts,
-                k_used,
-                cfg.expert_weights_scale,
-            )
-            .is_ok();
+        // Хост-роутер разрешён ТОЛЬКО бэкенду без устройства-роутера
+        // (CPU-эталон отвечает UnsupportedFormat). Отказ ядра на GPU-бэкенде —
+        // это отказ: тихо уйти считать на CPU нельзя (политика «без
+        // CPU-фолбэков»). Раньше любая ошибка `.is_ok()` включала хост-путь.
+        let dev_route = match b.inkling_route(
+            &logits,
+            lw.exp_probs_bias.as_ref(),
+            &ids,
+            &wts,
+            k_used,
+            cfg.expert_weights_scale,
+        ) {
+            Ok(()) => true,
+            Err(BackendError::UnsupportedFormat(_)) => false,
+            Err(e) => return Err(e),
+        };
         // Host-фолбэк (бэкенд без роутера на устройстве, напр. CPU-эталон):
         // явный. При работающем роутере на устройстве ids/weights остаются в
         // VRAM — раньше они всё равно копировались на хост и обратно, что давало
@@ -814,13 +1105,24 @@ impl<'a> InklingDevice<'a> {
         };
         let ids_flat = ids_dev.view(vec![n_pairs]);
         let w_flat = wts_dev.view(vec![n_pairs]);
+        if let Some(mut f) = expert_log() {
+            use std::io::Write as _;
+            let v = b.to_cpu_f32(&ids_flat)?;
+            let _ = writeln!(
+                f,
+                "V {layer} {t} {k_used} {}",
+                v.iter()
+                    .map(|x| (*x as i32).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
         let mut moe_t = std::time::Instant::now();
         if prof::enabled() {
             b.synchronize()?;
             moe_t = std::time::Instant::now();
         }
         stage!(b, moe_t, "6a_router");
-        // gate/up: строка активации общая на токен (per_slot = false)
         // gate/up: строка активации общая на токен (per_slot = false);
         // fmt=0 (f32) батчевое ядро тоже умеет — фолбэков нет.
         let gu_batch = b.inkling_experts_mv_q(
@@ -855,6 +1157,322 @@ impl<'a> InklingDevice<'a> {
         let _ = moe_t;
         Ok(out)
     }
+
+    /// Маршрутизация MoE на ХОСТ: глобальные id топ-k и веса слотов.
+    /// Нужна EP-оркестрации (id уходят соседям группы) и отладке; в обычном
+    /// пути роутер остаётся на устройстве (два readback'а на визит дорого).
+    pub fn moe_route(
+        &self,
+        lw: &DeviceLayer,
+        m_in: &Tensor,
+        s_exp: usize,
+        k_used: usize,
+        f: usize,
+        t: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
+        let b = self.b;
+        let cfg = &self.cfg;
+        let logits = b.zeros(vec![t, s_exp])?;
+        b.gemm_nt(m_in, &lw.gate_inp, &logits)?;
+        let lv = b.to_cpu_f32(&logits)?;
+        let bv = match lw.exp_probs_bias.as_ref() {
+            Some(bb) => Some(b.to_cpu_f32(bb)?),
+            None => None,
+        };
+        let mc = crate::moe::MoeConfig {
+            n_expert: s_exp,
+            n_expert_used: k_used,
+            ffn_dim: f,
+            gating: crate::moe::Gating::Sigmoid,
+            norm_topk_prob: false,
+            expert_weights_scale: cfg.expert_weights_scale,
+            n_expert_groups: 0,
+            n_group_used: 0,
+            n_expert_shared: 0,
+            shared_ffn: 0,
+        };
+        let mut ids = Vec::with_capacity(t * k_used);
+        let mut wts = Vec::with_capacity(t * k_used);
+        let mut eids = Vec::with_capacity(k_used);
+        let mut ews = Vec::with_capacity(k_used);
+        for j in 0..t {
+            mc.route_row_with_bias(
+                &lv[j * s_exp..(j + 1) * s_exp],
+                bv.as_ref().map(|v| &v[..]),
+                &mut eids,
+                &mut ews,
+            );
+            ids.extend(eids.iter().copied());
+            wts.extend(ews.iter().copied());
+        }
+        Ok((ids, wts))
+    }
+
+    /// Применить MoE по ГОТОВЫМ (глобальным) id/весам — локальные эксперты
+    /// слоя. Владелец визита складывает результат с партиалами соседей.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_apply(
+        &self,
+        lw: &DeviceLayer,
+        m_in: &Tensor,
+        ids: &[u32],
+        wts: &[f32],
+        k_used: usize,
+        f: usize,
+        e: usize,
+        t: usize,
+    ) -> Result<Tensor, BackendError> {
+        let b = self.b;
+        let n_pairs = t * k_used;
+        if ids.len() != n_pairs || wts.len() != n_pairs {
+            return Err(BackendError::Shape(format!(
+                "moe_apply: ids {} / wts {} при t·k = {n_pairs}",
+                ids.len(),
+                wts.len()
+            )));
+        }
+        let iv: Vec<f32> = ids.iter().map(|&i| i as f32).collect();
+        let ids_dev = b.from_cpu_f32(&iv, vec![n_pairs])?;
+        let w_dev = b.from_cpu_f32(wts, vec![n_pairs])?;
+        let ids_flat = ids_dev.view(vec![n_pairs]);
+        let w_flat = w_dev.view(vec![n_pairs]);
+        let gu = b.inkling_experts_mv_q(
+            m_in,
+            &lw.gate_up_exps,
+            &ids_flat,
+            n_pairs,
+            k_used,
+            2 * f,
+            false,
+            lw.gu_fmt,
+            lw.gu_row_bytes,
+        )?;
+        let act = b.inkling_situ(&gu, f, self.cfg.situ_beta, self.cfg.situ_linear_beta)?;
+        let dn = b.inkling_experts_mv_q(
+            &act,
+            &lw.down_exps,
+            &ids_flat,
+            n_pairs,
+            k_used,
+            e,
+            true,
+            lw.dn_fmt,
+            lw.dn_row_bytes,
+        )?;
+        b.inkling_moe_acc(&dn, &w_flat, t, k_used, e)
+    }
+
+    /// ЧАСТИЧНЫЙ MoE для EP: считает вклад ТОЛЬКО своих экспертов
+    /// `[e_base, e_base+n_local)`. Вход — готовые `ids`/`wts` владельца
+    /// визита (глобальные id, `[t*k]`). Выход — `dn_batch [t*k, e]` и маска
+    /// `[t*k]`: `true` — пара посчитана локально, `false` — нулевая строка
+    /// (её вклад придёт от другого участника EP-группы).
+    ///
+    /// Ядра — те же, что у полного `moe()` (никаких новых шейдеров): чужие
+    /// пары подменяются локальным id 0 и обнуляются после down-gemv. Для v1
+    /// обнуление идёт через хост (37 КБ на визит) — потом уйдёт в ядро.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_partial(
+        &self,
+        lw: &DeviceLayer,
+        m_in: &Tensor,
+        ids: &[u32],
+        wts: &[f32],
+        k_used: usize,
+        f: usize,
+        e: usize,
+        t: usize,
+    ) -> Result<(Tensor, Vec<bool>), BackendError> {
+        moe_partial_impl(
+            self.b,
+            &lw.gate_up_exps,
+            &lw.down_exps,
+            (lw.e_base, lw.n_local),
+            lw.gu_fmt,
+            lw.gu_row_bytes,
+            lw.dn_fmt,
+            lw.dn_row_bytes,
+            self.cfg.situ_beta,
+            self.cfg.situ_linear_beta,
+            m_in,
+            ids,
+            wts,
+            k_used,
+            f,
+            e,
+            t,
+        )
+    }
+}
+
+/// Тело частичного MoE без привязки к `DeviceLayer` — так его можно
+/// проверить на срезах тензоров (тест EP-идентности) и переиспользовать
+/// будущими путями (DP/батч).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_partial_impl(
+    b: &dyn Backend,
+    gate_up_exps: &Tensor,
+    down_exps: &Tensor,
+    range: (usize, usize),
+    gu_fmt: u32,
+    gu_rb: usize,
+    dn_fmt: u32,
+    dn_rb: usize,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    m_in: &Tensor,
+    ids: &[u32],
+    wts: &[f32],
+    k_used: usize,
+    f: usize,
+    e: usize,
+    t: usize,
+) -> Result<(Tensor, Vec<bool>), BackendError> {
+    let n_pairs = t * k_used;
+    if ids.len() != n_pairs || wts.len() != n_pairs {
+        return Err(BackendError::Shape(format!(
+            "moe_partial: ids {} / wts {} при t·k = {n_pairs}",
+            ids.len(),
+            wts.len()
+        )));
+    }
+    let (lo, hi) = range;
+    let mut local = Vec::with_capacity(n_pairs);
+    let mut mask = Vec::with_capacity(n_pairs);
+    for &g in ids {
+        let g = g as usize;
+        let own = g >= lo && g < hi;
+        mask.push(own);
+        // Чужие пары считаем по локальному id 0 (безопасная строка) —
+        // их строки всё равно обнулятся маской.
+        local.push(if own { (g - lo) as f32 } else { 0.0 });
+    }
+    let ids_dev = b.from_cpu_f32(&local, vec![n_pairs])?;
+    let gu = b.inkling_experts_mv_q(
+        m_in,
+        gate_up_exps,
+        &ids_dev,
+        n_pairs,
+        k_used,
+        2 * f,
+        false,
+        gu_fmt,
+        gu_rb,
+    )?;
+    let act = b.inkling_situ(&gu, f, situ_beta, situ_linear_beta)?;
+    let dn = b.inkling_experts_mv_q(
+        &act, down_exps, &ids_dev, n_pairs, k_used, e, true, dn_fmt, dn_rb,
+    )?;
+    // Обнуляем строки чужих пар (v1: через хост, 37 КБ на визит).
+    if mask.iter().any(|m| !m) {
+        let mut host = b.to_cpu_f32(&dn)?;
+        for (i, own) in mask.iter().enumerate() {
+            if !own {
+                for v in &mut host[i * e..(i + 1) * e] {
+                    *v = 0.0;
+                }
+            }
+        }
+        let masked = b.from_cpu_f32(&host, vec![n_pairs, e])?;
+        return Ok((masked, mask));
+    }
+    Ok((dn, mask))
+}
+
+/// Экспертный тензор слоя на узле-соседе EP-группы: только `gate_up`/`down`
+/// своего диапазона. Владелец визита присылает `ids`+`m_in`, сосед считает
+/// свой вклад через [`moe_partial_impl`]. Attention/ffn соседу не нужны —
+/// поэтому такой узел тратит память ТОЛЬКО на экспертов.
+pub struct EpLayerExperts {
+    /// Глобальный индекс слоя (`blk.{layer}.*`).
+    pub layer: usize,
+    pub gate_up_exps: Tensor,
+    pub down_exps: Tensor,
+    pub gu_fmt: u32,
+    pub gu_row_bytes: usize,
+    pub dn_fmt: u32,
+    pub dn_row_bytes: usize,
+    /// Глобальные границы локальных экспертов `[e_base, e_base+n_local)`.
+    pub e_base: usize,
+    pub n_local: usize,
+    /// Ширина экспертного FFN (для форм партиалов).
+    pub f: usize,
+}
+
+/// Загрузить эксперты ТОЛЬКО указанных слоёв и ТОЛЬКО диапазона
+/// `[e_lo, e_hi)` — путь узла-соседа EP-группы.
+pub fn load_ep_peer(
+    b: &dyn Backend,
+    cfg: &InklingConfig,
+    wm: &crate::weights_map::WeightsMap<'_>,
+    layers: &[usize],
+    e_lo: usize,
+    e_hi: usize,
+) -> Result<Vec<EpLayerExperts>, BackendError> {
+    let e = cfg.embedding_length as usize;
+    let s_exp = cfg.expert_count as usize;
+    if e_lo >= e_hi || e_hi > s_exp {
+        return Err(BackendError::Shape(format!(
+            "load_ep_peer: диапазон экспертов [{e_lo},{e_hi}) вне [0,{s_exp})"
+        )));
+    }
+    let mut out = Vec::with_capacity(layers.len());
+    for &i in layers {
+        if i >= cfg.block_count as usize {
+            return Err(BackendError::Shape(format!(
+                "load_ep_peer: слой {i} вне [0,{})",
+                cfg.block_count
+            )));
+        }
+        let f = cfg.expert_ff[i] as usize;
+        let nm = |t: &str| format!("blk.{i}.{t}");
+        let load = |name: &str, rows: usize, cols: usize| {
+            let wt = wm
+                .get(&nm(name))
+                .ok_or_else(|| BackendError::Shape(format!("missing {}", nm(name))))?;
+            let fmt = wt.format.quant_fmt_code().ok_or_else(|| {
+                BackendError::UnsupportedFormat(format!(
+                    "{}: формат {:?} без кода deq_elem",
+                    nm(name),
+                    wt.format
+                ))
+            })?;
+            let rb = wt.format.row_bytes(cols);
+            let (r0, r1) = (e_lo * rows * rb, e_hi * rows * rb);
+            let raw = wt.raw().get(r0..r1).ok_or_else(|| {
+                BackendError::Shape(format!("{}: срез [{e_lo},{e_hi}) вне тензора", nm(name)))
+            })?;
+            let t = {
+                // f32 (фикстура/эталон) — обычный путь; квант — упакованными
+                // строками, как в `exp()` у шарда.
+                let plain = matches!(
+                    wt.format,
+                    crate::dtype::WeightFormat::Plain(crate::dtype::Dtype::F32)
+                );
+                if plain {
+                    b.from_quantized(raw, vec![(e_hi - e_lo) * rows, cols], wt.format)?
+                } else {
+                    b.from_cpu_packed(raw, fmt, rb, vec![(e_hi - e_lo) * rows, cols])?
+                }
+            };
+            Ok::<(Tensor, u32, usize), BackendError>((t, fmt, rb))
+        };
+        let (gu, gu_fmt, gu_rb) = load("ffn_gate_up_exps.weight", 2 * f, e)?;
+        let (dn, dn_fmt, dn_rb) = load("ffn_down_exps.weight", e, f)?;
+        out.push(EpLayerExperts {
+            layer: i,
+            gate_up_exps: gu,
+            down_exps: dn,
+            gu_fmt,
+            gu_row_bytes: gu_rb,
+            dn_fmt,
+            dn_row_bytes: dn_rb,
+            e_base: e_lo,
+            n_local: e_hi - e_lo,
+            f,
+        });
+    }
+    Ok(out)
 }
 
 fn stack_push_dev(blocks: &mut Vec<(usize, Tensor)>, layer: usize, x: Tensor) {
@@ -891,6 +1509,8 @@ pub fn upload_from_host(
             attn_output: up(&l.attn_output, e, h * d)?,
             attn_gate: up(&l.attn_gate, h * d, e)?,
             attn_rel: up(&l.attn_rel, h * nr, e)?,
+            // f32-фикстура: слитная матрица не строится (путь для тестов).
+            qrel: None,
             // [X_rows, nr]: строк бинов столько, сколько в тензоре (X = W
             // для SWA, Xf для full; в модели они совпадают)
             attn_rel_bias: up(&l.attn_rel_bias, l.attn_rel_bias.len() / nr, nr)?,
@@ -942,6 +1562,8 @@ pub fn upload_from_host(
             gu_row_bytes: 4 * e,
             dn_fmt: 0,
             dn_row_bytes: 4 * f,
+            e_base: 0,
+            n_local: s_exp,
         });
     }
     let mut loops = Vec::with_capacity(w.loops.len());
@@ -978,6 +1600,8 @@ pub fn upload_from_host(
         out_res_query: up(&w.out_res_query, w.out_res_query.len() / e, e)?,
         layers,
         loops,
+        layer_base: 0,
+        loop_base: cfg.loop_start as usize,
     })
 }
 
@@ -990,11 +1614,155 @@ pub fn load_device(
     cfg: &InklingConfig,
     wm: &crate::weights_map::WeightsMap<'_>,
 ) -> Result<DeviceWeights, BackendError> {
+    load_device_range(b, cfg, wm, 0, cfg.block_count as usize)
+}
+
+/// Доступная память из `/proc/meminfo` (кБ). На телефоне GPU делит RAM с
+/// системой, поэтому бюджет считаем по ней.
+fn mem_available_kb() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb);
+        }
+    }
+    None
+}
+
+/// Оценка того, что шард положит в память устройства: не-экспертные тензоры
+/// диапазона + (для экспертов) либо слоты тира, либо весь слой.
+fn estimate_shard_bytes(
+    cfg: &InklingConfig,
+    wm: &crate::weights_map::WeightsMap<'_>,
+    lo: usize,
+    hi: usize,
+    paged_slots: usize,
+) -> u64 {
+    let mut total = 0u64;
+    let in_range = |name: &str| -> bool {
+        if let Some(rest) = name.strip_prefix("blk.") {
+            let idx: usize = rest
+                .split('.')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(usize::MAX);
+            idx >= lo && idx < hi
+        } else {
+            // не-слоевые тензоры (эмбеддинги, lm_head) — только на своих шардах
+            name.starts_with("token_embd") && lo == 0
+                || name.starts_with("output") && hi == cfg.block_count as usize
+        }
+    };
+    for wt in &wm.tensors {
+        if !in_range(&wt.name) {
+            continue;
+        }
+        let raw = wt.raw().len() as u64;
+        if wt.name.contains("_exps.weight") && paged_slots > 0 {
+            let e_total = cfg.expert_count as u64;
+            let blob = raw / e_total.max(1);
+            total += (blob * paged_slots.min(e_total as usize) as u64).min(raw);
+        } else {
+            total += raw;
+        }
+    }
+    total
+}
+
+/// Сброс page cache прочитанного диапазона GGUF (Linux/Android). На телефоне
+/// GPU-буферы и кэш файла едят одну и ту же RAM: без этого ~2 ГБ кэша весов
+/// поверх GPU-аллокаций сажают узел в reclaim-трэш (фриз во время загрузки —
+/// Пиксель 01.12, дважды). POSIX_FADV_DONTNEED роняет чистые страницы файла,
+/// включая замапленные; мапа остаётся валидной (повторное чтение — рефорт).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drop_page_cache_range(f: Option<&std::fs::File>, off: u64, len: usize) {
+    if let Some(f) = f {
+        use std::os::unix::io::AsRawFd;
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        // Ошибки игнорируем намеренно: сброс кэша — оптимизация, не инвариант.
+        let _ = unsafe {
+            libc::posix_fadvise(
+                f.as_raw_fd(),
+                off as libc::off_t,
+                len as libc::off_t,
+                POSIX_FADV_DONTNEED,
+            )
+        };
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn drop_page_cache_range(_f: Option<&std::fs::File>, _off: u64, _len: usize) {}
+
+/// Загрузка ШАРДА модели: только слои `[lo, hi)`. Эмбеддинги грузятся на
+/// первом шарде, lm_head — на последнем; цикловые тензоры ядра — если ядро
+/// попадает в диапазон. Это единица раскладки по узлам (этап 3.6).
+pub fn load_device_range(
+    b: &dyn Backend,
+    cfg: &InklingConfig,
+    wm: &crate::weights_map::WeightsMap<'_>,
+    lo: usize,
+    hi: usize,
+) -> Result<DeviceWeights, BackendError> {
+    if lo >= hi || hi > cfg.block_count as usize {
+        return Err(BackendError::Shape(format!(
+            "load_device_range: диапазон [{lo}, {hi}) вне [0, {}]",
+            cfg.block_count
+        )));
+    }
+    let paged_slots: usize = std::env::var("INKLING_EXPERT_SLOTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // Бюджет: не даём узлу уйти в OOM (на телефоне GPU ест ту же RAM).
+    if std::env::var("INFER_MEM_FORCE").is_err() {
+        let need = estimate_shard_bytes(cfg, wm, lo, hi, paged_slots);
+        if let Some(avail_kb) = mem_available_kb() {
+            let avail = avail_kb * 1024;
+            // запас 35 % на KV, контексты, программы и систему
+            if need > avail / 100 * 65 {
+                return Err(BackendError::UnsupportedFormat(format!(
+                    "шард [{lo},{hi}) требует ≈{:.2} ГБ, доступно {:.2} ГБ (бюджет 65 %) — \
+                     уменьшите диапазон слоёв, включите INKLING_EXPERT_SLOTS или INFER_MEM_FORCE=1",
+                    need as f64 / 1e9,
+                    avail as f64 / 1e9
+                )));
+            }
+        }
+    }
     let e = cfg.embedding_length as usize;
+    let has_embed = lo == 0;
+    let has_head = hi == cfg.block_count as usize;
+    // fd GGUF для сброса page cache по диапазонам (тот же путь, что у
+    // дискового тира экспертов; нет пути — сброс тихо отключён).
+    let fadvise_file = std::env::var("INFER_INKLING_TEST_GGUF")
+        .or_else(|_| std::env::var("INFER_PIPELINE_GGUF"))
+        .ok()
+        .and_then(|p| std::fs::File::open(p).ok());
     // Не-экспертный тензор: нативный квант через upload_q (Q8_0 → int8,
     // Q4_K/Q6_K/… → свои ядра, остальное — деквант в f32).
     let q = |name: &str, rows: usize, cols: usize| -> Result<Tensor, BackendError> {
-        crate::qwen3::Qwen3Model::upload_q(b, wm, name, vec![rows, cols])
+        let t = crate::qwen3::Qwen3Model::upload_q(b, wm, name, vec![rows, cols])?;
+        if let Some(wt) = wm.get(name) {
+            drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+        }
+        Ok(t)
+    };
+    // Тензор ОСТАЁТСЯ УПАКОВАННЫМ в VRAM как есть: нужен для таблицы
+    // эмбеддингов, которую читает embedding_quant. upload_q здесь не годится —
+    // он для token_embd гонит f32-копию (1,85 ГБ) стримом, и первый шард на
+    // S21 (8 ГБ) уходил из-за неё в ребут (04.12). Именно
+    // `from_quantized_rowmajor`: обычный `from_quantized` для Q4_K/Q6_K/Q8_0
+    // перекладывает суперблоки под GEMM (kb-major), и построчный gather
+    // эмбеддингов читал бы мусор (CUDA-падение 11.12).
+    let q_packed = |name: &str, rows: usize, cols: usize| -> Result<Tensor, BackendError> {
+        let wt = wm
+            .get(name)
+            .ok_or_else(|| BackendError::Shape(format!("missing {name}")))?;
+        let t = b.from_quantized_rowmajor(wt.raw(), vec![rows, cols], wt.format)?;
+        drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+        Ok(t)
     };
     // Тензоры, которые читают НЕ-gemm опы (нормы, гейты цикла, клипы,
     // свёртки, depth-mix запросы) обязаны быть f32: опа конвертирует их в
@@ -1003,15 +1771,32 @@ pub fn load_device(
         let wt = wm
             .get(name)
             .ok_or_else(|| BackendError::Shape(format!("missing {name}")))?;
-        b.from_cpu_f32(&crate::weights_map::dequant_f32(wt), vec![rows, cols])
+        let t = b.from_cpu_f32(&crate::weights_map::dequant_f32(wt), vec![rows, cols]);
+        drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+        t
     };
     // Экспертный тензор: плоский [E·rows, cols] в родном формате + метаданные
     // для квантованного gemv (fmt, байт-на-строку).
+    // EP: диапазон экспертов узла `INKLING_EXPERT_RANGE=lo,hi` (глобальные id).
+    // По умолчанию — все. Загрузка идёт СРЕЗОМ СЫРЫХ БАЙТОВ: строка эксперта
+    // в файле непрерывна, поэтому срез `[lo*rows*rb, hi*rows*rb)` — ровно
+    // тензор локального диапазона, без декванта чужих экспертов.
+    let ep_range = |n_exp: usize| -> (usize, usize) {
+        let raw = std::env::var("INKLING_EXPERT_RANGE").ok();
+        let Some(s) = raw else {
+            return (0, n_exp);
+        };
+        let mut it = s.split(',').filter_map(|x| x.trim().parse::<usize>().ok());
+        match (it.next(), it.next()) {
+            (Some(lo), Some(hi)) if lo < hi && hi <= n_exp => (lo, hi),
+            _ => (0, n_exp),
+        }
+    };
     let exp = |name: &str,
                n_exp: usize,
                rows: usize,
                cols: usize|
-     -> Result<(Tensor, u32, usize), BackendError> {
+     -> Result<(Tensor, u32, usize, usize, usize), BackendError> {
         let wt = wm
             .get(name)
             .ok_or_else(|| BackendError::Shape(format!("missing {name}")))?;
@@ -1045,10 +1830,24 @@ pub fn load_device(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         let gguf_path = std::env::var("INFER_INKLING_TEST_GGUF").ok();
-        let t = if !plain_f32
-            && paged_slots > 0
-            && let Some(p) = &gguf_path
-        {
+        let paged = !plain_f32 && paged_slots > 0 && gguf_path.is_some();
+        let (e_lo, e_hi) = ep_range(n_exp);
+        let n_loc = e_hi - e_lo;
+        if e_lo != 0 || n_loc != n_exp {
+            // Локальный диапазон экспертов: срез СЫРЫХ БАЙТОВ тензора
+            // (строки эксперта непрерывны), без декванта чужих.
+            let (r0, r1) = (e_lo * rows * rb, e_hi * rows * rb);
+            let raw = wt.raw().get(r0..r1).ok_or_else(|| {
+                BackendError::Shape(format!(
+                    "{name}: срез экспертов [{e_lo},{e_hi}) вне тензора ({} Б, rb={rb})",
+                    wt.raw().len()
+                ))
+            })?;
+            let t = b.from_cpu_packed(raw, fmt, rb, vec![n_loc * rows, cols])?;
+            drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+            return Ok((t, fmt, rb, e_lo, n_loc));
+        }
+        let t = if paged && let Some(p) = &gguf_path {
             b.from_experts_paged(
                 std::path::Path::new(p),
                 wt.offset,
@@ -1063,11 +1862,17 @@ pub fn load_device(
         } else {
             b.from_cpu_packed(wt.raw(), fmt, rb, vec![n_exp * rows, cols])?
         };
-        Ok((t, fmt, rb))
+        // Полная загрузка экспертов читает весь диапазон файла — кэш роняем.
+        // Paged-ветка файл целиком не читает (pread в LRU-слоты по требованию).
+        if !paged {
+            drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+        }
+        Ok((t, fmt, rb, 0, n_exp))
     };
 
-    let mut layers = Vec::with_capacity(cfg.block_count as usize);
-    for i in 0..cfg.block_count {
+    let mut layers = Vec::with_capacity(hi - lo);
+    for i in lo..hi {
+        let i = i as u32;
         let iu = i as usize;
         let nm = |t: &str| format!("blk.{i}.{t}");
         let h = cfg.head_count[iu] as usize;
@@ -1078,16 +1883,48 @@ pub fn load_device(
         let s_exp = cfg.expert_count as usize;
         let kc = cfg.shortconv_l_cache as usize;
         let swa = cfg.is_swa(i);
-        let (gu, gu_fmt, gu_rb) = exp(&nm("ffn_gate_up_exps.weight"), s_exp, 2 * f, e)?;
-        let (dn, dn_fmt, dn_rb) = exp(&nm("ffn_down_exps.weight"), s_exp, e, f)?;
+        let (gu, gu_fmt, gu_rb, e_base, n_local) =
+            exp(&nm("ffn_gate_up_exps.weight"), s_exp, 2 * f, e)?;
+        let (dn, dn_fmt, dn_rb, _, _) = exp(&nm("ffn_down_exps.weight"), s_exp, e, f)?;
         let gate_inp = q(&nm("ffn_gate_inp.weight"), s_exp, e)?;
+        // 08.12: слитная q‖rel. Склейка валидна только при ОДНОМ квант-формате
+        // и одинаковой ширине строки: строки row-major, поэтому конкатенация
+        // сырых байтов = матрица [(h·d + h·nr), e] того же формата.
+        let qrel = {
+            let (an, rn) = (nm("attn_q.weight"), nm("attn_rel.weight"));
+            match (wm.get(&an), wm.get(&rn)) {
+                (Some(qa), Some(qr)) if qa.format == qr.format => {
+                    let rb = qa.format.row_bytes(e);
+                    match qa.format.quant_fmt_code() {
+                        Some(code) if rb > 0 => {
+                            let mut bytes = Vec::with_capacity(qa.raw().len() + qr.raw().len());
+                            bytes.extend_from_slice(qa.raw());
+                            bytes.extend_from_slice(qr.raw());
+                            b.from_cpu_packed(&bytes, code, rb, vec![h * d + h * nr, e])
+                                .ok()
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
         layers.push(DeviceLayer {
-            attn_q: q(&nm("attn_q.weight"), h * d, e)?,
+            attn_q: if qrel.is_some() {
+                b.zeros(vec![1, 1])?
+            } else {
+                q(&nm("attn_q.weight"), h * d, e)?
+            },
             attn_k: q(&nm("attn_k.weight"), hkv * d, e)?,
             attn_v: q(&nm("attn_v.weight"), hkv * d, e)?,
             attn_output: q(&nm("attn_output.weight"), e, h * d)?,
             attn_gate: q(&nm("attn_gate.weight"), h * d, e)?,
-            attn_rel: q(&nm("attn_rel.weight"), h * nr, e)?,
+            attn_rel: if qrel.is_some() {
+                b.zeros(vec![1, 1])?
+            } else {
+                q(&nm("attn_rel.weight"), h * nr, e)?
+            },
+            qrel,
             attn_rel_bias: {
                 let wt = wm.get(&nm("attn_rel_bias.weight")).ok_or_else(|| {
                     BackendError::Shape(format!("missing {}", nm("attn_rel_bias.weight")))
@@ -1185,12 +2022,16 @@ pub fn load_device(
             gu_row_bytes: gu_rb,
             dn_fmt,
             dn_row_bytes: dn_rb,
+            e_base,
+            n_local,
         });
     }
     let rank = cfg.gate_rank as usize;
     let mut loops = Vec::with_capacity(cfg.loop_len() as usize);
     if cfg.loop_count > 1 {
-        for i in cfg.loop_start..cfg.loop_end {
+        let clo = (cfg.loop_start as usize).max(lo);
+        let chi = (cfg.loop_end as usize).min(hi);
+        for i in clo as u32..chi as u32 {
             let nm = |t: &str| format!("blk.{i}.{t}");
             let mut down = Vec::with_capacity(4);
             let mut gain = Vec::with_capacity(4);
@@ -1222,19 +2063,50 @@ pub fn load_device(
         }
     }
     let vocab = cfg.vocab_size as usize;
+    let loop_base = (cfg.loop_start as usize).max(lo);
+    // эмбеддинги нужны только первому шарду, lm_head — только последнему
+    let dummy =
+        |rows: usize, cols: usize| -> Result<Tensor, BackendError> { b.zeros(vec![rows, cols]) };
     Ok(DeviceWeights {
-        embed: q("token_embd.weight", vocab, e)?,
-        embed_norm: f32t("token_embd_norm.weight", e, 1)?,
+        embed: if has_embed {
+            // Квантованная таблица — упакованной (embedding_quant деквантует
+            // строки ядром); f32-таблица (фикстуры/тесты) — прежним путём.
+            match wm.get("token_embd.weight").map(|w| w.format) {
+                Some(f) if !matches!(f, crate::dtype::WeightFormat::Plain(_)) => {
+                    q_packed("token_embd.weight", vocab, e)?
+                }
+                _ => q("token_embd.weight", vocab, e)?,
+            }
+        } else {
+            dummy(1, e)?
+        },
+        embed_norm: if has_embed {
+            f32t("token_embd_norm.weight", e, 1)?
+        } else {
+            dummy(1, 1)?
+        },
         // lm_head — полный (padded) словарь; логиты обрезаются в forward
-        out: q("output.weight", vocab, e)?,
-        out_norm: f32t("output_norm.weight", e, 1)?,
-        out_res_query: {
+        out: if has_head {
+            q("output.weight", vocab, e)?
+        } else {
+            dummy(1, e)?
+        },
+        out_norm: if has_head {
+            f32t("output_norm.weight", e, 1)?
+        } else {
+            dummy(1, 1)?
+        },
+        out_res_query: if has_head {
             let wt = wm.get("output_res_query.weight").unwrap();
             let nq = (wt.numel() as usize) / e;
             b.from_cpu_f32(&crate::weights_map::dequant_f32(wt), vec![nq, e])?
+        } else {
+            dummy(1, e)?
         },
         layers,
         loops,
+        layer_base: lo,
+        loop_base,
     })
 }
 
@@ -1247,6 +2119,158 @@ mod tests {
     use crate::plugins::inkling::golden as g;
     use crate::plugins::inkling::load as l;
     use crate::weights_map::WeightsMap;
+
+    #[test]
+    fn ep_partials_sum_to_full() {
+        // Идентичность EP: dn([0,4)) + dn([4,8)) == dn([0,8)) построчно.
+        // Это и есть гейт шардинга экспертов — если он держится, обмен
+        // партиалами по сети ничего не меняет в математике.
+        let (cfg, w) = fixture();
+        let b = CpuBackend;
+        let e = cfg.embedding_length as usize;
+        let f = cfg.expert_ff[0] as usize;
+        let s_exp = cfg.expert_count as usize;
+        let k = cfg.expert_used_count as usize;
+        let t = 2;
+        let dw = upload_from_host(&b, &cfg, &w).unwrap();
+        let dev = InklingDevice::new(&b, cfg.clone(), dw).unwrap();
+        let lw = &dev.w.layers[0];
+        let (gu, dn) = (
+            b.to_cpu_f32(&lw.gate_up_exps).unwrap(),
+            b.to_cpu_f32(&lw.down_exps).unwrap(),
+        );
+        // Вход [t, e] — детерминированные значения.
+        let m_in_v: Vec<f32> = (0..t * e).map(|i| ((i * 37 % 101) as f32) * 0.01).collect();
+        let m_in = b.from_cpu_f32(&m_in_v, vec![t, e]).unwrap();
+        // id/веса: по паре (t·k), накрывающие оба диапазона.
+        let ids: Vec<u32> = (0..t * k).map(|i| ((i * 3) % s_exp) as u32).collect();
+        let wts: Vec<f32> = (0..t * k).map(|i| 0.1 + (i as f32) * 0.01).collect();
+        let half = s_exp / 2;
+        let mk = |lo: usize, hi: usize| -> (Tensor, Tensor) {
+            let gu_s = gu[lo * 2 * f * e..hi * 2 * f * e].to_vec();
+            let dn_s = dn[lo * e * f..hi * e * f].to_vec();
+            (
+                b.from_cpu_f32(&gu_s, vec![(hi - lo) * 2 * f, e]).unwrap(),
+                b.from_cpu_f32(&dn_s, vec![(hi - lo) * e, f]).unwrap(),
+            )
+        };
+        let run = |range: (usize, usize), gut: &Tensor, dnt: &Tensor| {
+            moe_partial_impl(
+                &b,
+                gut,
+                dnt,
+                range,
+                0,
+                4 * e,
+                0,
+                4 * f,
+                1.5,
+                1.2,
+                &m_in,
+                &ids,
+                &wts,
+                k,
+                f,
+                e,
+                t,
+            )
+            .unwrap()
+        };
+        let d_full = b
+            .to_cpu_f32(&run((0, s_exp), &lw.gate_up_exps, &lw.down_exps).0)
+            .unwrap();
+        let (ga, da) = mk(0, half);
+        let (gb, db) = mk(half, s_exp);
+        let (ra, ma) = run((0, half), &ga, &da);
+        let (rb_, mb) = run((half, s_exp), &gb, &db);
+        let va = b.to_cpu_f32(&ra).unwrap();
+        let vb = b.to_cpu_f32(&rb_).unwrap();
+        // Маски дополняют друг друга и покрывают всё.
+        for i in 0..t * k {
+            assert_ne!(ma[i], mb[i], "пара {i}: маски должны дополнять друг друга");
+        }
+        let worst = (0..t * k * e)
+            .map(|i| (va[i] + vb[i] - d_full[i]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-6, "Σ партиалов ≠ полный MoE: Δ = {worst}");
+    }
+
+    #[test]
+    fn ep_route_then_apply_matches_moe() {
+        // Оркестрация EP: router-на-хост + apply по готовым id обязан давать
+        // ТО ЖЕ, что штатный moe() с роутером на устройстве. Иначе EP-путь
+        // расходился бы с обычным ещё до всякой сети.
+        let (cfg, w) = fixture();
+        let b = CpuBackend;
+        let e = cfg.embedding_length as usize;
+        let f = cfg.expert_ff[0] as usize;
+        let s_exp = cfg.expert_count as usize;
+        let k = cfg.expert_used_count as usize;
+        let t = 2;
+        let dw = upload_from_host(&b, &cfg, &w).unwrap();
+        let dev = InklingDevice::new(&b, cfg.clone(), dw).unwrap();
+        let lw = &dev.w.layers[0];
+        let m_in_v: Vec<f32> = (0..t * e).map(|i| ((i * 29 % 97) as f32) * 0.01).collect();
+        let m_in = b.from_cpu_f32(&m_in_v, vec![t, e]).unwrap();
+        let want = b
+            .to_cpu_f32(&dev.moe(lw, &m_in, s_exp, k, f, e, t, 0).unwrap())
+            .unwrap();
+        let (ids, wts) = dev.moe_route(lw, &m_in, s_exp, k, f, t).unwrap();
+        let got = b
+            .to_cpu_f32(&dev.moe_apply(lw, &m_in, &ids, &wts, k, f, e, t).unwrap())
+            .unwrap();
+        let worst = want
+            .iter()
+            .zip(&got)
+            .map(|(a, c)| (a - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-6, "route+apply ≠ moe: Δ = {worst}");
+    }
+
+    #[test]
+    fn ep_peer_loads_only_its_experts() {
+        // Сосед по EP-группе грузит только экспертов нужных слоёв и только
+        // своего диапазона — и данные совпадают со срезом полной загрузки.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join("mini-inkling.gguf");
+        let f = std::fs::File::open(&path).unwrap();
+        let buf = unsafe { memmap2::Mmap::map(&f).unwrap() };
+        let file = gguf::parse(&buf).unwrap();
+        let cfg = InklingConfig::from_gguf(&file).unwrap();
+        let wm = WeightsMap::from_gguf(&file).unwrap();
+        let b = CpuBackend;
+        let s_exp = cfg.expert_count as usize;
+        let half = s_exp / 2;
+        let peers = load_ep_peer(&b, &cfg, &wm, &[0, 1], half, s_exp).unwrap();
+        assert_eq!(peers.len(), 2);
+        for p in &peers {
+            assert_eq!(p.layer, p.layer); // слой на месте
+            assert_eq!(p.e_base, half);
+            assert_eq!(p.n_local, s_exp - half);
+            let f = cfg.expert_ff[p.layer] as usize;
+            let e = cfg.embedding_length as usize;
+            assert_eq!(p.gate_up_exps.shape()[0], (s_exp - half) * 2 * f);
+            assert_eq!(p.down_exps.shape()[0], (s_exp - half) * e);
+        }
+        // Полная загрузка того же слоя: строки [half..) совпадают с партиалом.
+        let (cfg2, w) = fixture();
+        let dw = upload_from_host(&b, &cfg2, &w).unwrap();
+        let full_gu = b.to_cpu_f32(&dw.layers[0].gate_up_exps).unwrap();
+        let part_gu = b.to_cpu_f32(&peers[0].gate_up_exps).unwrap();
+        let e = cfg.embedding_length as usize;
+        let f0 = cfg.expert_ff[0] as usize;
+        let row_from = half * 2 * f0 * e;
+        let worst = part_gu
+            .iter()
+            .zip(&full_gu[row_from..])
+            .map(|(a, c)| (a - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst < 1e-6,
+            "партиал соседа ≠ срез полной загрузки: Δ = {worst}"
+        );
+    }
 
     /// Тот же бисект, но на OpenCL: печатает Δ входа каждого посещения против
     /// host-оракула и останавливается на первом расхождении — так видно, какое
@@ -1456,6 +2480,60 @@ mod tests {
         }
     }
 
+    /// Замер декода на устройстве: префилл, затем N шагов по одному токену
+    /// (finish на шаг — как в сервисе). Даёт базовую цену токена без
+    /// компиляции ядер (она теперь кэшируется).
+    #[cfg(feature = "opencl")]
+    #[test]
+    #[ignore = "замер на устройстве: нужен GPU"]
+    fn opencl_decode_timing() {
+        let (cfg, w) = fixture();
+        let b = match crate::opencl::backend::OclBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        eprintln!("OpenCL GPU: {}", b.device_name());
+        let dw = upload_from_host(&b, &cfg, &w).unwrap();
+        let mut m = InklingDevice::new(&b, cfg.clone(), dw).unwrap();
+        let t = 8usize;
+        let mut st = DeviceState::new(&b, &cfg, m.n_visits() as usize, t + 32).unwrap();
+        let prompt: Vec<u32> = (0..t as u32).map(|i| 3 + i * 7).collect();
+        let t0 = std::time::Instant::now();
+        let _ = m.forward_chunk(&mut st, &prompt).unwrap();
+        b.synchronize().unwrap();
+        let prefill = t0.elapsed().as_secs_f32() * 1000.0;
+        let n = 16usize;
+        let l0 = crate::opencl::launches();
+        let z0 = crate::opencl::eltwise::zeros_count();
+        let r0 = crate::opencl::read_bytes();
+        let f0 = crate::opencl::finishes();
+        let t1 = std::time::Instant::now();
+        for i in 0..n {
+            let tok = [1u32 + (i as u32 % 5)];
+            let _ = m.forward_chunk(&mut st, &tok).unwrap();
+            b.synchronize().unwrap();
+        }
+        let per = t1.elapsed().as_secs_f32() * 1000.0 / n as f32;
+        let ln = crate::opencl::launches() - l0;
+        let zn = crate::opencl::eltwise::zeros_count() - z0;
+        let rn = crate::opencl::read_bytes() - r0;
+        let fn_ = crate::opencl::finishes() - f0;
+        eprintln!(
+            "декод: префилл {t} ток. = {prefill:.1} мс; токен = {per:.2} мс ({:.1} ток/с), запусков {:.0}, zeros {:.0}, чтений {:.1} МБ, finish {:.0} (на токен)",
+            1000.0 / per,
+            ln as f32 / n as f32,
+            zn as f32 / n as f32,
+            rn as f32 / n as f32 / 1e6,
+            fn_ as f32 / n as f32
+        );
+        if prof::enabled() {
+            eprintln!("{}", prof::report());
+        }
+    }
+
     /// Полный forward мини-модели на OpenCL-бэкенде против того же golden, что
     /// и CPU-тест: проверяет связку ядер (norm/attn/conv/control/mix/route/MoE).
     /// Все операции идут на устройстве; нереализованная даёт громкий
@@ -1518,5 +2596,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Шов последнего узла цепочки: сегмент `[0, block_count)` + `head()`
+    /// обязан давать ТЕ ЖЕ логиты, что полный `forward_chunk`. Раньше
+    /// `head()` повторял хвост копипастой БЕЗ softcap и обрезки неполного
+    /// словаря — последний узел отдавал другие логиты (и padded-строки
+    /// словаря могли выиграть argmax).
+    #[test]
+    fn shard_head_matches_full_forward_logits() {
+        let (cfg, w) = fixture();
+        let b = CpuBackend;
+        let e = cfg.embedding_length as usize;
+        let gp = g::load_golden_bin(&g::fixture_golden_path()).unwrap();
+        let gg = &gp[0];
+        let t = gg.prompt.len();
+        let n_vis = cfg.block_count as usize;
+
+        // Полная модель: логиты эталона этого теста.
+        let dw = upload_from_host(&b, &cfg, &w).unwrap();
+        let mut full = InklingDevice::new(&b, cfg.clone(), dw).unwrap();
+        full.set_passes(1);
+        let mut st1 = DeviceState::new(&b, &cfg, full.n_visits() as usize, t + 2).unwrap();
+        let l1 = b
+            .to_cpu_f32(&full.forward_chunk(&mut st1, &gg.prompt).unwrap())
+            .unwrap();
+
+        // Сегмент на весь диапазон визитов + голова (как последний узел).
+        let dw2 = upload_from_host(&b, &cfg, &w).unwrap();
+        let mut sh = InklingDevice::shard(&b, cfg.clone(), dw2, 0, n_vis).unwrap();
+        sh.set_passes(1);
+        let mut st2 = DeviceState::new(&b, &cfg, sh.n_visits() as usize, t + 2).unwrap();
+        let emb = b.zeros(vec![t, e]).unwrap();
+        b.embedding(&gg.prompt, &sh.w.embed, &emb).unwrap();
+        let x = b.zeros(vec![t, e]).unwrap();
+        b.rmsnorm(&emb, &sh.w.embed_norm, &x, cfg.rms_eps).unwrap();
+        let y = sh.forward_segment(&mut st2, &x, 0, t, &[]).unwrap();
+        let l2 = b.to_cpu_f32(&sh.head(&st2, &y, t).unwrap()).unwrap();
+
+        assert_eq!(l1.len(), l2.len(), "форма логитов шва ≠ полной модели");
+        let worst = l1
+            .iter()
+            .zip(&l2)
+            .map(|(a, c)| (a - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "head() vs forward_chunk: Δ = {worst}");
     }
 }

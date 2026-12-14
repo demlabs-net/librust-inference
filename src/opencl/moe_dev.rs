@@ -31,6 +31,15 @@ pub(crate) const SRC: &str = r#"
 #ifndef ROWS
 #define ROWS 1
 #endif
+// Базовый шаг строк фиксируем ОТДЕЛЬНОЙ константой (её присылает Rust):
+// препроцессор раскрывает макросы лениво, поэтому «сохранить» ROWS в другой
+// макрос и восстановить после IQ4-ядра нельзя — получается самоссылка.
+#ifndef ROWS_BASE
+#define ROWS_BASE 1
+#endif
+#ifndef ROWS_IQ4
+#define ROWS_IQ4 1
+#endif
 
 inline float f16f_e(uint hb)
 {
@@ -157,6 +166,12 @@ void iq3s_experts_gemm_dev(__global const ulong* IQ3S_GRID,
 // Группа из 8 элементов целиком в одной половине блока, поэтому байты
 // лежат подряд и читаются одним куском.
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+// Раздельные ROWS для down-ядра (IQ4_NL): у Mali оптимум ROWS=1, у Adreno 2,
+// а у gate_up (IQ3_S) наоборот бывает 2 — общий -DROWS связывал их.
+// Ниже тело ядра писать не меняя: подменяем ROWS на ROWS_IQ4 препроцессором.
+#undef ROWS
+#define ROWS ROWS_IQ4
+
 void iq4nl_experts_gemm_dev(__global const float* KVTAB,
                             __global const uchar* W,
                             __global const int* E2S,
@@ -206,11 +221,20 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
         for (int r = 0; r < ROWS; ++r) {
             const __global uchar* b = rowp[r] + blk * 18;
             const float d = f16f_e((uint)b[0] | ((uint)b[1] << 8));
-            for (int m = 0; m < 8; ++m) {
-                const uint byte = (uint)b[off + m];
-                const uint nib = high ? (byte >> 4) : (byte & 0xFu);
-                w[r][m] = d * KVTAB[nib];
-            }
+            // Одно векторное чтение 8 байт вместо восьми скалярных (vload8
+            // допускает невыровненный адрес: off = 2 + (j0 & 15)).
+            const uchar8 bb = vload8(0, b + off);
+            const uint8 b8 = (uint8)(bb.s0, bb.s1, bb.s2, bb.s3,
+                                     bb.s4, bb.s5, bb.s6, bb.s7);
+            const uint8 nib = high ? (b8 >> 4) : (b8 & 0xFu);
+            w[r][0] = d * KVTAB[nib.s0];
+            w[r][1] = d * KVTAB[nib.s1];
+            w[r][2] = d * KVTAB[nib.s2];
+            w[r][3] = d * KVTAB[nib.s3];
+            w[r][4] = d * KVTAB[nib.s4];
+            w[r][5] = d * KVTAB[nib.s5];
+            w[r][6] = d * KVTAB[nib.s6];
+            w[r][7] = d * KVTAB[nib.s7];
         }
 
         for (int tt = 0; tt < ntok; ++tt) {
@@ -244,6 +268,10 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 }
+
+// Возвращаем базовый ROWS (числом из -DROWS_BASE) для остальных ядер.
+#undef ROWS
+#define ROWS ROWS_BASE
 
 // f32-эксперты (фикстура/неквантованные веса): строка — K float'ов,
 // row_bytes = 4K. Нужен, чтобы один и тот же план групп работал для всех
@@ -362,15 +390,20 @@ pub fn experts_gemm_dev(
     }
     let mut nt = 32usize;
     let mut rows = 1usize;
+    let mut rows_iq4: Option<usize> = None;
     for tok in opts.split_whitespace() {
         if let Some(v) = tok.strip_prefix("-DNT=") {
             nt = v.parse().map_err(|_| format!("плохой -DNT: {v}"))?;
+        } else if let Some(v) = tok.strip_prefix("-DROWS_IQ4=") {
+            rows_iq4 = Some(v.parse().map_err(|_| format!("плохой -DROWS_IQ4: {v}"))?);
         } else if let Some(v) = tok.strip_prefix("-DROWS=") {
             rows = v.parse().map_err(|_| format!("плохой -DROWS: {v}"))?;
         }
     }
     // MAXTOK задаём ЗДЕСЬ из плана: шаг GTOK/GPAIR в плане и размеры массивов
     // ядра обязаны совпадать всегда (иначе индекс уходит за буфер).
+    // ROWS_BASE — числом: тело IQ4-ядра подменяет ROWS на ROWS_IQ4 и обязано
+    // восстановить базовый шаг именно числом (макрос-«сохранение» самоссылается).
     let mut all_opts = format!("-DMAXTOK={}", plan.max_tok);
     if !opts.is_empty() {
         all_opts.push(' ');
@@ -386,11 +419,18 @@ pub fn experts_gemm_dev(
         for tok in ov.split_whitespace() {
             if let Some(v) = tok.strip_prefix("-DNT=") {
                 nt = v.parse().map_err(|_| format!("плохой -DNT: {v}"))?;
+            } else if let Some(v) = tok.strip_prefix("-DROWS_IQ4=") {
+                rows_iq4 = Some(v.parse().map_err(|_| format!("плохой -DROWS_IQ4: {v}"))?);
             } else if let Some(v) = tok.strip_prefix("-DROWS=") {
                 rows = v.parse().map_err(|_| format!("плохой -DROWS: {v}"))?;
             }
         }
     }
+    // По умолчанию down-ядро идёт с тем же шагом строк, что и gate_up.
+    let rows_iq4 = rows_iq4.unwrap_or(rows);
+    // ROWS_BASE — числом (см. комментарий у макроса): тело IQ4-ядра подменяет
+    // ROWS на ROWS_IQ4 и восстанавливает базовый шаг только числовой константой.
+    all_opts.push_str(&format!(" -DROWS_BASE={rows} -DROWS_IQ4={rows_iq4}"));
     let prog = o.program_opts(SRC, &all_opts)?;
     #[cfg(test)]
     if std::env::var("INKLING_MOE_DBG").is_ok() {
@@ -445,12 +485,16 @@ pub fn experts_gemm_dev(
     args.push((std::mem::size_of::<i32>(), &nr as *const _ as *const _));
     args.push((std::mem::size_of::<i64>(), &rb as *const _ as *const _));
     o.set_args(kern, &args)?;
-    // одна work-group на каждые ROWS строк, по группе экспертов на сетку Y
+    // одна work-group на каждые ROWS строк, по группе экспертов на сетку Y.
+    // 08.12: у down-ядра (IQ4_NL) свой шаг строк — ROWS_IQ4.
+    let rows_eff = if fmt == 2 { rows_iq4 } else { rows };
     let groups = plan.gexp.len();
-    let res = o.run2d(kern, (n_rows.div_ceil(rows)) * nt, groups, &[nt, 1]);
+    let res = o.run2d(kern, (n_rows.div_ceil(rows_eff)) * nt, groups, &[nt, 1]);
     // вспомогательные буферы и объекты принадлежат только этому вызову:
     // clRelease* после enqueue безопасны (команды удерживают объекты).
-    let (rk, rp, rm) = o.release_fns();
+    // ПРОГРАММА И ЯДРО НЕ ОСВОБОЖДАЮТСЯ: оба живут в кэшах `Ocl` и
+    // переиспользуются следующими вызовами (иначе use-after-free → SIGSEGV).
+    let (_rk, _rp, rm) = o.release_fns();
     unsafe {
         for b in [gexpb, gtokb, gpairb, gnb] {
             rm(b);
@@ -461,8 +505,6 @@ pub fn experts_gemm_dev(
         if let Some(b) = tabb {
             rm(b);
         }
-        rk(kern);
-        rp(prog);
     }
     res
 }
@@ -551,7 +593,7 @@ mod tests {
         for (bi, blk) in data.chunks_exact_mut(110).enumerate() {
             blk[0] = 0x00;
             blk[1] = 0x24;
-            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             for b in blk[2..].iter_mut() {
                 s ^= s << 13;
                 s ^= s >> 7;
@@ -606,7 +648,7 @@ mod tests {
         for (bi, blk) in canon.chunks_exact_mut(rb).enumerate() {
             blk[0] = 0x00;
             blk[1] = 0x24;
-            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             for b in blk[2..].iter_mut() {
                 s ^= s << 13;
                 s ^= s >> 7;
@@ -689,7 +731,7 @@ mod tests {
                 blk[0] = 0x00;
                 blk[1] = 0x24;
                 // свой seed на блок: строки/эксперты должны различаться
-                let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+                let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 for b in blk[2..].iter_mut() {
                     s ^= s << 13;
                     s ^= s >> 7;

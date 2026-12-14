@@ -132,6 +132,79 @@ macro_rules! cuda_backend_vecops {
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
 
+    /// GEMV по одному эксперту банка `nvfp4_rg16`: тот же декод-GEMV, но
+    /// база весов сдвинута на `expert · rows · row_bytes` (CudaView без
+    /// копирования банка). Для декода MoE: 24 запуска на слой вместо
+    /// 960 поэкспертных host-синхронизаций.
+    fn mul_vec_nvfp4_bank(
+        &self,
+        x: &Tensor,
+        bank: &Tensor,
+        expert: usize,
+        rows: usize,
+        gs: f32,
+        y: &Tensor,
+    ) -> Result<(), BackendError> {
+        let Some(p) = bank.as_cuda_generic_packed() else {
+            return Err(BackendError::UnsupportedFormat(
+                "mul_vec_nvfp4_bank: банк не в packed-представлении".into(),
+            ));
+        };
+        if p.fmt != 18 {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "mul_vec_nvfp4_bank: fmt {} вместо 18 (nvfp4_rg16)",
+                p.fmt
+            )));
+        }
+        let k = x.numel();
+        if !k.is_multiple_of(256) {
+            return Err(BackendError::Shape(format!(
+                "mul_vec_nvfp4_bank: k={k} не кратен 256"
+            )));
+        }
+        let want_rb = crate::dtype::WeightFormat::Nvfp4Rg16.row_bytes(k);
+        if p.row_bytes != want_rb {
+            return Err(BackendError::Shape(format!(
+                "mul_vec_nvfp4_bank: row_bytes {} != {want_rb} для k={k}",
+                p.row_bytes
+            )));
+        }
+        if y.numel() != rows {
+            return Err(BackendError::Shape(format!(
+                "mul_vec_nvfp4_bank: y {} != rows {rows}",
+                y.numel()
+            )));
+        }
+        let per = rows * p.row_bytes;
+        let lo = expert
+            .checked_mul(per)
+            .ok_or_else(|| BackendError::Shape("mul_vec_nvfp4_bank: offset overflow".into()))?;
+        let hi = lo + per;
+        if hi > p.data.len() {
+            return Err(BackendError::Shape(format!(
+                "mul_vec_nvfp4_bank: expert {expert} [{lo}, {hi}) за банком {} Б",
+                p.data.len()
+            )));
+        }
+        let view = p.data.slice(lo..hi);
+        let f = self.function("gemv_nvfp4_rg16_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (rows.div_ceil(8) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (n32, k32, rb32) = (rows as i32, k as i32, p.row_bytes as i32);
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda());
+        la.arg(&view);
+        la.arg(y.as_cuda());
+        la.arg(&n32);
+        la.arg(&k32);
+        la.arg(&rb32);
+        la.arg(&gs);
+        unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+    }
+
     fn glu(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         let (rows, d) = (x.shape()[0], x.shape()[1] / 2);
         let n = rows * d;

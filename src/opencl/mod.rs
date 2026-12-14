@@ -20,6 +20,7 @@ use std::ptr;
 pub mod attn;
 pub mod backend;
 pub mod eltwise;
+pub mod embed_quant;
 pub mod experts_cache;
 pub mod gemm_dev;
 pub mod inkling_ops;
@@ -51,18 +52,63 @@ pub fn set_opts_override(v: Option<&str>) {
 }
 
 pub fn opts_override() -> String {
-    let slot = OPTS_OVERRIDE
-        .get_or_init(|| std::sync::Mutex::new(std::env::var("INFER_OCL_OPTS").unwrap_or_default()));
+    // 06.12: помимо «всей строки» INFER_OCL_OPTS — отдельные env для настройки
+    // MoE-ядра (ROWS/NT). Через деплой проброс строки с пробелами не выживает
+    // (env KEY=VAL собирается без кавычек), а отдельные переменные — да.
+    let slot = OPTS_OVERRIDE.get_or_init(|| {
+        let mut s = std::env::var("INFER_OCL_OPTS").unwrap_or_default();
+        for (env, flag) in [
+            ("INKLING_MOE_ROWS", "-DROWS="),
+            ("INKLING_MOE_ROWS_IQ4", "-DROWS_IQ4="),
+            ("INKLING_MOE_NT", "-DNT="),
+        ] {
+            if let Ok(v) = std::env::var(env) {
+                let v = v.trim();
+                if !v.is_empty() {
+                    s.push(' ');
+                    s.push_str(flag);
+                    s.push_str(v);
+                }
+            }
+        }
+        std::sync::Mutex::new(s)
+    });
     slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 static OPTS_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
 
+/// Счётчик запусков ядер (для замеров: на Mali запуск дорогой, и число
+/// запусков на токен — главный рычаг).
+pub static LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Сколько ядер запущено с начала процесса.
+pub fn launches() -> u64 {
+    LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Сколько байт прочитано с устройства и сколько было `clFinish` — для замеров
+/// (на телефоне блокирующие чтения и finish могут доминировать).
+pub static READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FINISHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn read_bytes() -> u64 {
+    READ_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn finishes() -> u64 {
+    FINISHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub const CL_SUCCESS: i32 = 0;
 const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
+// CL_CONTEXT_PLATFORM (0x1084): ICD-загрузчик без явной платформы в свойствах
+// контекста даёт clCreateContext -6 (CL_INVALID_PLATFORM) — тот же урок, что
+// и для libhybris-блоба (runbook_glibc_opencl_libhybris).
+const CL_CONTEXT_PLATFORM: u64 = 0x1084;
 const CL_MEM_READ_ONLY: u64 = 1 << 2;
 const CL_MEM_WRITE_ONLY: u64 = 1 << 1;
 const CL_MEM_COPY_HOST_PTR: u64 = 1 << 5;
 const CL_TRUE: u32 = 1;
+const CL_FALSE: u32 = 0;
 const RTLD_NOW: i32 = 2;
 
 pub type ClPlatformId = *mut c_void;
@@ -173,6 +219,19 @@ pub struct Ocl {
     ctx: ClContext,
     queue: ClQueue,
     dev: ClDeviceId,
+    /// Кэш собранных программ: ключ — хэш (исходник + опции). Без него ядра
+    /// пересобирались НА КАЖДЫЙ вызов, что на NVIDIA упиралось в лимит
+    /// ресурсов драйвера (`clBuildProgram -9999`) и стоило миллисекунды.
+    progs: std::sync::Mutex<std::collections::HashMap<u64, ClProgram>>,
+    /// Пул буферов этого контекста: `alloc`/`Drop` переиспользуют память
+    /// вместо `clCreateBuffer` на каждый тензор forward.
+    pool: std::sync::Arc<tensor::BufferPool>,
+    /// Кэш объектов ядер: `clCreateKernel` дорогой, ключ — (программа, имя).
+    kernels: std::sync::Mutex<std::collections::HashMap<(usize, String), ClKernel>>,
+    /// Хостовые буферы незавершённых неблокирующих записей (`write_at_nb`):
+    /// держим до следующего `finish()`, иначе драйвер читает освобождённую
+    /// память. Сейчас используется догрузкой слотов тира.
+    pub pending_uploads: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 fn ck(rc: i32, what: &str) -> Result<(), String> {
@@ -184,22 +243,111 @@ fn ck(rc: i32, what: &str) -> Result<(), String> {
 }
 
 impl Ocl {
-    /// Открывает `libOpenCL.so.1` (или `libOpenCL.so`), берёт GPU-девайс.
+    /// Открывает библиотеку OpenCL и берёт GPU-девайс. Кандидаты пробуются по
+    /// порядку ДО первой живой платформы: на glibc-узле диспетчер вендора
+    /// (`/vendor/lib64/libOpenCL.so`) открывается, но `clGetPlatformIDs`
+    /// даёт -1001 (egl вне permitted_paths), а блоб из `/data` (ICD-файл или
+    /// прямой путь) работает — поэтому решение принимается по числу платформ.
     pub fn new() -> Result<Self, String> {
-        let mut lib = ptr::null_mut();
-        for name in [
+        let candidates = [
             "libOpenCL.so.1",
             "libOpenCL.so",
             "/vendor/lib64/libOpenCL.so",
-        ] {
-            let c = CString::new(name).unwrap();
-            unsafe { lib = dlopen(c.as_ptr(), RTLD_NOW) };
-            if !lib.is_null() {
-                break;
+            "/data/local/tmp/egl/libGLES_mali.so",
+            "/data/local/tmp/egl/libGLES_mali.so.0",
+        ];
+        let mut last_err = String::from("кандидатов нет");
+        for name in candidates {
+            match Self::with_lib_name(name) {
+                Ok(o) => return Ok(o),
+                Err(e) => {
+                    last_err = format!("{name}: {e}");
+                    eprintln!("opencl: {name} — не подошёл ({e})");
+                }
             }
         }
+        // libhybris (glibc-узлы кластера): Android-блоб открывает ЗАГРУЗЧИК
+        // hybris (`hybris_dlopen`), обычный glibc-dlopen на него не работает;
+        // символы берутся `hybris_dlsym`. Требует LD_PRELOAD=libhybris-common.
+        for name in ["/data/local/tmp/egl/libGLES_mali.so"] {
+            match Self::with_hybris(name) {
+                Ok(o) => return Ok(o),
+                Err(e) => eprintln!("opencl: hybris {name} — не подошёл ({e})"),
+            }
+        }
+        Err(format!("dlopen(libOpenCL) не удался: {last_err}"))
+    }
+
+    /// Открыть блоб через libhybris и собрать `Fns` через `hybris_dlsym`.
+    fn with_hybris(name: &str) -> Result<Self, String> {
+        unsafe fn hybris_sym<T>(lib: *mut c_void, name: &str) -> Result<T, String> {
+            let c = CString::new(name).unwrap();
+            let p = unsafe { dlsym(lib, c.as_ptr()) };
+            if p.is_null() {
+                return Err(format!("нет hybris_{name}"));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&p) })
+        }
+        let c = CString::new(name).unwrap();
+        let hdlopen: unsafe extern "C" fn(*const c_char, i32) -> *mut c_void;
+        let hdlsym: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+        let hlib = unsafe { dlopen(c"libhybris-common.so.1".as_ptr(), RTLD_NOW) };
+        if hlib.is_null() {
+            return Err("libhybris-common.so.1 не загружен (LD_PRELOAD?)".into());
+        }
+        unsafe {
+            hdlopen = hybris_sym(hlib, "dlopen")?;
+            hdlsym = hybris_sym(hlib, "dlsym")?;
+        }
+        let lib = unsafe {
+            hdlopen(c.as_ptr(), 1 /* RTLD_NOW */)
+        };
         if lib.is_null() {
-            return Err("dlopen(libOpenCL) не удался".into());
+            return Err("hybris_dlopen не удался".into());
+        }
+        unsafe fn hsym<T>(
+            hdlsym: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+            lib: *mut c_void,
+            name: &str,
+        ) -> Result<T, String> {
+            let c = CString::new(name).unwrap();
+            let p = unsafe { hdlsym(lib, c.as_ptr()) };
+            if p.is_null() {
+                return Err(format!("hybris_dlsym({name}) пуст"));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&p) })
+        }
+        unsafe {
+            let f = Fns {
+                clGetPlatformIDs: hsym(hdlsym, lib, "clGetPlatformIDs")?,
+                clGetDeviceIDs: hsym(hdlsym, lib, "clGetDeviceIDs")?,
+                clCreateContext: hsym(hdlsym, lib, "clCreateContext")?,
+                clCreateCommandQueue: hsym(hdlsym, lib, "clCreateCommandQueue")?,
+                clCreateBuffer: hsym(hdlsym, lib, "clCreateBuffer")?,
+                clCreateProgramWithSource: hsym(hdlsym, lib, "clCreateProgramWithSource")?,
+                clBuildProgram: hsym(hdlsym, lib, "clBuildProgram")?,
+                clGetProgramBuildInfo: hsym(hdlsym, lib, "clGetProgramBuildInfo")?,
+                clCreateKernel: hsym(hdlsym, lib, "clCreateKernel")?,
+                clSetKernelArg: hsym(hdlsym, lib, "clSetKernelArg")?,
+                clEnqueueNDRangeKernel: hsym(hdlsym, lib, "clEnqueueNDRangeKernel")?,
+                clEnqueueReadBuffer: hsym(hdlsym, lib, "clEnqueueReadBuffer")?,
+                clEnqueueWriteBuffer: hsym(hdlsym, lib, "clEnqueueWriteBuffer")?,
+                clFinish: hsym(hdlsym, lib, "clFinish")?,
+                clReleaseMemObject: hsym(hdlsym, lib, "clReleaseMemObject")?,
+                clReleaseKernel: hsym(hdlsym, lib, "clReleaseKernel")?,
+                clReleaseProgram: hsym(hdlsym, lib, "clReleaseProgram")?,
+                clReleaseCommandQueue: hsym(hdlsym, lib, "clReleaseCommandQueue")?,
+                clReleaseContext: hsym(hdlsym, lib, "clReleaseContext")?,
+            };
+            Self::after_fns(lib, f)
+        }
+    }
+
+    fn with_lib_name(name: &str) -> Result<Self, String> {
+        let c = CString::new(name).unwrap();
+        let lib = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+        if lib.is_null() {
+            return Err("dlopen не удался".into());
         }
         unsafe fn sym<T>(lib: *mut c_void, name: &str) -> Result<T, String> {
             let c = CString::new(name).unwrap();
@@ -237,6 +385,14 @@ impl Ocl {
                 clReleaseCommandQueue: sym(lib, "clReleaseCommandQueue")?,
                 clReleaseContext: sym(lib, "clReleaseContext")?,
             };
+            Self::after_fns(lib, f)
+        }
+    }
+
+    /// Общий хвост инициализации: платформа → GPU → контекст → очередь.
+    /// Один для glibc/ICD-пути и hybris-пути.
+    fn after_fns(lib: *mut c_void, f: Fns) -> Result<Self, String> {
+        unsafe {
             let mut np = 0u32;
             ck(
                 (f.clGetPlatformIDs)(0, ptr::null_mut(), &mut np),
@@ -266,11 +422,22 @@ impl Ocl {
             )?;
             let dev = devs[0];
             let mut e = 0i32;
-            let ctx =
-                (f.clCreateContext)(ptr::null(), 1, &dev, ptr::null(), ptr::null_mut(), &mut e);
+            let props = [CL_CONTEXT_PLATFORM as isize, plat as isize, 0];
+            let ctx = (f.clCreateContext)(
+                props.as_ptr(),
+                1,
+                &dev,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut e,
+            );
             ck(e, "clCreateContext")?;
             let queue = (f.clCreateCommandQueue)(ctx, dev, 0, &mut e);
             ck(e, "clCreateCommandQueue")?;
+            let pool = std::sync::Arc::new(tensor::BufferPool::new(
+                f.clReleaseMemObject,
+                256 * 1024 * 1024,
+            ));
             Ok(Self {
                 lib,
                 f,
@@ -279,6 +446,10 @@ impl Ocl {
                 ctx,
                 queue,
                 dev,
+                progs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                kernels: std::sync::Mutex::new(std::collections::HashMap::new()),
+                pending_uploads: std::sync::Mutex::new(Vec::new()),
+                pool,
             })
         }
     }
@@ -388,6 +559,19 @@ impl Ocl {
     /// Собирает программу с опциями компилятора (`-DROWS=8 -DNT=64 …`).
     /// Нужно для замеров вариантов одного ядра без правки исходника.
     pub fn program_opts(&self, src: &str, opts: &str) -> Result<ClProgram, String> {
+        // Кэш: одна сборка на (исходник, опции). Без него каждый вызов опа
+        // компилировал ядро заново — на NVIDIA это упиралось в лимит ресурсов
+        // драйвера (-9999), на Mali стоило ~1 мс на запуск.
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut h);
+        opts.hash(&mut h);
+        let key = h.finish();
+        if let Ok(g) = self.progs.lock()
+            && let Some(p) = g.get(&key)
+        {
+            return Ok(*p);
+        }
         let cs = CString::new(src).map_err(|e| e.to_string())?;
         let copts = CString::new(opts).map_err(|e| e.to_string())?;
         let ptrs = [cs.as_ptr()];
@@ -423,14 +607,28 @@ impl Ocl {
             let msg = String::from_utf8_lossy(&log[..n.min(log.len())]).into_owned();
             return Err(format!("clBuildProgram rc={rc}\n{msg}"));
         }
+        if let Ok(mut g) = self.progs.lock() {
+            g.insert(key, prog);
+        }
         Ok(prog)
     }
 
+    /// Объект ядра по имени в программе. Кэшируется: `clCreateKernel` на Mali
+    /// стоит сотни микросекунд, а ядро создавалось на КАЖДЫЙ вызов опа.
     pub fn kernel(&self, prog: ClProgram, name: &str) -> Result<ClKernel, String> {
+        let key = (prog as usize, name.to_string());
+        if let Ok(g) = self.kernels.lock()
+            && let Some(k) = g.get(&key)
+        {
+            return Ok(*k);
+        }
         let c = CString::new(name).unwrap();
         let mut e = 0i32;
         let k = unsafe { (self.f.clCreateKernel)(prog, c.as_ptr(), &mut e) };
         ck(e, "clCreateKernel")?;
+        if let Ok(mut g) = self.kernels.lock() {
+            g.insert(key, k);
+        }
         Ok(k)
     }
 
@@ -446,6 +644,7 @@ impl Ocl {
     }
 
     pub fn run(&self, k: ClKernel, global: usize, local: usize) -> Result<(), String> {
+        LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let g = [global];
         let l = [local];
         ck(
@@ -519,6 +718,10 @@ impl Ocl {
     }
 
     pub fn read<T: Copy>(&self, buf: ClMem, out: &mut [T]) -> Result<(), String> {
+        READ_BYTES.fetch_add(
+            std::mem::size_of_val(out) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         ck(
             unsafe {
                 (self.f.clEnqueueReadBuffer)(
@@ -538,6 +741,7 @@ impl Ocl {
     }
 
     pub fn finish(&self) -> Result<(), String> {
+        FINISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ck(unsafe { (self.f.clFinish)(self.queue) }, "clFinish")
     }
 
@@ -552,25 +756,29 @@ impl Ocl {
 
     // ── device-хранилище (см. `tensor.rs`) ──────────────────────────────
 
-    /// Буфер в VRAM под `len` элементов по `elem_bytes` байт.
+    /// Буфер в VRAM под `len` элементов по `elem_bytes` байт. Сначала берём
+    /// готовый из пула контекста (см. `BufferPool`), иначе создаём.
     pub fn alloc(&self, len: usize, elem_bytes: usize) -> Result<tensor::OclTensor, String> {
+        let bytes = len * elem_bytes;
+        if let Some(buf) = self.pool.take(bytes) {
+            return Ok(tensor::OclTensor::new(
+                buf,
+                len,
+                elem_bytes,
+                self.pool.clone(),
+            ));
+        }
         let mut e = 0i32;
         let buf = unsafe {
-            (self.f.clCreateBuffer)(
-                self.ctx,
-                CL_MEM_READ_ONLY,
-                len * elem_bytes,
-                ptr::null_mut(),
-                &mut e,
-            )
+            (self.f.clCreateBuffer)(self.ctx, CL_MEM_READ_ONLY, bytes, ptr::null_mut(), &mut e)
         };
         ck(e, "clCreateBuffer(alloc)")?;
-        Ok(tensor::OclTensor {
+        Ok(tensor::OclTensor::new(
             buf,
             len,
             elem_bytes,
-            rel: self.f.clReleaseMemObject,
-        })
+            self.pool.clone(),
+        ))
     }
 
     /// Записать данные хоста в буфер устройства.
@@ -595,6 +803,76 @@ impl Ocl {
                 )
             },
             "clEnqueueWriteBuffer",
+        )
+    }
+
+    /// Запись КУСКА буфера по смещению (блоб эксперта в свой слот дискового
+    /// тира): полный буфер слотов не переupload'им на каждый вызов.
+    /// Неблокирующая запись в буфер (CL_FALSE). ВАЖНО: `data` должны жить до
+    /// завершения команды — вызывающий держит их в `pending_uploads` до
+    /// следующего `finish()`. Нужна для догрузки слотов тира: до 16 блокирующих
+    /// записей по 2,28 МБ на визит давали десятки мс простоя у Adreno.
+    pub fn write_at_nb(
+        &self,
+        t: &tensor::OclTensor,
+        byte_off: usize,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let total = t.len * t.elem_bytes;
+        if byte_off + data.len() > total {
+            return Err(format!(
+                "write_at_nb: {} + {} за концом буфера {total}",
+                byte_off,
+                data.len()
+            ));
+        }
+        ck(
+            unsafe {
+                (self.f.clEnqueueWriteBuffer)(
+                    self.queue,
+                    t.buf,
+                    CL_FALSE,
+                    byte_off,
+                    data.len(),
+                    data.as_ptr() as *const c_void,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            "clEnqueueWriteBuffer(nb)",
+        )
+    }
+
+    pub fn write_at(
+        &self,
+        t: &tensor::OclTensor,
+        byte_off: usize,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let total = t.len * t.elem_bytes;
+        if byte_off + data.len() > total {
+            return Err(format!(
+                "write_at: {} + {} за концом буфера {total}",
+                byte_off,
+                data.len()
+            ));
+        }
+        ck(
+            unsafe {
+                (self.f.clEnqueueWriteBuffer)(
+                    self.queue,
+                    t.buf,
+                    CL_TRUE,
+                    byte_off,
+                    data.len(),
+                    data.as_ptr() as *const c_void,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            "clEnqueueWriteBuffer(at)",
         )
     }
 

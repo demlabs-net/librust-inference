@@ -88,9 +88,10 @@ pub enum DevExperts {
         gate: Tensor, // [E*inter, h]
         up: Tensor,   // [E*inter, h]
         down: Tensor, // [E*h, inter]
-        gate_gs: Tensor,
-        up_gs: Tensor,
-        down_gs: Tensor,
+        /// per-expert global scales (host): для GEMV по эксперту — скаляр.
+        gate_gs: Vec<f32>,
+        up_gs: Vec<f32>,
+        down_gs: Vec<f32>,
     },
 }
 
@@ -817,30 +818,6 @@ impl DevModel {
         let mut logits = b.zeros(vec![t, e_count])?;
         gemm_nt(b, x, &w.gate, &mut logits)?;
         let lv = b.to_cpu_f32(&logits)?;
-        // shared-эксперт
-        let mut sg_t = b.zeros(vec![t, si])?;
-        gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
-        let mut su_t = b.zeros(vec![t, si])?;
-        gemm_nt(b, x, &w.shared_up, &mut su_t)?;
-        let s_g = b.to_cpu_f32(&sg_t)?;
-        let s_u = b.to_cpu_f32(&su_t)?;
-        let mut sact = vec![0.0f32; t * si];
-        for r in 0..t {
-            for j in 0..si {
-                let g = s_g[r * si + j];
-                let u = s_u[r * si + j];
-                sact[r * si + j] = (g / (1.0 + (-g).exp())) * u;
-            }
-        }
-        let sat = b.from_cpu_f32(&sact, vec![t, si])?;
-        let mut shared = b.zeros(vec![t, h])?;
-        gemm_nt(b, &sat, &w.shared_down, &mut shared)?;
-        let sv = b.to_cpu_f32(&shared)?;
-        let mut gtw = b.zeros(vec![t, 1])?;
-        gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
-        let gw = b.to_cpu_f32(&gtw)?;
-
-        // роутинг: softmax по всем, top-k (ничьи — меньший индекс), ренорм
         let mut routings: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(t);
         for r in 0..t {
             let mut probs = vec![0.0f32; e_count];
@@ -866,38 +843,56 @@ impl DevModel {
             routings.push((sel, ws));
         }
 
-        let mut out = vec![0.0f32; t * h];
+        // shared-эксперт — весь на устройстве
+        let mut sg_t = b.zeros(vec![t, si])?;
+        gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
+        let mut su_t = b.zeros(vec![t, si])?;
+        gemm_nt(b, x, &w.shared_up, &mut su_t)?;
+        let mut sg_act = b.zeros(vec![t, si])?;
+        b.silu(&sg_t, &mut sg_act)?;
+        let mut sact = b.zeros(vec![t, si])?;
+        b.mul(&sg_act, &su_t, &mut sact)?;
+        let mut sdown = b.zeros(vec![t, h])?;
+        gemm_nt(b, &sact, &w.shared_down, &mut sdown)?;
+        let mut gtw = b.zeros(vec![t, 1])?;
+        gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
+        let mut gsig = b.zeros(vec![t, 1])?;
+        b.sigmoid(&gtw, &mut gsig)?;
+        let mut shared = b.zeros(vec![t, h])?;
+        b.mul_rows(&sdown, &gsig.view(vec![t]), &mut shared)?;
+
+        // маршрутизированные эксперты → [1, t, h]
+        let mut routed = b.zeros(vec![1, t, h])?;
         match &w.experts {
             DevExperts::F32 { gate_up, down } => {
-                // все эксперты сразу (малая фикстура)
+                // все эксперты батчем (малая фикстура)
                 let mut expert_out: Vec<Vec<f32>> = Vec::with_capacity(e_count);
                 for (gu, dn) in gate_up.iter().zip(down.iter()) {
                     let mut gu_t = b.zeros(vec![t, 2 * inter])?;
                     gemm_nt(b, x, gu, &mut gu_t)?;
-                    let gv = b.to_cpu_f32(&gu_t)?;
-                    let mut act = vec![0.0f32; t * inter];
-                    for r in 0..t {
-                        for j in 0..inter {
-                            let g = gv[r * 2 * inter + j];
-                            let u = gv[r * 2 * inter + inter + j];
-                            act[r * inter + j] = (g / (1.0 + (-g).exp())) * u;
-                        }
-                    }
-                    let at = b.from_cpu_f32(&act, vec![t, inter])?;
+                    let mut g = b.zeros(vec![t, inter])?;
+                    let mut u = b.zeros(vec![t, inter])?;
+                    b.slice_last(&gu_t, &mut g, 0)?;
+                    b.slice_last(&gu_t, &mut u, inter)?;
+                    let mut sg = b.zeros(vec![t, inter])?;
+                    b.silu(&g, &mut sg)?;
+                    let mut act = b.zeros(vec![t, inter])?;
+                    b.mul(&sg, &u, &mut act)?;
                     let mut oe = b.zeros(vec![t, h])?;
-                    gemm_nt(b, &at, dn, &mut oe)?;
+                    gemm_nt(b, &act, dn, &mut oe)?;
                     expert_out.push(b.to_cpu_f32(&oe)?);
                 }
                 for r in 0..t {
                     let (sel, ws) = &routings[r];
-                    let gsc = 1.0 / (1.0 + (-gw[r]).exp());
-                    for i in 0..h {
-                        let mut acc = 0.0f32;
-                        for (k, &e) in sel.iter().enumerate() {
-                            acc += ws[k] * expert_out[e][r * h + i];
+                    let mut acc = vec![0.0f32; h];
+                    for (k, &e) in sel.iter().enumerate() {
+                        let wt = ws[k];
+                        for i in 0..h {
+                            acc[i] += wt * expert_out[e][r * h + i];
                         }
-                        out[r * h + i] = acc + gsc * sv[r * h + i];
                     }
+                    let row = b.from_cpu_f32(&acc, vec![1, 1, h])?;
+                    b.row_write(&routed, &row, r)?;
                 }
             }
             DevExperts::Nvfp4 {
@@ -908,37 +903,40 @@ impl DevModel {
                 up_gs,
                 down_gs,
             } => {
-                // реальные банки: поэкспертный GEMV через nvfp4-ядро
-                let one = b.from_cpu_f32(&[1.0f32], vec![1])?;
+                // декод-GEMV по выбранным экспертам: без host-синхронизаций
                 for r in 0..t {
                     let (sel, ws) = &routings[r];
                     let xr = b.row_view(x, t, h, r)?; // [1,1,h]
-                    let gsc = 1.0 / (1.0 + (-gw[r]).exp());
-                    let mut acc_row = vec![0.0f32; h];
-                    for (k, &e) in sel.iter().enumerate() {
-                        let ids = b.from_cpu_f32(&[e as f32], vec![1])?;
+                    let mut tmp = b.zeros(vec![1, w.top_k, h])?;
+                    for (kidx, &e) in sel.iter().enumerate() {
                         let mut g = b.zeros(vec![inter])?;
-                        b.moe_experts_mv_nvfp4(&xr, gate, &ids, &one, gate_gs, &mut g, inter, 1)?;
+                        b.mul_vec_nvfp4_bank(&xr, gate, e, inter, gate_gs[e], &mut g)?;
                         let mut u = b.zeros(vec![inter])?;
-                        b.moe_experts_mv_nvfp4(&xr, up, &ids, &one, up_gs, &mut u, inter, 1)?;
+                        b.mul_vec_nvfp4_bank(&xr, up, e, inter, up_gs[e], &mut u)?;
                         let mut sg = b.zeros(vec![inter])?;
                         b.silu(&g, &mut sg)?;
                         let mut act = b.zeros(vec![inter])?;
                         b.mul(&sg, &u, &mut act)?;
-                        let tw = b.from_cpu_f32(&[ws[k]], vec![1])?;
                         let mut ye = b.zeros(vec![h])?;
-                        b.moe_experts_mv_nvfp4(&act, down, &ids, &tw, down_gs, &mut ye, h, 1)?;
-                        let yv = b.to_cpu_f32(&ye)?;
-                        for i in 0..h {
-                            acc_row[i] += yv[i];
-                        }
+                        b.mul_vec_nvfp4_bank(&act, down, e, h, down_gs[e], &mut ye)?;
+                        let yr = ye.view(vec![1, 1, h]);
+                        b.row_write(&tmp, &yr, kidx)?;
                     }
-                    for i in 0..h {
-                        out[r * h + i] = acc_row[i] + gsc * sv[r * h + i];
-                    }
+                    let wts = b.from_cpu_f32(ws, vec![1, w.top_k])?;
+                    let acc = b.inkling_moe_acc(
+                        &tmp.view(vec![w.top_k, h]),
+                        &wts,
+                        1,
+                        w.top_k,
+                        h,
+                    )?;
+                    b.row_write(&routed, &acc.view(vec![1, 1, h]), r)?;
                 }
             }
         }
-        b.from_cpu_f32(&out, vec![t, h])
+
+        let mut out = b.zeros(vec![1, t, h])?;
+        b.add(&shared.view(vec![1, t, h]), &routed, &mut out)?;
+        Ok(out.view(vec![t, h]))
     }
 }

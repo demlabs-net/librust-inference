@@ -39,9 +39,16 @@ impl OclBackend {
 impl Backend for OclBackend {
     fn zeros(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
+        // «Память под выход»: почти все опы пишут результат целиком, поэтому
+        // зануление — лишний запуск ядра (на Mali 733 из 1366 запусков на
+        // токен были именно нулями). Где нули правда нужны — `zeros_clean`.
         let t = self.ocl.alloc(n, 4).map_err(Self::kerr)?;
-        // «zeros» обязан быть нулями: состояния свёрток и KV читаются до
-        // первой записи, а аллоцированная память содержит мусор.
+        Ok(Tensor::from_ocl(t, shape))
+    }
+
+    fn zeros_clean(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        let n: usize = shape.iter().product();
+        let t = self.ocl.alloc(n, 4).map_err(Self::kerr)?;
         super::eltwise::zero(&self.ocl, &t).map_err(Self::kerr)?;
         Ok(Tensor::from_ocl(t, shape))
     }
@@ -59,6 +66,54 @@ impl Backend for OclBackend {
     fn to_cpu_f32(&self, t: &Tensor) -> Result<Vec<f32>, BackendError> {
         self.ocl.download_f32(t.as_ocl()).map_err(Self::kerr)
     }
+
+    /// Потоковая заливка квантованного тензора в f32: блок строк → деквант
+    /// на хосте → write_at в device-буфер. Пик = device + один блок.
+    /// Спасает `token_embd.weight` (201024×2304): полная f32-копия и на
+    /// хосте, и на устройстве — 3,7 ГБ, и на телефоне это выбивало ION-кучу
+    /// (ядро Samsung паниковало в `ion_oom_notifier`).
+    fn upload_weight_as_f32_streamed(
+        &self,
+        t: &crate::weights_map::WeightTensor<'_>,
+    ) -> Result<Tensor, BackendError> {
+        let rows = *t.shape.first().unwrap_or(&0) as usize;
+        let cols = *t.shape.last().unwrap_or(&0) as usize;
+        if rows == 0 || cols == 0 {
+            return Err(BackendError::Shape(format!(
+                "{}: форма {:?} не годится для потоковой заливки",
+                t.name, t.shape
+            )));
+        }
+        let dev = Tensor::from_ocl(
+            self.ocl.alloc(rows * cols, 4).map_err(Self::kerr)?,
+            vec![rows, cols],
+        );
+        // Блок ~8 МБ готового f32: у 2304-колоночного тензора это ~870 строк.
+        let chunk = ((8 << 20) / (cols * 4)).clamp(1, rows);
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let r1 = (r0 + chunk).min(rows);
+            let host = crate::weights_map::dequant_f32_rows(t, r0, r1);
+            if host.len() != (r1 - r0) * cols {
+                return Err(BackendError::Shape(format!(
+                    "{}: строки {r0}..{r1} дали {} значений, ждали {}",
+                    t.name,
+                    host.len(),
+                    (r1 - r0) * cols
+                )));
+            }
+            // SAFETY: f32-срез переинтерпретируется как байты того же размера
+            // для clEnqueueWriteBuffer; выравнивание f32 достаточно (4 байта).
+            let bytes: &[u8] =
+                unsafe { std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), host.len() * 4) };
+            self.ocl
+                .write_at(dev.as_ocl(), r0 * cols * 4, bytes)
+                .map_err(Self::kerr)?;
+            r0 = r1;
+        }
+        Ok(dev)
+    }
+
     fn gemm(&self, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedFormat(
             "gemm: OpenCL-бэкенд ещё не умеет — нужен GPU-путь".into(),
@@ -107,7 +162,12 @@ impl Backend for OclBackend {
         let code = format.quant_fmt_code().ok_or_else(|| {
             BackendError::UnsupportedFormat(format!("from_quantized: формат {format:?} без кода"))
         })?;
-        let cols = shape.first().copied().unwrap_or(0);
+        // cols — ПОСЛЕДНЯЯ ось: shape = [rows, cols] (контракт трейта, так же
+        // считает дефолтная реализация через dequant_f32). Раньше здесь стоял
+        // shape.first() — row_bytes считался от числа СТРОК, и gather/embed
+        // по упакованной таблице читал мусор (поймано тестом
+        // opencl_backend_embedding_quant_dispatch, 04.12).
+        let cols = shape.last().copied().unwrap_or(0);
         let rb = format.row_bytes(cols);
         if data.len() != shape.iter().product::<usize>().max(1) / cols.max(1) * rb {
             // размер проверяем мягко: строки × row_bytes
@@ -119,6 +179,7 @@ impl Backend for OclBackend {
                 fmt: code,
                 row_bytes: rb,
                 store: None,
+                slots: None,
             },
             shape,
         ))
@@ -137,6 +198,7 @@ impl Backend for OclBackend {
                 fmt,
                 row_bytes,
                 store: None,
+                slots: None,
             },
             shape,
         ))
@@ -168,6 +230,12 @@ impl Backend for OclBackend {
             slots,
         )
         .map_err(Self::kerr)?;
+        // Горячий набор: N самых частых экспертов слоя не вытесняются LRU.
+        let pin = std::env::var("INKLING_EXPERT_PIN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let store = store.with_pin(pin).map_err(Self::kerr)?;
         // данных в VRAM нет: заглушка на 1 элемент, веса поднимаются из стора
         let dummy = self.ocl.upload_bytes(&[0u8; 4]).map_err(Self::kerr)?;
         Ok(Tensor::from_ocl_packed(
@@ -176,6 +244,7 @@ impl Backend for OclBackend {
                 fmt,
                 row_bytes,
                 store: Some(Arc::new(Mutex::new(store))),
+                slots: Some(Arc::new(Mutex::new(None))),
             },
             shape,
         ))
@@ -236,6 +305,10 @@ impl Backend for OclBackend {
     }
     fn sigmoid(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         super::eltwise::sigmoid(&self.ocl, x.as_ocl(), y.as_ocl()).map_err(Self::kerr)
+    }
+    fn sigmoid_mul(&self, x: &Tensor, gate: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        super::eltwise::sigmoid_mul(&self.ocl, x.as_ocl(), gate.as_ocl(), y.as_ocl())
+            .map_err(Self::kerr)
     }
     fn tanh(&self, x: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         Err(BackendError::UnsupportedFormat(
@@ -322,6 +395,43 @@ impl Backend for OclBackend {
             .map_err(Self::kerr)
     }
 
+    fn kv_update2(
+        &self,
+        dst_k: &Tensor,
+        dst_v: &Tensor,
+        src_k: &Tensor,
+        src_v: &Tensor,
+        pos: usize,
+    ) -> Result<(), BackendError> {
+        // K и V — одинаковой формы; проверяем обе пары и пишем одним ядром.
+        for (dst, src) in [(dst_k, src_k), (dst_v, src_v)] {
+            let (b, tq, d) = (src.shape()[0], src.shape()[1], src.shape()[2]);
+            let cap = dst.shape()[1];
+            if dst.shape()[0] != b || dst.shape()[2] != d || pos + tq > cap {
+                return Err(BackendError::Shape(format!(
+                    "kv_update2: dst{:?} src{:?} pos={pos}",
+                    dst.shape(),
+                    src.shape()
+                )));
+            }
+        }
+        let (b, tq, d) = (src_k.shape()[0], src_k.shape()[1], src_k.shape()[2]);
+        let cap = dst_k.shape()[1];
+        super::eltwise::kv_update2(
+            &self.ocl,
+            dst_k.as_ocl(),
+            dst_v.as_ocl(),
+            src_k.as_ocl(),
+            src_v.as_ocl(),
+            b,
+            tq,
+            d,
+            cap,
+            pos,
+        )
+        .map_err(Self::kerr)
+    }
+
     // ── операции на ядрах ────────────────────────────────────────────────
 
     fn rmsnorm(&self, x: &Tensor, w: &Tensor, y: &Tensor, eps: f32) -> Result<(), BackendError> {
@@ -365,6 +475,67 @@ impl Backend for OclBackend {
             cols,
         )
         .map_err(Self::kerr)
+    }
+
+    fn embedding_quant(&self, idx: &[u32], table: &Tensor, y: &Tensor) -> Result<(), BackendError> {
+        // Упакованная таблица (from_quantized/from_cpu_packed) деквантуется на
+        // лету ядром gather_rows_iq3s — ~199 МБ в VRAM вместо 1,85 ГБ f32
+        // (из-за f32 первый шард на S21 трижды уходил в ребут, 04.12).
+        // f32-таблица (CPU/CUDA-фоллбэк) идёт обычным gather.
+        if !table.is_ocl_packed() {
+            return self.embedding(idx, table, y);
+        }
+        let p = table.as_ocl_packed();
+        const FMT_Q8_0: u32 = 1; // см. dtype.rs: единая таблица кодов форматов
+        const FMT_IQ3_S: u32 = 3;
+        let cols = *table.shape().last().unwrap_or(&0);
+        let i32v: Vec<i32> = idx.iter().map(|&v| v as i32).collect();
+        let idxbuf = self.ocl.alloc(i32v.len(), 4).map_err(Self::kerr)?;
+        self.ocl.write_buf(&idxbuf, &i32v).map_err(Self::kerr)?;
+        let yb = y.as_ocl();
+        match p.fmt {
+            FMT_Q8_0 => {
+                let bpr = p.row_bytes / 34;
+                if bpr * 34 != p.row_bytes || cols % 32 != 0 {
+                    return Err(BackendError::Shape(format!(
+                        "embedding_quant(q8_0): rb={} не кратен 34 или строк {cols} не кратно 32",
+                        p.row_bytes
+                    )));
+                }
+                super::embed_quant::gather_rows_q8_0(
+                    &self.ocl,
+                    &idxbuf,
+                    p.data.as_ref(),
+                    yb,
+                    idx.len(),
+                    cols,
+                    bpr,
+                )
+                .map_err(Self::kerr)
+            }
+            FMT_IQ3_S => {
+                let bpr = p.row_bytes / 110;
+                if bpr * 110 != p.row_bytes || cols % 256 != 0 {
+                    return Err(BackendError::Shape(format!(
+                        "embedding_quant(iq3_s): rb={} не кратен 110 или строк {cols} не кратно 256",
+                        p.row_bytes
+                    )));
+                }
+                super::embed_quant::gather_rows_iq3s(
+                    &self.ocl,
+                    &idxbuf,
+                    p.data.as_ref(),
+                    yb,
+                    idx.len(),
+                    cols,
+                    bpr,
+                )
+                .map_err(Self::kerr)
+            }
+            other => Err(BackendError::UnsupportedFormat(format!(
+                "embedding_quant: формат {other} не поддержан (есть Q8_0={FMT_Q8_0}, IQ3_S={FMT_IQ3_S})"
+            ))),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -551,8 +722,31 @@ impl Backend for OclBackend {
         dim: usize,
         t: f32,
     ) -> Result<Tensor, BackendError> {
+        self.inkling_clip_heads_off(x, scale, heads, dim, t, 0)
+    }
+
+    /// Клип со смещением столбца: вход `x` может быть шире [T, xstride], клип
+    /// берёт окно `[off, off + heads·dim)` — так режется слитная проекция q‖rel
+    /// (у OpenCL нет вид-тензоров со смещением). Выход всегда [T, heads·dim].
+    fn inkling_clip_heads_off(
+        &self,
+        x: &Tensor,
+        scale: Option<&Tensor>,
+        heads: usize,
+        dim: usize,
+        t: f32,
+        off: usize,
+    ) -> Result<Tensor, BackendError> {
         let rows = x.shape()[0];
-        let y = self.zeros(x.shape().to_vec())?;
+        let xstride = *x.shape().last().unwrap_or(&0);
+        let want = (off + heads * dim).min(xstride);
+        if off >= xstride || want != off + heads * dim {
+            return Err(BackendError::Shape(format!(
+                "inkling_clip_heads_off: окно [{off}, {off}+{}) вне входа шириной {xstride}",
+                heads * dim
+            )));
+        }
+        let y = self.zeros(vec![rows, heads * dim])?;
         // без per-channel множителя ядро всё равно биндит буфер — даём единицы
         let dummy = self
             .ocl
@@ -572,6 +766,8 @@ impl Backend for OclBackend {
             dim,
             t,
             scale.is_some(),
+            xstride,
+            off,
         )
         .map_err(Self::kerr)?;
         Ok(y)
@@ -961,41 +1157,129 @@ impl Backend for OclBackend {
         // не лежат — поднимаем только выбранных экспертов в LRU-слоты и отдаём
         // ядру карту «эксперт → слот».
         let store = packed.as_ref().and_then(|p| p.store.clone());
-        let mut slots_buf = None;
+        let mut slots_buf: Option<std::sync::Arc<super::tensor::OclTensor>> = None;
         let mut e2s_buf = None;
         if let Some(arc) = store {
             let mut st = arc
                 .lock()
                 .map_err(|_| BackendError::Shape("ExpertStore: отравленный мьютекс".into()))?;
-            let sp = st.plan(&idv).map_err(Self::kerr)?;
-            if st.blob_bytes() != out_rows * rb {
+            let blob = st.blob_bytes();
+            if blob != out_rows * rb {
                 return Err(BackendError::Shape(format!(
-                    "ExpertStore: блоб {} против out_rows·row_bytes = {}",
-                    st.blob_bytes(),
+                    "ExpertStore: блоб {blob} против out_rows·row_bytes = {}",
                     out_rows * rb
                 )));
             }
-            let bytes = st.slots_bytes();
-            if std::env::var("INKLING_EXPERT_STATS").is_ok() {
-                eprintln!(
-                    "тир: пар {} разных {} слотов {} попаданий {} промахов {} загрузок {}",
-                    n_pairs,
-                    sp.e2s.iter().filter(|&&v| v >= 0).count(),
-                    st.cap().0,
-                    st.hits,
-                    st.misses,
-                    sp.loads.len()
-                );
+            let cap = st.cap().0;
+            let slot_sz = out_rows * rb;
+            let stats = std::env::var("INKLING_EXPERT_STATS").is_ok();
+            // Кэш слот-буфера в OclPacked.slots: полный upload один раз,
+            // дальше — догрузка ТОЛЬКО промахов (write_at по смещению слота).
+            // Полный залив слотов на каждом визите = 73 МБ (gate_up, 32×2.28)
+            // + 36 МБ (down, 32×1.14) UMA-копий — это и съедало большую часть
+            // «медленного» MoE (TPS-профиль 02.12: gate_up 0,6 ГБ/с).
+            let cell = packed.as_ref().and_then(|p| p.slots.clone());
+            let cached = cell
+                .as_ref()
+                .and_then(|c| c.lock().map(|g| g.clone()).ok())
+                .flatten();
+            let need_full = cached
+                .as_ref()
+                .map(|t| t.len * t.elem_bytes != slot_sz * cap)
+                .unwrap_or(true);
+            // 10.12: зеркала слотов на хосте больше нет — оно удваивало память
+            // тира (48 слотов × 10 слоёв = 1,6 ГБ на S21). Буферы живут один
+            // вызов, поэтому буфер слотов в VRAM обязан быть непрерывным
+            // владельцем резидентов: нет буфера (или не того размера) —
+            // резидентов стора в нём нет, и стор сбрасывается до plan().
+            if need_full {
+                st.invalidate();
             }
-            drop(st);
-            slots_buf = Some(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
+            let sp = st.plan(&idv).map_err(Self::kerr)?;
+            // Промахи и полный снимок собираем под мьютексом (plan() уже
+            // прочитал блобы pread'ом), GPU-вызовы — после drop. Буфер промаха
+            // переезжает в pending_uploads движением, без копии.
+            let uploads: Vec<(usize, Vec<u8>)> = if need_full {
+                Vec::new()
+            } else {
+                sp.loads
+                    .iter()
+                    .filter_map(|(slot, _)| st.take_bytes(*slot).map(|b| (*slot, b)))
+                    .collect()
+            };
             let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
             for v in &sp.e2s {
                 e2s.extend_from_slice(&v.to_le_bytes());
             }
+            let full: Option<Vec<u8>> = if need_full {
+                Some(st.slots_bytes())
+            } else {
+                None
+            };
+            let npin = st.pinned().len();
+            let repins = st.repins;
+            drop(st);
+            if stats {
+                eprintln!(
+                    "тир: пар {} слоты {} догрузок {} полный={} закреплено {} смен {}",
+                    n_pairs,
+                    cap,
+                    sp.loads.len(),
+                    need_full,
+                    npin,
+                    repins
+                );
+            }
             e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
+            if let Some(bytes) = full {
+                let t = std::sync::Arc::new(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
+                if let Some(c) = &cell {
+                    *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+                }
+                slots_buf = Some(t);
+            } else {
+                let t = cached.expect("need_full=false, а кэша нет");
+                // 08.12: неблокирующие записи. До 16 записей по 2,28 МБ на
+                // визит блокировали хост (десятки мс простоя у Adreno).
+                // Очередь in-order: ядро gemv стартует строго после записей,
+                // а хостовые буферы держим в `pending_uploads` до следующего
+                // finish(). Прежние — снимаем безопасно: finish() завершает
+                // и их команды, ведь они были в той же очереди раньше.
+                {
+                    let mut pend = self
+                        .ocl
+                        .pending_uploads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !pend.is_empty() {
+                        drop(pend);
+                        self.ocl.finish().map_err(Self::kerr)?;
+                        pend = self
+                            .ocl
+                            .pending_uploads
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        pend.clear();
+                    }
+                }
+                for (slot, bytes) in uploads {
+                    self.ocl
+                        .write_at_nb(&t, slot * slot_sz, &bytes)
+                        .map_err(|e| {
+                            BackendError::Shape(format!(
+                                "ExpertStore: write_at_nb слота {slot}: {e}"
+                            ))
+                        })?;
+                    self.ocl
+                        .pending_uploads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(bytes);
+                }
+                slots_buf = Some(t);
+            }
         }
-        let wdev = match (&slots_buf, &packed) {
+        let wdev: &super::tensor::OclTensor = match (&slots_buf, &packed) {
             (Some(b), _) => b,
             (None, Some(p)) => p.data.as_ref(),
             (None, None) => {
@@ -1153,6 +1437,7 @@ mod tests {
                 fmt: 3,
                 row_bytes: rb,
                 store: Some(store.clone()),
+                slots: Some(Arc::new(Mutex::new(None))),
             },
             vec![e_total * out_rows, k],
         );

@@ -151,7 +151,8 @@ fn load_bf16_as_f32(
     b.from_cpu_f32(&v, shape).map_err(|e| be(name, e))
 }
 
-/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E].
+/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E]
+/// (глобальные скейлы остаются на хосте: декод-GEMV по эксперту берёт скаляр).
 fn load_bank(
     b: &dyn Backend,
     n: &Ninfer,
@@ -160,7 +161,7 @@ fn load_bank(
     e_count: usize,
     rows: usize,
     cols: usize,
-) -> Result<(Tensor, Tensor), String> {
+) -> Result<(Tensor, Vec<f32>), String> {
     let (got, fmt) = shape_of(n, name)?;
     let want = vec![e_count, rows, cols];
     if got != want {
@@ -187,8 +188,7 @@ fn load_bank(
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    let gs_t = b.from_cpu_f32(&gs, vec![e_count]).map_err(|e| be(gs_name, e))?;
-    Ok((w, gs_t))
+    Ok((w, gs))
 }
 
 /// Склеить PLE-шарды FP8 в одну таблицу [rows, hd] + глобальный скейл.

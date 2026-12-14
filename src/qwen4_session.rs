@@ -97,6 +97,20 @@ impl DevSession {
         let width = hc * h;
         let eps = cfg.eps;
         let pos0 = self.pos;
+        // QWEN4_PROF=1 — постадийный профиль одного вызова (синк на границах
+        // стадий: цифры честные по GPU, но меняют асинхронность).
+        let prof = std::env::var("QWEN4_PROF").is_ok();
+        let mut p = [0.0f64; 9];
+        let mut mark = std::time::Instant::now();
+        macro_rules! stage {
+            ($i:expr) => {
+                if prof {
+                    b.synchronize()?;
+                    p[$i] += mark.elapsed().as_secs_f64();
+                    mark = std::time::Instant::now();
+                }
+            };
+        }
 
         // ngram-id новых позиций (история — всё, что уже обработано)
         let mut tokens_all = Vec::with_capacity(self.tokens.len() + t);
@@ -147,6 +161,7 @@ impl DevSession {
         };
         let ple_emb = ple_emb.view(vec![t, ple_dim]);
 
+        stage!(0);
         // заранее вырастить KV под pos0+t (без цепочки переливов в слоях)
         for c in self.kv.iter_mut().flatten() {
             c.ensure(b, pos0 + t)?;
@@ -170,8 +185,10 @@ impl DevSession {
                 let mut nx = b.zeros(vec![t, width])?;
                 b.add(&x, &ple_add, &mut nx)?;
                 x = nx;
+                stage!(1);
             }
             let (mixed, inj) = model.hc(b, &layer.attn_hc, &x, t, h, hc, eps)?;
+            stage!(2);
             let block = if let Some(g) = layer.gdn.as_ref() {
                 model.gdn_forward_state(b, g, &mixed, t, h, eps, self.gdn[i].as_mut())?
             } else if let Some(a) = layer.attn.as_ref() {
@@ -179,13 +196,26 @@ impl DevSession {
             } else {
                 return Err(BackendError::Shape("слой без GDN и attention".into()));
             };
+            stage!(3);
             x = model.inject(b, &x, &block, &inj, t, h, hc)?;
+            stage!(4);
             let (mixed, inj) = model.hc(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
+            stage!(5);
             let cls = model.moe_forward(b, &layer.moe, &mixed, t, h)?;
+            stage!(6);
             x = model.inject(b, &x, &cls, &inj, t, h, hc)?;
+            stage!(7);
         }
         let (hidden, _) = model.hc(b, &model.final_hc, &x, t, h, hc, eps)?;
         let logits = model.logits_last(b, &hidden, t)?;
+        stage!(8);
+        if prof {
+            eprintln!(
+                "[prof t={t} pos={pos0}] emb {:.1} ple {:.1} hc_a {:.1} blk {:.1} inj_a {:.1} hc_m {:.1} moe {:.1} inj_m {:.1} head {:.1} мс",
+                p[0] * 1e3, p[1] * 1e3, p[2] * 1e3, p[3] * 1e3, p[4] * 1e3,
+                p[5] * 1e3, p[6] * 1e3, p[7] * 1e3, p[8] * 1e3
+            );
+        }
         self.tokens = tokens_all;
         self.pos += t;
         Ok(logits)

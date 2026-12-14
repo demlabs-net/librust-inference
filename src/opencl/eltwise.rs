@@ -20,6 +20,14 @@ __kernel void zero_k(__global float* Y, const int n)
     if (i < n) Y[i] = 0.0f;
 }
 
+// y = x ⊙ sigmoid(g) — гейт внимания одним ядром (было sigmoid + mul)
+__kernel void sigmoid_mul_k(__global const float* X, __global const float* G,
+                            __global float* Y, const int n)
+{
+    const int i = (int)get_global_id(0);
+    if (i < n) Y[i] = X[i] / (1.0f + exp(-G[i]));
+}
+
 // y = a ⊙ b
 __kernel void mul_k(__global const float* A, __global const float* B, __global float* Y,
                     const int n)
@@ -48,6 +56,25 @@ __kernel void scale_k(__global const float* X, __global float* Y, const int n, c
 {
     const int i = (int)get_global_id(0);
     if (i < n) Y[i] = X[i] * c;
+}
+
+// Основной шаг `kv_update` одним запуском для ПАРЫ K/V: у Inkling они всегда
+// пишутся вместе (см. `visit`), а два запуска подряд стоят лишние ~5 мс у
+// Adreno. Раскладка и семантика — ровно как у kv_update_k.
+__kernel void kv_update2_k(__global float* DK, __global float* DV,
+                           __global const float* SK, __global const float* SV,
+                           const int b, const int tq, const int d,
+                           const int cap, const int pos)
+{
+    const int total = b * tq * d;
+    const int i = (int)get_global_id(0);
+    if (i >= total) return;
+    const int col = i % d;
+    const int t = (i / d) % tq;
+    const int bi = i / (d * tq);
+    const size_t o = ((size_t)bi * cap + pos + t) * d + col;
+    DK[o] = SK[i];
+    DV[o] = SV[i];
 }
 
 // dst[b·cap + pos + t, :] = src[b·tq + t, :]
@@ -98,13 +125,36 @@ fn run_2buf(
     o.run(kern, grid(y.len), 256)
 }
 
+/// Счётчик занулений (для замеров доли запусков на `zeros`).
+pub static ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn zeros_count() -> u64 {
+    ZEROS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `y = 0` — для `zeros`: драйвер память не зануляет.
 pub fn zero(o: &Ocl, y: &OclTensor) -> Result<(), String> {
+    ZEROS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let n = y.len as i32;
     let prog = o.program(SRC)?;
     let kern = o.kernel(prog, "zero_k")?;
     let sz = std::mem::size_of::<super::ClMem>();
     let args: [(usize, *const c_void); 2] = [
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &n as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, grid(y.len), 256)
+}
+
+/// `y = x ⊙ sigmoid(g)` — гейт внимания одним запуском.
+pub fn sigmoid_mul(o: &Ocl, x: &OclTensor, g: &OclTensor, y: &OclTensor) -> Result<(), String> {
+    let n = y.len as i32;
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "sigmoid_mul_k")?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 4] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &g.buf as *const _ as *const _),
         (sz, &y.buf as *const _ as *const _),
         (std::mem::size_of::<i32>(), &n as *const _ as *const _),
     ];
@@ -179,6 +229,39 @@ pub fn copy_slice(
     ];
     o.set_args(kern, &args)?;
     o.run(kern, grid(n), 256)
+}
+
+/// Запись ПАРЫ KV одним запуском: `dk[b,pos+t,:] ← sk[b,t,:]`, `dv` аналогично.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_update2(
+    o: &Ocl,
+    dk: &OclTensor,
+    dv: &OclTensor,
+    sk: &OclTensor,
+    sv: &OclTensor,
+    b: usize,
+    tq: usize,
+    d: usize,
+    cap: usize,
+    pos: usize,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "kv_update2_k")?;
+    let (bi, tqi, di, capi, posi) = (b as i32, tq as i32, d as i32, cap as i32, pos as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 9] = [
+        (sz, &dk.buf as *const _ as *const _),
+        (sz, &dv.buf as *const _ as *const _),
+        (sz, &sk.buf as *const _ as *const _),
+        (sz, &sv.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &bi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &tqi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &di as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &capi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &posi as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, grid(b * tq * d), 256)
 }
 
 /// Запись KV: `dst[b, pos+t, :] = src[b, t, :]`.

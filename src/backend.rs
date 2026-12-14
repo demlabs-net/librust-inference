@@ -2894,6 +2894,23 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// GEMV по ОДНОМУ эксперту банка `nvfp4_rg16`: `y[row] = gs ·
+    /// bank[e,row,:]·x` (для декода MoE: эксперты выбираются по топ-8).
+    /// `rows` — строк на эксперта (colt = x.numel()).
+    fn mul_vec_nvfp4_bank(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _expert: usize,
+        _rows: usize,
+        _gs: f32,
+        _y: &Tensor,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "mul_vec_nvfp4_bank: бэкенд не умеет GEMV по эксперту банка".into(),
+        ))
+    }
+
     /// Банковый декод-GEMV MoE по `nvfp4_rg16` (Qwen4):
     /// `y[row] = Σ_t top_w[t] · gs[id_t] · bank[id_t, row, :] · x`.
     /// `bank` — упакованные строки `[E·rows, k]`, `ids`/`top_w` — выход

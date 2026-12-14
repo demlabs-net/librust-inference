@@ -9,6 +9,14 @@
 //! Кэш — LRU фиксированной ёмкости (число слотов = бюджет / размер блоба).
 //! Ядру отдаётся карта `E2S` (эксперт → слот) и компактный буфер слотов;
 //! отсутствие кэша (фикстура, CUDA) означает identity-карту и полный буфер.
+//!
+//! **Горячий набор** (10.12, `INKLING_EXPERT_PIN=N`). Чистый LRU на бою даёт
+//! ~1,09 промаха на визит (32 слота), а холодный промах — это чтение 3,4 МБ
+//! с флеша: 15–27 мс, т.е. +18–31 мс к визиту Mali (замер 10.12: визит 38 →
+//! 55–69 мс). Роутер перекошен: 32 частых эксперта слоя покрывают 84 %
+//! активаций, и их выгодно держать постоянно. Слоты `[0, N)` — закреплённые,
+//! LRU работает только по остальным. Состав набора считается онлайн: счётчики
+//! выборов за окно, в конце окна — топ-N с ограничением на число замен.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -55,20 +63,38 @@ impl Source {
     }
 }
 
+/// Вызовов `plan()` в окне учёта горячего набора: 128 визитов слоя — за это
+/// время каждый эксперт слоя выбирается в среднем 8 раз, частые — 30–40.
+const PIN_WINDOW: usize = 128;
+/// Сколько экспертов горячего набора могут смениться за одно окно (кроме
+/// первого набора): каждая смена — холодный промах, вспышка недопустима.
+const PIN_MAX_SWAPS: usize = 8;
+
 /// Дисковый тир: источник блобов + раскладка + LRU-слоты.
 pub struct ExpertStore {
     src: Source,
     row_bytes: usize,
     out_rows: usize,
     n_experts: usize,
-    /// слоты: (эксперт, тик последнего использования)
+    /// слоты: (эксперт, тик последнего использования); индексы
+    /// `[0, pinned.len())` — закреплённые, остальные — LRU
     slots: Vec<Option<(usize, u64)>>,
-    /// данные резидентных блобов на хосте (для сборки буфера слотов без
-    /// повторных pread); индекс — слот
+    /// блоки, прочитанные в последнем `plan()` (только промахи этого вызова);
+    /// индекс — слот, после следующего `plan()` или `take_bytes` — пусто
     host: Vec<Option<Vec<u8>>>,
     tick: u64,
     pub hits: u64,
     pub misses: u64,
+    /// размер горячего набора (0 — выключен)
+    n_pin: usize,
+    /// горячий набор: `pinned[i]` — эксперт в слоте `i`, по возрастанию id
+    pinned: Vec<usize>,
+    /// выборы эксперта за окно
+    counts: Vec<u32>,
+    /// вызовов `plan()` с начала окна
+    calls: usize,
+    /// сколько раз состав горячего набора менялся (диагностика)
+    pub repins: u64,
 }
 
 impl ExpertStore {
@@ -128,7 +154,30 @@ impl ExpertStore {
             tick: 0,
             hits: 0,
             misses: 0,
+            n_pin: 0,
+            pinned: Vec::new(),
+            counts: vec![0; n_experts],
+            calls: 0,
+            repins: 0,
         })
+    }
+
+    /// Включить горячий набор из `n_pin` самых частых экспертов. Громкий
+    /// отказ, если закреплять нечего: LRU-слотов должен остаться хотя бы один.
+    pub fn with_pin(mut self, n_pin: usize) -> Result<Self, String> {
+        if n_pin >= self.slots.len() {
+            return Err(format!(
+                "INKLING_EXPERT_PIN={n_pin}: нужно меньше числа слотов ({})",
+                self.slots.len()
+            ));
+        }
+        self.n_pin = n_pin;
+        Ok(self)
+    }
+
+    /// Состав горячего набора (по возрастанию id; индекс = слот).
+    pub fn pinned(&self) -> &[usize] {
+        &self.pinned
     }
 
     /// Байт на одного эксперта (блоб целиком — то, что читается одним pread).
@@ -147,27 +196,99 @@ impl ExpertStore {
             .position(|s| matches!(s, Some((x, _)) if *x == e))
     }
 
-    /// Свободный слот или жертва LRU.
-    fn alloc_slot(&mut self) -> usize {
+    /// Свободный слот (в любой части) или жертва — самый давно не
+    /// использовавшийся среди НЕ закреплённых. Если там таких не осталось,
+    /// вытесняется закреплённый (вернётся по первому требованию). Жертвой
+    /// бывает только «старый» резидент: эксперт, поднятый в этом же вызове
+    /// (тик = текущий), не трогается — иначе ядро посчитает без него.
+    /// `None` — свободных и старых слотов нет вообще (не бывает: разных
+    /// экспертов на вызов не больше слотов).
+    fn alloc_slot(&self) -> Option<usize> {
         if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
-            return i;
+            return Some(i);
         }
-        let (mut best, mut best_tick) = (0usize, u64::MAX);
-        for (i, s) in self.slots.iter().enumerate() {
-            if let Some((_, t)) = s
-                && *t < best_tick
-            {
-                best_tick = *t;
-                best = i;
+        let first = self.pinned.len();
+        let stale = |from: usize| -> Option<usize> {
+            self.slots
+                .iter()
+                .enumerate()
+                .skip(from)
+                .filter_map(|(i, s)| s.filter(|(_, t)| *t < self.tick).map(|_| i))
+                .min_by_key(|i| self.slots[*i].map_or(u64::MAX, |(_, t)| t))
+        };
+        stale(first).or_else(|| stale(0))
+    }
+
+    /// Учёт выборов и пересмотр горячего набора в конце окна. Слоты, чей
+    /// закреплённый эксперт сменился, освобождаются — новый загрузится при
+    /// первом обращении.
+    fn note_usage(&mut self, distinct: &[usize]) {
+        if self.n_pin == 0 {
+            return;
+        }
+        for &e in distinct {
+            self.counts[e] += 1;
+        }
+        self.calls += 1;
+        if self.calls < PIN_WINDOW {
+            return;
+        }
+        self.calls = 0;
+        // Топ по счётчику; при равенстве — меньший id (детерминированно).
+        let mut top: Vec<usize> = (0..self.n_experts)
+            .filter(|&e| self.counts[e] > 0)
+            .collect();
+        top.sort_by(|&a, &b| self.counts[b].cmp(&self.counts[a]).then(a.cmp(&b)));
+        top.truncate(self.n_pin);
+        // Кто входит (по убыванию счётчика) и кто выбывает (по возрастанию).
+        let mut join: Vec<usize> = top
+            .iter()
+            .copied()
+            .filter(|e| !self.pinned.contains(e))
+            .collect();
+        let mut out: Vec<usize> = self
+            .pinned
+            .iter()
+            .copied()
+            .filter(|e| !top.contains(e))
+            .collect();
+        out.sort_by(|&a, &b| self.counts[a].cmp(&self.counts[b]).then(a.cmp(&b)));
+        let mut next: Vec<usize> = self
+            .pinned
+            .iter()
+            .copied()
+            .filter(|e| top.contains(e))
+            .collect();
+        let first = self.pinned.is_empty();
+        let room = (self.n_pin - next.len()) + out.len();
+        let n = join
+            .len()
+            .min(room)
+            .min(if first { usize::MAX } else { PIN_MAX_SWAPS });
+        next.extend(join.drain(..n));
+        next.sort_unstable();
+        if next != self.pinned {
+            for (i, s) in self.slots.iter_mut().enumerate() {
+                if next.get(i) != self.pinned.get(i) {
+                    *s = None;
+                    self.host[i] = None;
+                }
             }
+            self.pinned = next;
+            self.repins += 1;
         }
-        best
+        // История тает: счётчики делятся пополам — дрейф виден за 1–2 окна.
+        for c in self.counts.iter_mut() {
+            *c >>= 1;
+        }
     }
 
     /// Привести набор экспертов (в порядке ids) в кэш. Возвращает план загрузки.
     /// `ids` — эксперты, которые выбрал роутер (могут повторяться).
     pub fn plan(&mut self, ids: &[i32]) -> Result<Plan, String> {
         self.tick += 1;
+        // Буферы промахов живут один вызов: предыдущие уже залиты в устройство.
+        self.host.iter_mut().for_each(|h| *h = None);
         let mut loads = Vec::new();
         let mut all_hits = true;
         // ёмкость кэша обязана покрывать число РАЗНЫХ экспертов на вызов,
@@ -188,6 +309,7 @@ impl ExpertStore {
                 self.slots.len()
             ));
         }
+        self.note_usage(&distinct);
         for &id in ids {
             let e = id as usize;
             if let Some(slot) = self.slot_of(e) {
@@ -197,7 +319,20 @@ impl ExpertStore {
             }
             self.misses += 1;
             all_hits = false;
-            let slot = self.alloc_slot();
+            // закреплённый всегда живёт в «своём» слоте — по рангу в наборе;
+            // если тот занят экспертом из этого же вызова — берём любой
+            let rank = self.pinned.iter().position(|&x| x == e);
+            let slot = match rank {
+                Some(r) if !self.slots[r].is_some_and(|(_, t)| t == self.tick) => r,
+                _ => self.alloc_slot().ok_or_else(|| {
+                    format!(
+                        "ExpertStore: некуда положить эксперта {e} (слотов {}, разных {}) — \
+                         увеличьте INKLING_EXPERT_SLOTS",
+                        self.slots.len(),
+                        distinct.len()
+                    )
+                })?,
+            };
             // pread фиксированного блоба сразу в host-кэш слота
             let n = self.blob_bytes();
             let mut buf = vec![0u8; n];
@@ -214,6 +349,16 @@ impl ExpertStore {
                 e2s[*e] = i as i32;
             }
         }
+        // Каждый запрошенный эксперт обязан оказаться резидентным: иначе
+        // ядро тихо посчитает без него.
+        if let Some(id) = ids.iter().find(|&&id| e2s[id as usize] < 0) {
+            return Err(format!(
+                "ExpertStore: эксперт {id} вытеснен в том же вызове (слотов {}, разных {}) — \
+                 увеличьте INKLING_EXPERT_SLOTS",
+                self.slots.len(),
+                distinct.len()
+            ));
+        }
         Ok(Plan {
             e2s,
             loads,
@@ -221,8 +366,23 @@ impl ExpertStore {
         })
     }
 
-    /// Собрать содержимое буфера слотов (слот × блоб) из host-кэша: один
-    /// upload на вызов, без повторных pread резидентов. Пустые слоты — нули.
+    /// Байты, прочитанные для слота `slot` в ПОСЛЕДНЕМ `plan()` (промах):
+    /// их и заливаем в устройство — второй pread не нужен. Буфер переезжает
+    /// к вызывающему: до следующего `plan()` стор его не держит (10.12 —
+    /// иначе тир занимал вдвое больше памяти).
+    pub fn take_bytes(&mut self, slot: usize) -> Option<Vec<u8>> {
+        self.host.get_mut(slot).and_then(|h| h.take())
+    }
+
+    /// Сбросить резидентов: их больше нет в буфере слотов устройства.
+    pub fn invalidate(&mut self) {
+        self.slots.iter_mut().for_each(|s| *s = None);
+        self.host.iter_mut().for_each(|h| *h = None);
+    }
+
+    /// Собрать буфер слотов (слот × блоб) из блоков последнего `plan()`:
+    /// один upload на вызов. Остальное — нули: резиденты прежних вызовов в
+    /// устройстве и так на месте, а после `invalidate()` они перечитаются.
     pub fn slots_bytes(&self) -> Vec<u8> {
         let n = self.blob_bytes();
         let mut out = vec![0u8; self.slots.len() * n];
@@ -353,5 +513,129 @@ mod tests {
         assert!(st.plan(&[2]).is_err());
         assert!(st.plan(&[-1]).is_err());
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Источник в памяти: `slots` слотов, горячий набор из `pin`.
+    fn mem_store(n: usize, slots: usize, pin: usize) -> ExpertStore {
+        let (rows, rb) = (2usize, 4usize);
+        ExpertStore::from_mem(Arc::new(vec![0u8; n * rows * rb]), 0, rows, rb, n, slots)
+            .unwrap()
+            .with_pin(pin)
+            .unwrap()
+    }
+
+    /// Одно окно учёта: в каждом вызове — `hot` и `cold` экспертов из остальных.
+    fn run_window(st: &mut ExpertStore, hot: &[usize], cold: usize) {
+        let rest: Vec<usize> = (0..st.n_experts).filter(|e| !hot.contains(e)).collect();
+        for i in 0..PIN_WINDOW {
+            let mut ids: Vec<i32> = hot.iter().map(|&e| e as i32).collect();
+            for j in 0..cold {
+                ids.push(rest[(i + j) % rest.len()] as i32);
+            }
+            if let Err(e) = st.plan(&ids) {
+                panic!(
+                    "вызов {i}: ids={ids:?} до вызова slots={:?} pinned={:?}: {e}",
+                    st.slots, st.pinned
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pin_keeps_hot_experts_resident_under_lru_churn() {
+        let mut st = mem_store(16, 6, 4);
+        let hot = [2usize, 5, 9, 13];
+        run_window(&mut st, &hot, 2);
+        assert_eq!(st.pinned(), &hot[..]);
+        // закреплённый живёт в слоте своего ранга
+        for (rank, &e) in hot.iter().enumerate() {
+            assert_eq!(st.plan(&[e as i32]).unwrap().e2s[e], rank as i32);
+        }
+        // вьюга холодных: 200 вызовов по два — закреплённых не вытесняют
+        let rest: Vec<usize> = (0..16).filter(|e| !hot.contains(e)).collect();
+        let before = st.misses;
+        for i in 0..200 {
+            let ids = [
+                rest[2 * i % rest.len()] as i32,
+                rest[(2 * i + 1) % rest.len()] as i32,
+            ];
+            st.plan(&ids).unwrap();
+        }
+        assert!(st.misses > before, "холодные должны промахиваться");
+        let m = st.misses;
+        let p = st.plan(&[2, 5, 9, 13]).unwrap();
+        assert!(p.all_hits && p.loads.is_empty());
+        assert_eq!(st.misses, m);
+        for (rank, &e) in hot.iter().enumerate() {
+            assert_eq!(p.e2s[e], rank as i32);
+        }
+    }
+
+    #[test]
+    fn pin_swaps_are_limited_per_window() {
+        let mut st = mem_store(24, 12, 10);
+        let hot1: Vec<usize> = (0..10).collect();
+        run_window(&mut st, &hot1, 2);
+        assert_eq!(st.pinned(), &hot1[..]);
+        // Совсем другой горячий набор: за окно меняется не больше PIN_MAX_SWAPS.
+        let hot2: Vec<usize> = (10..20).collect();
+        run_window(&mut st, &hot2, 2);
+        assert_eq!(st.pinned().len(), PIN_MAX_SWAPS);
+        assert!(st.pinned().iter().all(|&e| hot2.contains(&e)));
+        run_window(&mut st, &hot2, 2);
+        assert_eq!(st.pinned(), &hot2[..]);
+        assert_eq!(st.repins, 3);
+    }
+
+    #[test]
+    fn pin_needs_an_lru_slot() {
+        let err = ExpertStore::from_mem(Arc::new(vec![0u8; 16]), 0, 2, 2, 4, 2)
+            .unwrap()
+            .with_pin(2)
+            .err()
+            .expect("закреплять всё нельзя");
+        assert!(err.contains("INKLING_EXPERT_PIN"), "{err}");
+    }
+
+    /// Холодных на вызов больше, чем LRU-слотов: вытесняется закреплённый,
+    /// но каждый запрошенный эксперт остаётся резидентным.
+    #[test]
+    fn overflow_keeps_every_requested_expert_resident() {
+        let mut st = mem_store(16, 6, 4);
+        let hot = [2usize, 5, 9, 13];
+        run_window(&mut st, &hot, 2);
+        st.plan(&[2, 5, 9, 13]).unwrap();
+        let p = st.plan(&[0, 1, 3]).unwrap();
+        assert_eq!(p.loads.len(), 3);
+        assert_eq!(p.e2s[0], 4);
+        assert_eq!(p.e2s[1], 5);
+        assert_eq!(p.e2s[3], 0, "жертва — самый давно не использовавшийся");
+        assert_eq!(p.e2s.iter().filter(|&&x| x >= 0).count(), 6);
+        // закреплённые возвращаются по первому требованию — в свои слоты
+        let p2 = st.plan(&[2, 5, 9, 13]).unwrap();
+        assert_eq!(p2.loads.len(), 1);
+        assert_eq!((p2.e2s[2], p2.e2s[5], p2.e2s[9], p2.e2s[13]), (0, 1, 2, 3));
+        assert_eq!(st.pinned(), &hot[..]);
+    }
+
+    /// Буферы промахов живут один вызов: стор не держит зеркало слотов.
+    #[test]
+    fn read_buffers_live_one_call_only_and_invalidate_reloads() {
+        let mut st = ExpertStore::from_mem(Arc::new(vec![0u8; 4 * 8]), 0, 2, 4, 4, 4).unwrap();
+        let p = st.plan(&[0, 1]).unwrap();
+        assert_eq!(p.loads.len(), 2);
+        let (slot0, _) = p.loads[0];
+        assert!(st.take_bytes(slot0).is_some());
+        assert!(st.take_bytes(slot0).is_none(), "буфер отдаётся один раз");
+        // следующий вызов без промахов: буферов нет, резиденты на месте
+        let p2 = st.plan(&[1, 0]).unwrap();
+        assert!(p2.all_hits);
+        assert!(st.host.iter().all(Option::is_none));
+        assert!(st.slots_bytes().iter().all(|&b| b == 0));
+        // буфера слотов в устройстве больше нет — резиденты перечитываются
+        st.invalidate();
+        let p3 = st.plan(&[0]).unwrap();
+        assert_eq!(p3.loads.len(), 1);
+        assert!(!p3.all_hits);
     }
 }

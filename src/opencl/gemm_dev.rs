@@ -13,29 +13,55 @@ use super::tensor::OclTensor;
 use std::ffi::c_void;
 
 /// Размер work-group из опций замера (`-DNT=`), по умолчанию 64.
+/// 08.12: отдельная ручка `INKLING_GEMM_NT` — у проекций (Q8_0 gemv) и у
+/// experts-gemm оптимум по NT разный, общий `-DNT` их связывал.
+/// Размер work-group проекционных gemv: своя ручка `INKLING_GEMM_NT`
+/// (общий `-DNT` в opts относится к MoE-ядру и здесь отфильтровывается).
 fn nt() -> usize {
-    for tok in super::opts_override().split_whitespace() {
-        if let Some(v) = tok.strip_prefix("-DNT=")
-            && let Ok(n) = v.parse()
-        {
-            return n;
-        }
+    if let Ok(v) = std::env::var("INKLING_GEMM_NT")
+        && let Ok(n) = v.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
     }
     64
 }
 
+fn grows() -> usize {
+    std::env::var("INKLING_GEMM_ROWS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
 fn prog(o: &Ocl) -> Result<super::ClProgram, String> {
-    let ov = super::opts_override();
-    if ov.is_empty() {
-        o.program(SRC)
-    } else {
-        o.program_opts(SRC, &ov)
+    // -DNT сюда не пускаем из общей строки: у MoE и проекций оптимум разный,
+    // а несовпадение NT с reqd_work_group_size даёт error -54 (проверено).
+    let n = nt();
+    let g = grows();
+    // h2f для нормальных d: на Adreno exp2 — главный тормоз (бенч 11.12:
+    // ×2,1 от бит-хака), на Mali наоборот (0,076 против 0,125 мс/МБ).
+    let fast = u8::from(o.device_name.contains("Adreno"));
+    let mut ov = super::opts_override()
+        .split_whitespace()
+        .filter(|t| !t.starts_with("-DNT=") && !t.starts_with("-DGROWS=") && !t.starts_with("-DH2F_FAST="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !ov.is_empty() {
+        ov.push(' ');
     }
+    ov.push_str(&format!("-DNT={n} -DGROWS={g} -DH2F_FAST={fast}"));
+    o.program_opts(SRC, &ov)
 }
 
 const SRC: &str = r#"
 #ifndef NT
 #define NT 64
+#endif
+// Строк на одну работа-группу в Q8_0 gemv (пакет строк — см. комментарий у ядра).
+#ifndef GROWS
+#define GROWS 1
 #endif
 
 // y[t, m] = Σ_k deqQ8_0(b[m,k])·x[t,k]
@@ -44,44 +70,138 @@ void q8_0_gemm_nt(__global const uchar* B, __global const float* X, __global flo
                   const int n_rows, const int k, const int t)
 {
     __local float red[NT];
-    const int m = (int)get_group_id(0);
+    // 08.12: одна работа-группа на GROWS строк. У gemv на строку приходится
+    // крошечная работа (nb блоков = ~2,4 КБ), и накладные на группу (редукция,
+    // барьеры) съедали больше, чем сам поток весов. Пакет строк даёт ILP и
+    // в GROWS раз меньше групп.
+    const int m0 = (int)get_group_id(0) * GROWS;
     const int lid = (int)get_local_id(0);
     const int nb = k / 32;
-    const __global uchar* rowp = B + (size_t)m * (size_t)nb * 34u;
     for (int tt = 0; tt < t; ++tt) {
         const __global float* x = X + (size_t)tt * (size_t)k;
-        float acc = 0.0f;
-        for (int b = 0; b < nb; ++b) {
-            const __global uchar* blk = rowp + b * 34;
-            const uint hb = (uint)blk[0] | ((uint)blk[1] << 8);
-            const uint sign = (hb & 0x8000u) << 16;
-            const uint ex = (hb >> 10) & 0x1Fu;
-            const uint mant = hb & 0x3FFu;
-            float d;
-            if (ex == 0u) {
-                // субнормаль f16 = mant·2^-24: в боевом файле такие d есть
-                // (93 блока в attn_output/conv_proj); mant<<13 читал их как ~0.
-                const float v = (float)mant * 5.9604644775390625e-8f;
-                d = (sign != 0u) ? -v : v;
-            } else if (ex == 31u) {
-                d = as_float(sign | 0x7F800000u | (mant << 13));
-            } else {
-                d = as_float(sign | ((ex + 112u) << 23) | (mant << 13));
-            }
+        float acc[GROWS];
+        for (int r = 0; r < GROWS; ++r) acc[r] = 0.0f;
+        // Потоко-строчный stride: каждый поток MAC-ит СВОИ блоки целиком —
+        // деквант d один раз на блок на поток (было: все NT потоков ходили по
+        // одним блокам — деквант 32× избыточен, полгруппы простаивала при
+        // NT>32; порядок сумм в пределах потока тот же, редукция локальная).
+        for (int b = lid; b < nb; b += NT) {
             const int base = b * 32;
-            for (int j = lid; j < 32; j += NT) {
-                acc += d * (float)((signed char)blk[2 + j]) * x[base + j];
+            const float x0 = x[base + 0], x1 = x[base + 1], x2 = x[base + 2], x3 = x[base + 3];
+            const float x4 = x[base + 4], x5 = x[base + 5], x6 = x[base + 6], x7 = x[base + 7];
+            const float x8 = x[base + 8], x9 = x[base + 9], xa = x[base + 10], xb = x[base + 11];
+            const float xc = x[base + 12], xd = x[base + 13], xe = x[base + 14], xf = x[base + 15];
+            const float xg = x[base + 16], xh = x[base + 17], xi = x[base + 18], xj = x[base + 19];
+            const float xk = x[base + 20], xl = x[base + 21], xm = x[base + 22], xn = x[base + 23];
+            const float xo = x[base + 24], xp = x[base + 25], xq = x[base + 26], xr = x[base + 27];
+            const float xs = x[base + 28], xt = x[base + 29], xu = x[base + 30], xv = x[base + 31];
+            for (int r = 0; r < GROWS; ++r) {
+                const int m = m0 + r;
+                if (m >= n_rows) continue;
+                const __global uchar* blk = B + ((size_t)m * (size_t)nb + (size_t)b) * 34u;
+                const uint hb = (uint)blk[0] | ((uint)blk[1] << 8);
+                const uint sign = (hb & 0x8000u) << 16;
+                const uint ex = (hb >> 10) & 0x1Fu;
+                const uint mant = hb & 0x3FFu;
+                float d;
+                if (ex == 0u) {
+                    // субнормаль f16 = mant·2^-24: в боевом файле такие d есть
+                    // (93 блока в attn_output/conv_proj); mant<<13 читал их как ~0.
+                    const float v = (float)mant * 5.9604644775390625e-8f;
+                    d = (sign != 0u) ? -v : v;
+                } else if (ex == 31u) {
+                    d = as_float(sign | 0x7F800000u | (mant << 13));
+                } else {
+                    d = as_float(sign | ((ex + 112u) << 23) | (mant << 13));
+                }
+                uchar4 q0 = vload4(0, blk + 2);
+                uchar4 q1 = vload4(1, blk + 2);
+                uchar4 q2 = vload4(2, blk + 2);
+                uchar4 q3 = vload4(3, blk + 2);
+                uchar4 q4 = vload4(4, blk + 2);
+                uchar4 q5 = vload4(5, blk + 2);
+                uchar4 q6 = vload4(6, blk + 2);
+                uchar4 q7 = vload4(7, blk + 2);
+                acc[r] += d * ((float)((char)q0.x) * x0 + (float)((char)q0.y) * x1 +
+                               (float)((char)q0.z) * x2 + (float)((char)q0.w) * x3 +
+                               (float)((char)q1.x) * x4 + (float)((char)q1.y) * x5 +
+                               (float)((char)q1.z) * x6 + (float)((char)q1.w) * x7 +
+                               (float)((char)q2.x) * x8 + (float)((char)q2.y) * x9 +
+                               (float)((char)q2.z) * xa + (float)((char)q2.w) * xb +
+                               (float)((char)q3.x) * xc + (float)((char)q3.y) * xd +
+                               (float)((char)q3.z) * xe + (float)((char)q3.w) * xf +
+                               (float)((char)q4.x) * xg + (float)((char)q4.y) * xh +
+                               (float)((char)q4.z) * xi + (float)((char)q4.w) * xj +
+                               (float)((char)q5.x) * xk + (float)((char)q5.y) * xl +
+                               (float)((char)q5.z) * xm + (float)((char)q5.w) * xn +
+                               (float)((char)q6.x) * xo + (float)((char)q6.y) * xp +
+                               (float)((char)q6.z) * xq + (float)((char)q6.w) * xr +
+                               (float)((char)q7.x) * xs + (float)((char)q7.y) * xt +
+                               (float)((char)q7.z) * xu + (float)((char)q7.w) * xv);
             }
         }
-        red[lid] = acc;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        for (int step = NT / 2; step > 0; step >>= 1) {
-            if (lid < step) red[lid] += red[lid + step];
+        for (int r = 0; r < GROWS; ++r) {
+            const int m = m0 + r;
+            red[lid] = acc[r];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (int step = NT / 2; step > 0; step >>= 1) {
+                if (lid < step) red[lid] += red[lid + step];
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+            if (lid == 0 && m < n_rows) Y[(size_t)tt * (size_t)n_rows + (size_t)m] = red[0];
             barrier(CLK_LOCAL_MEM_FENCE);
         }
-        if (lid == 0) Y[(size_t)tt * (size_t)n_rows + (size_t)m] = red[0];
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
+}
+
+// одна work-item на строку — декод (t == 1): 8 независимых аккумуляторов,
+// без барьеров и редукции. Форма выбрана бенчем 11.12 (stream_bench.c):
+// G77 0,076 / G78 0,087 / Adreno 0,108 мс/МБ против 0,6–1,42 у группового.
+#ifndef H2F_FAST
+#define H2F_FAST 0
+#endif
+inline float q8_h2f(ushort h) {
+    uint hb = (uint)h;
+    uint sign = (hb & 0x8000u) << 16;
+    uint ex = (hb >> 10) & 0x1Fu;
+    uint mant = hb & 0x3FFu;
+    if (ex == 0u) {
+        // субнормаль f16 = mant·2^-24: в боевом файле такие d есть
+        // (93 блока в attn_output/conv_proj); mant<<13 читал их как ~0.
+        const float v = (float)mant * 5.9604644775390625e-8f;
+        return (sign != 0u) ? -v : v;
+    }
+#if H2F_FAST
+    return as_float(sign | ((ex + 112u) << 23) | (mant << 13));
+#else
+    if (ex == 31u) return as_float(sign | 0x7F800000u | (mant << 13));
+    return as_float(sign | ((ex + 112u) << 23) | (mant << 13));
+#endif
+}
+__kernel void q8_0_gemm_nt_row(__global const uchar* B, __global const float* X,
+                               __global float* Y, const int n_rows, const int k)
+{
+    const int m = (int)get_global_id(0);
+    if (m >= n_rows) return;
+    const int nb = k >> 5;
+    const __global uchar* rp = B + (size_t)m * (size_t)nb * 34u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const __global uchar* blk = rp + b * 34;
+        const float d = q8_h2f((ushort)(blk[0] | (blk[1] << 8)));
+        const __global char* q = (const __global char*)(blk + 2);
+        const __global float* xb = X + (b << 5);
+        a0 += d * dot(convert_float4(vload4(0, q)),      vload4(0, xb));
+        a1 += d * dot(convert_float4(vload4(0, q + 4)),  vload4(0, xb + 4));
+        a2 += d * dot(convert_float4(vload4(0, q + 8)),  vload4(0, xb + 8));
+        a3 += d * dot(convert_float4(vload4(0, q + 12)), vload4(0, xb + 12));
+        a4 += d * dot(convert_float4(vload4(0, q + 16)), vload4(0, xb + 16));
+        a5 += d * dot(convert_float4(vload4(0, q + 20)), vload4(0, xb + 20));
+        a6 += d * dot(convert_float4(vload4(0, q + 24)), vload4(0, xb + 24));
+        a7 += d * dot(convert_float4(vload4(0, q + 28)), vload4(0, xb + 28));
+    }
+    Y[m] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
 // то же по f32-весам (отладочные и «не-квантованные» тензоры)
@@ -127,6 +247,28 @@ pub fn q8_0_gemm_nt(
         ));
     }
     let prog = prog(o)?;
+    // Декод (t == 1): форма «item на строку» — бенч 11.12 (G77 0,076 /
+    // G78 0,087 / Adreno 0,108 мс/МБ). Включается INKLING_GEMM_ROW=1 до
+    // подтверждения на кластере; батч (t > 1) остаётся на групповом ядре.
+    let row_mode = std::env::var("INKLING_GEMM_ROW")
+        .map(|v| v != "0")
+        .unwrap_or(false);
+    if row_mode && t == 1 {
+        let kern = o.kernel(prog, "q8_0_gemm_nt_row")?;
+        let (nr, kk) = (n_rows as i32, k as i32);
+        let sz = std::mem::size_of::<super::ClMem>();
+        let args: [(usize, *const c_void); 5] = [
+            (sz, &w.buf as *const _ as *const _),
+            (sz, &x.buf as *const _ as *const _),
+            (sz, &y.buf as *const _ as *const _),
+            (std::mem::size_of::<i32>(), &nr as *const _ as *const _),
+            (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+        ];
+        o.set_args(kern, &args)?;
+        let local = 64usize;
+        let global = n_rows.div_ceil(local) * local;
+        return o.run(kern, global, local);
+    }
     let kern = o.kernel(prog, "q8_0_gemm_nt")?;
     let (nr, kk, ti) = (n_rows as i32, k as i32, t as i32);
     let sz = std::mem::size_of::<super::ClMem>();
@@ -140,7 +282,8 @@ pub fn q8_0_gemm_nt(
     ];
     o.set_args(kern, &args)?;
     let nt = nt();
-    o.run(kern, n_rows * nt, nt)
+    let g = grows();
+    o.run(kern, n_rows.div_ceil(g) * nt, nt)
 }
 
 /// f32-проекция device→device.

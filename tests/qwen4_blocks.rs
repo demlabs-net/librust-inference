@@ -175,3 +175,66 @@ fn ple_layer_matches_reference() {
     eprintln!("ple_layer: {rel:.2e} (t={t}, {nheads} голов)");
     assert!(rel < 1e-5, "PLE {rel:.2e}");
 }
+
+#[test]
+fn gdn_matches_reference_by_stages() {
+    use rust_inference::qwen4_gdn::{GateAct, GdnWeights, gdn_run};
+    let raw = include_str!("data/qwen4/blocks.json");
+    let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let g = &doc["gdn"];
+    let (t, hidden) = shape2(g, "input");
+    let hk = g["num_k_heads"].as_u64().unwrap() as usize;
+    let hv = g["num_v_heads"].as_u64().unwrap() as usize;
+    let dk = g["head_k_dim"].as_u64().unwrap() as usize;
+    let dv = g["head_v_dim"].as_u64().unwrap() as usize;
+    let eps = doc["cfg"]["eps"].as_f64().unwrap() as f32;
+    let seq = g["seq"].as_u64().unwrap() as usize;
+    let run = gdn_run(
+        &GdnWeights {
+            in_proj_qkv: &f32s(g, "in_proj_qkv"),
+            in_proj_z: &f32s(g, "in_proj_z"),
+            in_proj_b: &f32s(g, "in_proj_b"),
+            in_proj_a: &f32s(g, "in_proj_a"),
+            conv: &f32s(g, "conv"),
+            a_log: &f32s(g, "A_log"),
+            dt_bias: &f32s(g, "dt_bias"),
+            norm: &f32s(g, "norm"),
+            out_proj: &f32s(g, "out_proj"),
+            k_heads: hk,
+            v_heads: hv,
+            k_dim: dk,
+            v_dim: dv,
+            conv_k: g["conv_kernel"].as_u64().unwrap() as usize,
+            gate: GateAct::Sigmoid,
+        },
+        &f32s(g, "input"),
+        t,
+        hidden,
+        eps,
+        64,
+    );
+    // conv в фикстуре — [1, C, T]; перекладываем в [T, C]
+    let conv_ref = f32s(g, "conv_out");
+    let conv_dim = conv_ref.len() / seq;
+    let mut conv_tc = vec![0.0f32; conv_ref.len()];
+    for c in 0..conv_dim {
+        for r in 0..seq {
+            conv_tc[r * conv_dim + c] = conv_ref[c * seq + r];
+        }
+    }
+    let stages = [
+        ("conv", max_rel(&run.conv, &conv_tc)),
+        ("q", max_rel(&run.q_raw, &f32s(g, "dr_q"))),
+        ("k", max_rel(&run.k_raw, &f32s(g, "dr_k"))),
+        ("v", max_rel(&run.v, &f32s(g, "dr_v"))),
+        ("beta", max_rel(&run.beta, &f32s(g, "dr_beta"))),
+        ("g", max_rel(&run.g, &f32s(g, "dr_g"))),
+        ("delta-rule", max_rel(&run.core, &f32s(g, "dr_out"))),
+        ("gated-norm", max_rel(&run.core, &f32s(g, "norm_core"))),
+        ("output", max_rel(&run.y, &f32s(g, "output"))),
+    ];
+    for (name, rel) in &stages {
+        eprintln!("gdn {name:11}: {rel:.2e}");
+        assert!(*rel < 2e-5, "GDN {name}: {rel:.2e}");
+    }
+}

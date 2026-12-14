@@ -59,6 +59,8 @@ pub struct Qwen4Config {
     /// Паддинг размера плоской таблицы (make_ngram_vocab_size_divisible_by).
     pub ngram_divisor: usize,
     pub ngram_parts: usize,
+    /// output_gate_type == "sigmoid" (иначе silu; см. GDN-норму).
+    pub output_gate_sigmoid: bool,
     pub tie_embeddings: bool,
     pub mtp_layers: usize,
 }
@@ -146,6 +148,11 @@ impl Qwen4Config {
             ngram_vocab: u(tc, "ngram_vocab_size_base")?,
             ngram_divisor: u(tc, "make_ngram_vocab_size_divisible_by")?,
             ngram_parts: u(tc, "split_ngram_parts")?,
+            output_gate_sigmoid: tc
+                .get("output_gate_type")
+                .and_then(|v| v.as_str())
+                .map(|s| s == "sigmoid")
+                .unwrap_or(false),
             tie_embeddings: tc
                 .get("tie_word_embeddings")
                 .and_then(|x| x.as_bool())

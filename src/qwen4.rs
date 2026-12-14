@@ -56,6 +56,8 @@ pub struct Qwen4Config {
     pub ngram_size: usize,
     pub heads_per_ngram: usize,
     pub ngram_vocab: usize,
+    /// Паддинг размера плоской таблицы (make_ngram_vocab_size_divisible_by).
+    pub ngram_divisor: usize,
     pub ngram_parts: usize,
     pub tie_embeddings: bool,
     pub mtp_layers: usize,
@@ -142,6 +144,7 @@ impl Qwen4Config {
             ngram_size: u(tc, "ngram_size")?,
             heads_per_ngram: u(tc, "heads_per_ngram")?,
             ngram_vocab: u(tc, "ngram_vocab_size_base")?,
+            ngram_divisor: u(tc, "make_ngram_vocab_size_divisible_by")?,
             ngram_parts: u(tc, "split_ngram_parts")?,
             tie_embeddings: tc
                 .get("tie_word_embeddings")

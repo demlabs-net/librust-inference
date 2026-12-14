@@ -105,6 +105,7 @@ pub mod quant;
 pub mod qwen3;
 pub mod qwen35;
 pub mod qwen4;
+pub mod qwen4_ple;
 pub mod rope;
 pub mod spec;
 pub mod tokenizer;

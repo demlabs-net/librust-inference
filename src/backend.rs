@@ -2911,6 +2911,42 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Слот-декод MoE по банку `nvfp4_rg16` (без суммирования топ-весами):
+    /// `y[slot,row] = gs[id[slot]] · bank[id[slot],row,:]·x`, x — один вектор
+    /// `[k]`, `y` — `[top, rows]`. Для gate/up декода: silu применяется
+    /// поэкспертно ДО суммирования.
+    fn moe_experts_mv_nvfp4_slots(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _ids: &Tensor,
+        _gs: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _top: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_experts_mv_nvfp4_slots: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// То же, но у каждого слота свой вход `x[slot, k]` (down-проекция:
+    /// активация своего эксперта). `y` — `[top, rows]`.
+    fn moe_experts_mv_nvfp4_slots_multi(
+        &self,
+        _x: &Tensor,
+        _bank: &Tensor,
+        _ids: &Tensor,
+        _gs: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _top: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "moe_experts_mv_nvfp4_slots_multi: бэкенд не умеет".into(),
+        ))
+    }
+
     /// Банковый декод-GEMV MoE по `nvfp4_rg16` (Qwen4):
     /// `y[row] = Σ_t top_w[t] · gs[id_t] · bank[id_t, row, :] · x`.
     /// `bank` — упакованные строки `[E·rows, k]`, `ids`/`top_w` — выход

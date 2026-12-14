@@ -100,7 +100,7 @@ impl DevSession {
         // QWEN4_PROF=1 — постадийный профиль одного вызова (синк на границах
         // стадий: цифры честные по GPU, но меняют асинхронность).
         let prof = std::env::var("QWEN4_PROF").is_ok();
-        let mut p = [0.0f64; 9];
+        let mut p = [0.0f64; 11];
         let mut mark = std::time::Instant::now();
         macro_rules! stage {
             ($i:expr) => {
@@ -196,24 +196,30 @@ impl DevSession {
             } else {
                 return Err(BackendError::Shape("слой без GDN и attention".into()));
             };
-            stage!(3);
+            if layer.gdn.is_some() {
+                stage!(3);
+            } else {
+                stage!(4);
+            }
             x = model.inject(b, &x, &block, &inj, t, h, hc)?;
-            stage!(4);
-            let (mixed, inj) = model.hc(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
             stage!(5);
-            let cls = model.moe_forward(b, &layer.moe, &mixed, t, h)?;
+            let (mixed, inj) = model.hc(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
             stage!(6);
-            x = model.inject(b, &x, &cls, &inj, t, h, hc)?;
+            let cls = model.moe_forward(b, &layer.moe, &mixed, t, h)?;
             stage!(7);
+            x = model.inject(b, &x, &cls, &inj, t, h, hc)?;
+            stage!(8);
         }
         let (hidden, _) = model.hc(b, &model.final_hc, &x, t, h, hc, eps)?;
+        stage!(9);
         let logits = model.logits_last(b, &hidden, t)?;
-        stage!(8);
+        stage!(10);
         if prof {
             eprintln!(
-                "[prof t={t} pos={pos0}] emb {:.1} ple {:.1} hc_a {:.1} blk {:.1} inj_a {:.1} hc_m {:.1} moe {:.1} inj_m {:.1} head {:.1} мс",
+                "[prof t={t} pos={pos0}] emb {:.1} ple {:.1} hc_a {:.1} gdn {:.1} attn {:.1} inj_a {:.1} hc_m {:.1} moe {:.1} inj_m {:.1} final_hc {:.1} logits {:.1} мс",
                 p[0] * 1e3, p[1] * 1e3, p[2] * 1e3, p[3] * 1e3, p[4] * 1e3,
-                p[5] * 1e3, p[6] * 1e3, p[7] * 1e3, p[8] * 1e3
+                p[5] * 1e3, p[6] * 1e3, p[7] * 1e3, p[8] * 1e3, p[9] * 1e3,
+                p[10] * 1e3
             );
         }
         self.tokens = tokens_all;

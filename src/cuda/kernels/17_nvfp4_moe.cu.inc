@@ -54,3 +54,75 @@ extern "C" __global__ void moe_experts_mv_nvfp4_rg16_f32(
         y[row] = s;
     }
 }
+
+// Вариант «НЕ суммировать топ»: y[slot, row] = gs[id[slot]] · bank[id,row,:]·x.
+// Один запуск на всю проекцию (gate/up/…): блок на строку, варп на слот.
+// Нужен декоду MoE: silu·up применяется ПО ЭКСПЕРТУ, суммировать рано.
+extern "C" __global__ void moe_experts_mv_slots_nvfp4_rg16_f32(
+    const float* __restrict__ x,
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ ids,
+    const float* __restrict__ gs,
+    float* __restrict__ y,
+    int rows, int k, int row_bytes, int top)
+{
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (warp >= top) return;
+    const int e = (int)ids[warp];
+    const size_t expert_bytes = (size_t)rows * (size_t)row_bytes;
+    const unsigned char* base =
+        w + (size_t)e * expert_bytes + (size_t)row * (size_t)row_bytes;
+    const unsigned char* sp = base + (size_t)(k >> 1);
+    const float g = gs[e];
+    const int nb = k >> 4;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = lane; b < nb; b += 64) {
+        a0 += nvfp4_rg16_block(base, sp, x, b, g);
+        const int b2 = b + 32;
+        if (b2 < nb) a1 += nvfp4_rg16_block(base, sp, x, b2, g);
+    }
+    float acc = a0 + a1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[(size_t)warp * rows + row] = acc;
+}
+
+// То же, но у каждого слота СВОЙ вход x[slot, k] (второй GEMM MoE: down по
+// активации эксперта). y[slot, row] = gs[id[slot]] · bank[id,row,:]·x[slot].
+extern "C" __global__ void moe_experts_mv_slots_multi_x_nvfp4_rg16_f32(
+    const float* __restrict__ x,
+    const unsigned char* __restrict__ w,
+    const float* __restrict__ ids,
+    const float* __restrict__ gs,
+    float* __restrict__ y,
+    int rows, int k, int row_bytes, int top)
+{
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (warp >= top) return;
+    const int e = (int)ids[warp];
+    const size_t expert_bytes = (size_t)rows * (size_t)row_bytes;
+    const unsigned char* base =
+        w + (size_t)e * expert_bytes + (size_t)row * (size_t)row_bytes;
+    const unsigned char* sp = base + (size_t)(k >> 1);
+    const float* xs = x + (size_t)warp * (size_t)k;
+    const float g = gs[e];
+    const int nb = k >> 4;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int b = lane; b < nb; b += 64) {
+        a0 += nvfp4_rg16_block(base, sp, xs, b, g);
+        const int b2 = b + 32;
+        if (b2 < nb) a1 += nvfp4_rg16_block(base, sp, xs, b2, g);
+    }
+    float acc = a0 + a1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[(size_t)warp * rows + row] = acc;
+}

@@ -193,6 +193,29 @@ macro_rules! cuda_backend_gemm {
         // cuBLAS. The A operand follows the activation axis (f32 default,
         // fp16/bf16 cast) — gemm_halfw_splitk_{f32,f16,bf16}_{f16,bf16}.
         if let crate::backend::TensorInner::CudaBF16(b16) = &b.inner {
+            // m=1: заказной GEMV по kb-major bf16 (один запуск, полные
+            // 64-Б сектора). Активация — f32 (обычный activation_dtype);
+            // иначе — прежний split-k с кастом.
+            if m == 1
+                && k >= 32
+                && k.is_multiple_of(32)
+                && matches!(a.inner, crate::backend::TensorInner::Cuda(_))
+            {
+                let f = self.function("gemv_bf16_kb_f32")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (n.div_ceil(8) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let (n32, k32) = (n as i32, k as i32);
+                let mut la = self.launcher(&f);
+                la.arg(a.as_cuda());
+                la.arg(b16);
+                la.arg(c.as_cuda());
+                la.arg(&n32);
+                la.arg(&k32);
+                return unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err);
+            }
             return self.gemm_halfw_nt(a, b16, c, m, k, n, "bf16");
         }
         if let crate::backend::TensorInner::CudaF16(b16) = &b.inner {

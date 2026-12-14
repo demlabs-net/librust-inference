@@ -1191,3 +1191,43 @@ extern "C" __global__ void dequant_q8k_bf16(const signed char* __restrict__ B,
     out[idx] = (__nv_bfloat16)((float)B[blk * 32 + j] * wsc[blk]);
 }
 
+
+// m=1 GEMV по bf16-весам в kb-major раскладке (`from_cpu_bf16`):
+//   y[row] = Σ_k x[k] · bf16(W[row, k]).
+// Варп на строку; 4 лейна делят 32-элементный kb-блок (каждый — uint4 = 8 bf16),
+// поэтому warp читает 8 подряд идущих 64-Б кусков (полные сектора), а не
+// 16-Б огрызки, как построчный splitk. Один запуск вместо splitk+reduce.
+extern "C" __global__ void gemv_bf16_kb_f32(
+    const float* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, /* (kb·n + row)·32 + j */
+    float* __restrict__ y,
+    int n, int k)
+{
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const int nkb = k >> 5;
+    const int kb0 = lane >> 2;
+    const int j0 = (lane & 3) * 8;
+    float acc = 0.0f;
+    for (int kb = kb0; kb < nkb; kb += 8) {
+        const uint4 wv = *reinterpret_cast<const uint4*>(
+            w + (size_t)(kb * n + row) * 32 + j0);
+        const float4 x0 = *reinterpret_cast<const float4*>(x + kb * 32 + j0);
+        const float4 x1 = *reinterpret_cast<const float4*>(x + kb * 32 + j0 + 4);
+        const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        const float* xf0 = reinterpret_cast<const float*>(&x0);
+        const float* xf1 = reinterpret_cast<const float*>(&x1);
+        float s = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) s += __bfloat162float(bh[j]) * xf0[j];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) s += __bfloat162float(bh[4 + j]) * xf1[j];
+        acc += s;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[row] = acc;
+}

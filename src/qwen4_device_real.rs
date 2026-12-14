@@ -120,6 +120,29 @@ fn load_f32(b: &dyn Backend, n: &Ninfer, name: &str, shape: Vec<usize>) -> Resul
     b.from_cpu_f32(&v, shape).map_err(|e| be(name, e))
 }
 
+/// f32-вес нормы, реплицированный по головам (RMSNorm голов в vLLM ядре
+/// группирует по head_dim и индексирует w[g·group+i]; для кваргов —
+/// [heads·per] на устройстве, без host-синхронизации в forward).
+fn load_f32_replicated(
+    b: &dyn Backend,
+    n: &Ninfer,
+    name: &str,
+    per: usize,
+    heads: usize,
+    shape: Vec<usize>,
+) -> Result<Tensor, String> {
+    let (got, fmt, bytes) = dense_bytes(n, name)?;
+    if got != vec![per] {
+        return Err(format!("{name}: форма {got:?}, ждали [{per}]"));
+    }
+    let v = to_f32(&fmt, &bytes, name)?;
+    let mut full = vec![0.0f32; per * heads];
+    for h in 0..heads {
+        full[h * per..(h + 1) * per].copy_from_slice(&v);
+    }
+    b.from_cpu_f32(&full, shape).map_err(|e| be(name, e))
+}
+
 /// f32-тензор с переупаковкой формы (conv1d [C,1,K] → [C,K]).
 fn load_f32_reshaped(
     b: &dyn Backend,
@@ -151,8 +174,7 @@ fn load_bf16_as_f32(
     b.from_cpu_f32(&v, shape).map_err(|e| be(name, e))
 }
 
-/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E]
-/// (глобальные скейлы остаются на хосте: декод-GEMV по эксперту берёт скаляр).
+/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E].
 fn load_bank(
     b: &dyn Backend,
     n: &Ninfer,
@@ -161,7 +183,7 @@ fn load_bank(
     e_count: usize,
     rows: usize,
     cols: usize,
-) -> Result<(Tensor, Vec<f32>), String> {
+) -> Result<(Tensor, Tensor), String> {
     let (got, fmt) = shape_of(n, name)?;
     let want = vec![e_count, rows, cols];
     if got != want {
@@ -188,7 +210,8 @@ fn load_bank(
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    Ok((w, gs))
+    let gs_t = b.from_cpu_f32(&gs, vec![e_count]).map_err(|e| be(gs_name, e))?;
+    Ok((w, gs_t))
 }
 
 /// Склеить PLE-шарды FP8 в одну таблицу [rows, hd] + глобальный скейл.
@@ -431,8 +454,22 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                 &format!("{a}o_proj.weight"),
                 vec![h, nh * hd],
             )?;
-            let q_norm = load_f32(b, n, &format!("{a}q_norm.weight"), vec![hd])?;
-            let k_norm = load_f32(b, n, &format!("{a}k_norm.weight"), vec![hd])?;
+            let q_norm = load_f32_replicated(
+                b,
+                n,
+                &format!("{a}q_norm.weight"),
+                hd,
+                nh,
+                vec![nh * hd],
+            )?;
+            let k_norm = load_f32_replicated(
+                b,
+                n,
+                &format!("{a}k_norm.weight"),
+                hd,
+                cfg.n_kv,
+                vec![cfg.n_kv * hd],
+            )?;
             let idx = format!("{a}indexer.");
             let idx_qk = load_gemm_bf16(
                 b,
@@ -440,7 +477,14 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                 &format!("{idx}index_qk_proj.weight"),
                 vec![(cfg.idx_n_heads + cfg.idx_kv_heads) * cfg.idx_head_dim, h],
             )?;
-            let idx_q_ln = load_f32(b, n, &format!("{idx}q_layernorm.weight"), vec![cfg.idx_head_dim])?;
+            let idx_q_ln = load_f32_replicated(
+                b,
+                n,
+                &format!("{idx}q_layernorm.weight"),
+                cfg.idx_head_dim,
+                cfg.idx_n_heads,
+                vec![cfg.idx_n_heads * cfg.idx_head_dim],
+            )?;
             let idx_k_ln = load_f32(b, n, &format!("{idx}k_layernorm.weight"), vec![cfg.idx_head_dim])?;
             (
                 None,

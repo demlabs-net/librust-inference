@@ -198,6 +198,105 @@ __kernel void moe_acc_k(__global const float* SRC, __global const float* W,
     }
     OUT[(size_t)j * (size_t)e + i] = acc;
 }
+
+// ── стек block-start'ов одним запуском: dst [ns, elems]; rows 0..ns-1 —
+// источники в порядке dst (новейший блок первым, текущее последним).
+__kernel void stack_copy5(__global float* DST,
+                          __global const float* P0, __global const float* P1,
+                          __global const float* P2, __global const float* P3,
+                          __global const float* P4,
+                          const int nsrc, const int elems)
+{
+    const int i = (int)get_global_id(0);
+    if (i >= nsrc * elems) return;
+    const int r = i / elems;
+    const int k = i - r * elems;
+    __global const float* s = (r == 0) ? P0 : (r == 1) ? P1 : (r == 2) ? P2
+                            : (r == 3) ? P3 : P4;
+    DST[i] = s[k];
+}
+
+// ── depth-mix по стеку напрямую из до 5 буферов состояний: один запуск
+// вместо stack_copy + mix_norm + mix_softmax + mix_combine (4 запуска).
+// Одна work-group (256) на (выходной запрос, токен j): rms-норма каждого
+// состояния, dot с query, softmax по состояниям, взвешенная сумма.
+#define MIX_MAX_NS 5
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void mix_fused(__global const float* P0, __global const float* P1,
+               __global const float* P2, __global const float* P3,
+               __global const float* P4, const int nsrc,
+               __global const float* Q, __global float* Y,
+               const int qoff, const int t, const int e)
+{
+    __local float red[256];
+    __local float invs[MIX_MAX_NS];
+    __local float dots[MIX_MAX_NS];
+    __local float wts[MIX_MAX_NS];
+    const __global float* S[MIX_MAX_NS] = {P0, P1, P2, P3, P4};
+    const int g = (int)get_group_id(0);
+    const int j = g % t;
+    const int qq = g / t;
+    const int lid = (int)get_local_id(0);
+    const size_t sbase = (size_t)j * (size_t)e;
+    float ss[MIX_MAX_NS];
+    for (int si = 0; si < nsrc; ++si) ss[si] = 0.0f;
+    for (int i = lid; i < e; i += 256) {
+        for (int si = 0; si < nsrc; ++si) {
+            const float v = S[si][sbase + (size_t)i];
+            ss[si] += v * v;
+        }
+    }
+    for (int si = 0; si < nsrc; ++si) {
+        red[lid] = ss[si];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int step = 128; step > 0; step >>= 1) {
+            if (lid < step) red[lid] += red[lid + step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) invs[si] = 1.0f / sqrt(red[0] / (float)e + 1e-6f);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const __global float* qp = Q + (size_t)(qoff + qq) * (size_t)e;
+    for (int si = 0; si < nsrc; ++si) ss[si] = 0.0f;
+    for (int i = lid; i < e; i += 256) {
+        const float qv = qp[i];
+        for (int si = 0; si < nsrc; ++si)
+            ss[si] += S[si][sbase + (size_t)i] * invs[si] * qv;
+    }
+    for (int si = 0; si < nsrc; ++si) {
+        red[lid] = ss[si];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int step = 128; step > 0; step >>= 1) {
+            if (lid < step) red[lid] += red[lid + step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) dots[si] = red[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        const float scale = 1.0f / sqrt((float)e);
+        float m = -3.4028234e38f;
+        for (int si = 0; si < nsrc; ++si) {
+            dots[si] *= scale;
+            if (dots[si] > m) m = dots[si];
+        }
+        float sum = 0.0f;
+        for (int si = 0; si < nsrc; ++si) {
+            wts[si] = exp(dots[si] - m);
+            sum += wts[si];
+        }
+        const float isum = 1.0f / sum;
+        for (int si = 0; si < nsrc; ++si) wts[si] *= isum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const size_t obase = ((size_t)qq * (size_t)t + (size_t)j) * (size_t)e;
+    for (int i = lid; i < e; i += 256) {
+        float acc = 0.0f;
+        for (int si = 0; si < nsrc; ++si)
+            acc += wts[si] * (S[si][sbase + (size_t)i] * invs[si]);
+        Y[obase + (size_t)i] = acc;
+    }
+}
 "#;
 
 fn ceil(a: usize, b: usize) -> usize {
@@ -405,6 +504,95 @@ pub fn moe_acc_dev(
     ];
     o.set_args(kern, &args)?;
     o.run(kern, ceil(t * e, 256) * 256, 256)
+}
+
+/// Собрать стек состояний одним запуском: `srcs` — источники в порядке строк
+/// dst (новейший блок первым, текущее последним), длина 1..=5; строка = `elems`.
+pub fn stack_copy_dev(
+    o: &Ocl,
+    dst: &super::tensor::OclTensor,
+    srcs: &[&super::tensor::OclTensor],
+    elems: usize,
+) -> Result<(), String> {
+    if srcs.is_empty() || srcs.len() > 5 {
+        return Err(format!(
+            "stack_copy_dev: {} источников (ожидается 1..=5)",
+            srcs.len()
+        ));
+    }
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "stack_copy5")?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let dummy = srcs[0].buf;
+    let p: [super::ClMem; 5] = [
+        srcs.first().map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(1).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(2).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(3).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(4).map(|t| t.buf).unwrap_or(dummy),
+    ];
+    let (nsrc, elemsi) = (srcs.len() as i32, elems as i32);
+    let args: [(usize, *const c_void); 8] = [
+        (sz, &dst.buf as *const _ as *const _),
+        (sz, &p[0] as *const _ as *const _),
+        (sz, &p[1] as *const _ as *const _),
+        (sz, &p[2] as *const _ as *const _),
+        (sz, &p[3] as *const _ as *const _),
+        (sz, &p[4] as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nsrc as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &elemsi as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil(srcs.len() * elems, 256) * 256, 256)
+}
+
+/// Depth-mix по стеку из ≤5 буферов одним ядром. `srcs` — состояния в
+/// порядке строк (новейший блок первым, текущее последним); `query` — [nq, e];
+/// `y` — [nq_out, t, e]; запросы `qoff .. qoff+nq_out` (для `pick` — один).
+#[allow(clippy::too_many_arguments)]
+pub fn mix_fused_dev(
+    o: &Ocl,
+    srcs: &[&super::tensor::OclTensor],
+    query: &super::tensor::OclTensor,
+    y: &super::tensor::OclTensor,
+    qoff: usize,
+    nq_out: usize,
+    t: usize,
+    e: usize,
+) -> Result<(), String> {
+    if srcs.is_empty() || srcs.len() > 5 {
+        return Err(format!(
+            "mix_fused_dev: {} источников (ожидается 1..=5)",
+            srcs.len()
+        ));
+    }
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "mix_fused")?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let dummy = srcs[0].buf;
+    let p: [super::ClMem; 5] = [
+        srcs.first().map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(1).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(2).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(3).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(4).map(|t| t.buf).unwrap_or(dummy),
+    ];
+    let (nsrc, qoffi, ti, ei) = (srcs.len() as i32, qoff as i32, t as i32, e as i32);
+    let args: [(usize, *const c_void); 11] = [
+        (sz, &p[0] as *const _ as *const _),
+        (sz, &p[1] as *const _ as *const _),
+        (sz, &p[2] as *const _ as *const _),
+        (sz, &p[3] as *const _ as *const _),
+        (sz, &p[4] as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nsrc as *const _ as *const _),
+        (sz, &query.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &qoffi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ei as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, (nq_out * t) * 256, 256)
 }
 
 /// `(y, new_state)` — причинная свёртка с состоянием и (опционально) кранами.
@@ -801,6 +989,70 @@ mod tests {
         let max = max_abs(&got, &want_all);
         eprintln!("mix_dev vs host: max|Δ|={max:.3e}");
         assert!(max < 1e-6, "mix_dev: {max}");
+    }
+
+    #[test]
+    fn opencl_stack_copy_matches_rows() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        // 4 блока + cur (предел ядра: 5 строк), каждая строка elems=24
+        let (ns, elems) = (5usize, 24usize);
+        let mut srcs_v = Vec::new();
+        for k in 0..ns {
+            srcs_v.push(lcg(elems, 0x1000 + k as u64));
+        }
+        let bufs: Vec<_> = srcs_v
+            .iter()
+            .map(|v| o.upload_f32(v).expect("src"))
+            .collect();
+        let refs: Vec<&crate::opencl::tensor::OclTensor> = bufs.iter().collect();
+        let dst = o.alloc(ns * elems, 4).expect("dst");
+        stack_copy_dev(&o, &dst, &refs, elems).expect("stack_copy");
+        let got = o.download_f32(&dst).expect("read dst");
+        let mut want = Vec::with_capacity(ns * elems);
+        for v in &srcs_v {
+            want.extend_from_slice(v);
+        }
+        let max = max_abs(&got, &want);
+        eprintln!("stack_copy5: max|Δ|={max:.3e}");
+        assert_eq!(max, 0.0, "stack_copy5: {max}");
+    }
+
+    #[test]
+    fn opencl_mix_fused_matches_mix_dev() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        // e не кратно 256 — проверяем хвост; t=2; nq=3; стек 4 состояния
+        let (ns, t, e, nq) = (4usize, 2usize, 40usize, 3usize);
+        let states = lcg(ns * t * e, 0x55AA);
+        let query = lcg(nq * e, 0x66BB);
+        let want_all = mix(&o, &states, &query, ns, t, e, nq).expect("mix_dev");
+        let bufs: Vec<_> = (0..ns)
+            .map(|si| {
+                o.upload_f32(&states[si * t * e..(si + 1) * t * e])
+                    .expect("state")
+            })
+            .collect();
+        let refs: Vec<&crate::opencl::tensor::OclTensor> = bufs.iter().collect();
+        let qb = o.upload_f32(&query).expect("q");
+        let yb = o.alloc(t * e, 4).expect("y");
+        // pick запроса 2: qoff=2, nq_out=1
+        mix_fused_dev(&o, &refs, &qb, &yb, 2, 1, t, e).expect("mix_fused");
+        let got = o.download_f32(&yb).expect("read y");
+        let want = &want_all[2 * t * e..3 * t * e];
+        let max = max_abs(&got, want);
+        eprintln!("mix_fused: max|Δ|={max:.3e}");
+        assert!(max < 1e-5, "mix_fused: {max}");
     }
 
     #[test]

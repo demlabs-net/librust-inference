@@ -52,6 +52,14 @@ impl Backend for OclBackend {
         super::eltwise::zero(&self.ocl, &t).map_err(Self::kerr)?;
         Ok(Tensor::from_ocl(t, shape))
     }
+
+    /// Дождаться очереди устройства. Без этого переопределения трейт-дефолт
+    /// (no-op) делал секции `INKLING_PROF` бессмысленными: `stage!` на
+    /// границах стадий не ждал GPU, и время падало в тот стаж, где случится
+    /// первое блокирующее чтение (readback ids в MoE).
+    fn synchronize(&self) -> Result<(), BackendError> {
+        self.ocl.finish().map_err(Self::kerr)
+    }
     fn from_cpu_f32(&self, data: &[f32], shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
         if data.len() != n {
@@ -684,11 +692,105 @@ impl Backend for OclBackend {
             // срез одного запроса — это не горячий путь (вызывается раз на слой),
             // но и здесь без хоста: копируем на устройстве отдельным ядром
             Some(p) => {
+                if p >= nq {
+                    return Err(BackendError::Shape(format!(
+                        "inkling_mix: pick={p} при nq={nq}"
+                    )));
+                }
+                if nq == 1 {
+                    // единственный запрос уже лежит в y — срез = view без копии
+                    return Ok(y.view(vec![t, e]));
+                }
                 let sel = self.zeros(vec![t, e])?;
                 super::eltwise::copy_slice(&self.ocl, y.as_ocl(), sel.as_ocl(), p * t * e, t * e)
                     .map_err(Self::kerr)?;
                 Ok(sel)
             }
+        }
+    }
+
+    /// Сборка стека block-start'ов одним ядром: до 5 строк (4 блока + cur).
+    /// Выше 5 (не бывает у Inkling: block_size=6, 24 слоя → 4 block-start'а) —
+    /// медленный путь по `kv_update` на строку.
+    fn inkling_stack_blocks(
+        &self,
+        blocks: &[(usize, Tensor)],
+        cur: &Tensor,
+        t: usize,
+        e: usize,
+    ) -> Result<Tensor, BackendError> {
+        let nb = blocks.len();
+        let ns = nb + 1;
+        if ns > 5 {
+            let buf = self.zeros(vec![1, ns, t * e])?;
+            for (si, (_, m)) in blocks.iter().enumerate() {
+                let src = m.view(vec![1, 1, t * e]);
+                self.kv_update(&buf, &src, nb - 1 - si)?;
+            }
+            let src = cur.view(vec![1, 1, t * e]);
+            self.kv_update(&buf, &src, ns - 1)?;
+            return Ok(buf.view(vec![ns, t, e]));
+        }
+        let buf = self.zeros(vec![1, ns, t * e])?;
+        let mut srcs: Vec<&super::tensor::OclTensor> = Vec::with_capacity(ns);
+        for (_, m) in blocks.iter().rev() {
+            srcs.push(m.as_ocl());
+        }
+        srcs.push(cur.as_ocl());
+        super::inkling_ops::stack_copy_dev(&self.ocl, buf.as_ocl(), &srcs, t * e)
+            .map_err(Self::kerr)?;
+        Ok(buf.view(vec![ns, t, e]))
+    }
+
+    /// Fused depth-mix: одно ядро вместо stack_copy + 3 ядер mix на каждый
+    /// запрос (на слоях с nq=3 раньше было 3×4=12 запусков, теперь 3).
+    fn inkling_mix_stacked(
+        &self,
+        blocks: &[(usize, Tensor)],
+        cur: &Tensor,
+        query: &Tensor,
+        pick: Option<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let t = cur.shape()[0];
+        let e = *cur.shape().last().unwrap_or(&0);
+        let nq = query.shape()[0];
+        let (qoff, nq_out) = match pick {
+            Some(p) => {
+                if p >= nq {
+                    return Err(BackendError::Shape(format!(
+                        "inkling_mix_stacked: pick={p} при nq={nq}"
+                    )));
+                }
+                (p, 1usize)
+            }
+            None => (0usize, nq),
+        };
+        let nsrc = blocks.len() + 1;
+        if nsrc > 5 {
+            // Слишком длинный стек для ядра — старый путь в два шага.
+            let states = self.inkling_stack_blocks(blocks, cur, t, e)?;
+            return self.inkling_mix(&states, query, pick);
+        }
+        let y = self.zeros(vec![nq_out, t, e])?;
+        let mut srcs: Vec<&super::tensor::OclTensor> = Vec::with_capacity(nsrc);
+        for (_, m) in blocks.iter().rev() {
+            srcs.push(m.as_ocl());
+        }
+        srcs.push(cur.as_ocl());
+        super::inkling_ops::mix_fused_dev(
+            &self.ocl,
+            &srcs,
+            query.as_ocl(),
+            y.as_ocl(),
+            qoff,
+            nq_out,
+            t,
+            e,
+        )
+        .map_err(Self::kerr)?;
+        match pick {
+            None => Ok(y),
+            Some(_) => Ok(y.view(vec![t, e])),
         }
     }
 

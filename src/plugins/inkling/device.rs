@@ -566,7 +566,8 @@ impl<'a> InklingDevice<'a> {
     }
 
     /// Стек блоков + текущее состояние → `[ns, T, E]` (newest first), как в
-    /// оракуле (`mix_states` сам разворачивает порядок).
+    /// оракуле (`mix_states` сам разворачивает порядок). Сборку делает бэкенд
+    /// (`inkling_stack_blocks`: на OpenCL — одно ядро вместо запуска на блок).
     pub(crate) fn stack_blocks(
         &self,
         st: &DeviceState,
@@ -574,22 +575,7 @@ impl<'a> InklingDevice<'a> {
         t: usize,
         e: usize,
     ) -> Result<Tensor, BackendError> {
-        let b = self.b;
-        let ns = st.blocks.len() + 1;
-        // kv_update-строки: (1, ns, T·E) — строка слота целиком
-        let buf = b.zeros(vec![1, ns, t * e])?;
-        // Строка слота — T·E подряд: пишем поблочно через kv_update
-        // (dst [1, ns, T·E] ← src [1, 1, T·E] в строку si) — 1 запуск на блок.
-        // порядок слотов — как в оракуле `mix_states`: новейший блок первым,
-        // текущее состояние последним (mix_states идёт по states.rev()).
-        let nb = st.blocks.len();
-        for (si, (_, m)) in st.blocks.iter().enumerate() {
-            let src = m.view(vec![1, 1, t * e]);
-            b.kv_update(&buf, &src, nb - 1 - si)?;
-        }
-        let src = cur.view(vec![1, 1, t * e]);
-        b.kv_update(&buf, &src, ns - 1)?;
-        Ok(buf.view(vec![ns, t, e]))
+        self.b.inkling_stack_blocks(&st.blocks, cur, t, e)
     }
 
     /// `inkling_mix` по стеку: возвращает первый запрос (`[T, E]`).
@@ -661,21 +647,21 @@ impl<'a> InklingDevice<'a> {
         let mut ik;
         let mut iv;
         if phys > 0 {
-            let states = self.stack_blocks(st, x, t, e)?;
             let rq = lw.attn_res_query.as_ref().ok_or_else(|| {
                 BackendError::Shape(format!("Inkling: blk.{phys} без attn_res_query"))
             })?;
             let nq = rq.numel() / e;
             let rqv = rq.view(vec![nq, e]);
-            // [nq, T, E]: 1 — q=k=v, 3 — три отдельных входа (pick — без видов)
-            iq = self.b.inkling_mix(&states, &rqv, Some(0))?;
+            // [nq, T, E]: 1 — q=k=v, 3 — три отдельных входа (pick — без видов).
+            // На OpenCL depth-mix идёт ОДНИМ ядром прямо по блокам стека+cur.
+            iq = self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(0))?;
             ik = if nq >= 2 {
-                self.b.inkling_mix(&states, &rqv, Some(1))?
+                self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(1))?
             } else {
                 iq.clone()
             };
             iv = if nq >= 3 {
-                self.b.inkling_mix(&states, &rqv, Some(2))?
+                self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(2))?
             } else {
                 iq.clone()
             };
@@ -886,12 +872,11 @@ impl<'a> InklingDevice<'a> {
 
         stage!(b, stage_t, "4_attn_out");
         // ── FFN: mix → control → norm → MoE ──
-        let states = self.stack_blocks(st, &h_mid, t, e)?;
         let mq = &lw.ffn_res_query;
         let nq = mq.numel() / e;
-        let mut m_in = self
-            .b
-            .inkling_mix(&states, &mq.view(vec![nq, e]), Some(0))?;
+        let mut m_in =
+            self.b
+                .inkling_mix_stacked(&st.blocks, &h_mid, &mq.view(vec![nq, e]), Some(0))?;
         if let (Some((bstates, out)), true) = (&msg, pas > 0) {
             let lw_loop = &self.w.loops[phys - self.w.loop_base];
             let msgs = self.messages(lw_loop, bstates, out, e, t)?;

@@ -2338,6 +2338,45 @@ pub trait Backend: Send + Sync {
         }
     }
 
+    /// Собрать стек block-start'ов и текущее состояние в буфер `[ns, t, e]`
+    /// (новейший блок первым, текущее — последним), как ждёт `inkling_mix`.
+    /// Дефолт — `kv_update` на каждый блок (по запуску на блок); OpenCL
+    /// переопределяет одним ядром (на Adreno запуск через libhybris дорог).
+    fn inkling_stack_blocks(
+        &self,
+        blocks: &[(usize, Tensor)],
+        cur: &Tensor,
+        t: usize,
+        e: usize,
+    ) -> Result<Tensor, BackendError> {
+        let nb = blocks.len();
+        let ns = nb + 1;
+        let buf = self.zeros(vec![1, ns, t * e])?;
+        for (si, (_, m)) in blocks.iter().enumerate() {
+            let src = m.view(vec![1, 1, t * e]);
+            self.kv_update(&buf, &src, nb - 1 - si)?;
+        }
+        let src = cur.view(vec![1, 1, t * e]);
+        self.kv_update(&buf, &src, ns - 1)?;
+        Ok(buf.view(vec![ns, t, e]))
+    }
+
+    /// Depth-mix по стеку block-start'ов и текущему состоянию без сборки
+    /// промежуточного буфера. Дефолт — `inkling_stack_blocks` + `inkling_mix`;
+    /// OpenCL склеивает всё в одно ядро (`mix_fused`).
+    fn inkling_mix_stacked(
+        &self,
+        blocks: &[(usize, Tensor)],
+        cur: &Tensor,
+        query: &Tensor,
+        pick: Option<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let t = cur.shape()[0];
+        let e = *cur.shape().last().unwrap_or(&0);
+        let states = self.inkling_stack_blocks(blocks, cur, t, e)?;
+        self.inkling_mix(&states, query, pick)
+    }
+
     /// Внимание Inkling: GQA + относительная таблица + SINK-логит 0 +
     /// окно (SWA-слои, в том числе НА ДЕКОДЕ — ревью О4).
     ///

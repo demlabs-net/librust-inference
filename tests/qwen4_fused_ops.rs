@@ -444,14 +444,15 @@ fn fused_qwen4_ops_match_reference() {
         let kn = be.gdn_l2norm(&kv, kd, 1e-6).unwrap();
         let (out_ref, ssm_ref) = be.gdn_delta_rule_rpt(&qn, &kn, &vv, &gt, &bt, &sst).unwrap();
         // fused
-        let mut sst2 = be.from_cpu_f32(&ssm, vec![hv, vd, kd]).unwrap();
+        let sst2 = be.from_cpu_f32(&ssm, vec![hv, vd, kd]).unwrap();
+        let sst_out = be.empty(vec![hv, vd, kd]).unwrap();
         let (out_f, ns_f) = be
-            .gdn_qwen4_tail(&pt, &cwt, &cst, &sst2, &gt, &bt, t, conv_dim, conv_k, kd, nk, hv, 1e-6)
+            .gdn_qwen4_tail(&pt, &cwt, &cst, &sst2, &sst_out, &gt, &bt, t, conv_dim, conv_k, kd, nk, hv, 1e-6)
             .unwrap()
             .expect("tail supported");
         close("gdn tail out", &be.to_cpu_f32(&out_f).unwrap(), &be.to_cpu_f32(&out_ref).unwrap(), 2e-4);
         close("gdn tail conv", &be.to_cpu_f32(&ns_f).unwrap(), &be.to_cpu_f32(&ns_ref).unwrap(), 1e-5);
-        close("gdn tail ssm", &be.to_cpu_f32(&sst2).unwrap(), &be.to_cpu_f32(&ssm_ref).unwrap(), 2e-4);
+        close("gdn tail ssm", &be.to_cpu_f32(&sst_out).unwrap(), &be.to_cpu_f32(&ssm_ref).unwrap(), 2e-4);
     }
 
     // small-n split-K GEMV: n=256, k=512 (gemm_nt и fused scale_silu)
@@ -526,10 +527,12 @@ fn fused_qwen4_ops_match_reference() {
                 .unwrap();
             cst_ref = ns_r;
             ssm_ref = ss_r;
+            let ssm_t_out = be.empty(vec![hv, vd, kd]).unwrap();
             let (out_t, ns_t) = be
-                .gdn_qwen4_tail(&pt, &cwt, &cst_t, &ssm_t, &gt, &bt, 1, conv_dim, conv_k, kd, nk, hv, 1e-6)
+                .gdn_qwen4_tail(&pt, &cwt, &cst_t, &ssm_t, &ssm_t_out, &gt, &bt, 1, conv_dim, conv_k, kd, nk, hv, 1e-6)
                 .unwrap()
                 .unwrap();
+            ssm_t = ssm_t_out;
             cst_t = ns_t;
             close(
                 &format!("gdn seq step {step} out"),
@@ -835,14 +838,15 @@ fn fused_qwen4_real_shapes_match_reference() {
         let (out_ref, ssm_ref) = be
             .gdn_delta_rule_rpt(&qn, &kn, &vf.view(vec![t, hv, vd]), &gt, &bt, &sst)
             .unwrap();
-        let mut sst2 = be.from_cpu_f32(&ssm, vec![hv, vd, kd]).unwrap();
+        let sst2 = be.from_cpu_f32(&ssm, vec![hv, vd, kd]).unwrap();
+        let sst_out = be.empty(vec![hv, vd, kd]).unwrap();
         let (out_f, ns_f) = be
-            .gdn_qwen4_tail(&pt, &cwt, &cst, &sst2, &gt, &bt, t, conv_dim, conv_k, kd, nk, hv, 1e-6)
+            .gdn_qwen4_tail(&pt, &cwt, &cst, &sst2, &sst_out, &gt, &bt, t, conv_dim, conv_k, kd, nk, hv, 1e-6)
             .unwrap()
             .expect("tail supported");
         close(&format!("real gdn tail t={t} out"), &be.to_cpu_f32(&out_f).unwrap(), &be.to_cpu_f32(&out_ref).unwrap(), 5e-4);
         close(&format!("real gdn tail t={t} conv"), &be.to_cpu_f32(&ns_f).unwrap(), &be.to_cpu_f32(&ns_ref).unwrap(), 1e-5);
-        close(&format!("real gdn tail t={t} ssm"), &be.to_cpu_f32(&sst2).unwrap(), &be.to_cpu_f32(&ssm_ref).unwrap(), 5e-4);
+        close(&format!("real gdn tail t={t} ssm"), &be.to_cpu_f32(&sst_out).unwrap(), &be.to_cpu_f32(&ssm_ref).unwrap(), 5e-4);
     }
     // rmsnorm_rope_head реальные размерности attention (tokens=30, heads=16, hd=256, rot=64).
     {
@@ -999,5 +1003,535 @@ fn fused_qwen4_real_shapes_match_reference() {
             }
         }
         close("real embed_hc", &got, &want, 1e-6);
+    }
+}
+
+#[test]
+fn q8rows_gemv_and_prefill_match_reference() {
+    let Ok(be) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let mut seed = 0x1357_9bdfu64;
+    // (n, k): multi GEMV, small-n, k=512 (shared_down), prefill m=28, lm_head-подобная.
+    for (n, k, m) in [
+        (64usize, 2048usize, 1usize),
+        (64, 2048, 8),
+        (256, 2048, 1),
+        (256, 2048, 5),
+        (512, 512, 4),
+        (1024, 1024, 3),
+        (64, 2048, 28),
+        (1024, 2048, 28),
+    ] {
+        let wf = rnd(&mut seed, n * k, 0.5);
+        let nblk = k / 32;
+        let mut q = vec![0i8; n * k];
+        let mut sc = vec![0f32; n * nblk];
+        for r in 0..n {
+            for kb in 0..nblk {
+                let base = r * k + kb * 32;
+                let mx = wf[base..base + 32]
+                    .iter()
+                    .fold(0f32, |a, &v| a.max(v.abs()));
+                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                sc[r * nblk + kb] = s;
+                for j in 0..32 {
+                    q[base + j] = (wf[base + j] / s).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+        let wt = be.from_cpu_i8_rows(&q, &sc, vec![n, k]).unwrap();
+        let a = rnd(&mut seed, m * k, 0.5);
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let mut out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &mut out).unwrap();
+        let got = be.to_cpu_f32(&out).unwrap();
+        let deq: Vec<f32> = (0..n * k)
+            .map(|i| {
+                let r = i / k;
+                let kb = (i % k) / 32;
+                q[i] as f32 * sc[r * nblk + kb]
+            })
+            .collect();
+        let mut want = vec![0f32; m * n];
+        for i in 0..m {
+            for r in 0..n {
+                let mut acc = 0f32;
+                for j in 0..k {
+                    acc += a[i * k + j] * deq[r * k + j];
+                }
+                want[i * n + r] = acc;
+            }
+        }
+        // Prefill (m>8) идёт через bf16-активацию cuBLAS — допускаем
+        // относительную погрешность bf16, decode/verify (m<=8) точный f32.
+        let tol = if m <= 8 { 2e-3 } else { 0.01 * want.iter().fold(0f32, |a, &x| a.max(x.abs())) };
+        close(&format!("q8rows gemm_nt n={n} k={k} m={m}"), &got, &want, tol.max(2e-3));
+
+        // fused epilogue scale_silu (HC down)
+        let scale = 0.25f32;
+        let mut out2 = be.zeros(vec![m, n]).unwrap();
+        if m <= 8 {
+            assert!(be.gemm_nt_scale_silu(&at, &wt, &out2, scale).unwrap());
+            let got2 = be.to_cpu_f32(&out2).unwrap();
+            let want2: Vec<f32> = want
+                .iter()
+                .map(|&v| {
+                    let x = v * scale;
+                    x / (1.0 + (-x).exp())
+                })
+                .collect();
+            close(
+                &format!("q8rows scale_silu n={n} k={k} m={m}"),
+                &got2,
+                &want2,
+                2e-3,
+            );
+        }
+        // multi-token vs sequential single-token (нужно для lossless spec)
+        if m > 1 && m <= 8 {
+            let mut seq = vec![0f32; m * n];
+            for t in 0..m {
+                let assert_t = be.from_cpu_f32(&a[t * k..(t + 1) * k], vec![1, k]).unwrap();
+                let mut o1 = be.zeros(vec![1, n]).unwrap();
+                be.gemm_nt(&assert_t, &wt, &mut o1).unwrap();
+                seq[t * n..(t + 1) * n].copy_from_slice(&be.to_cpu_f32(&o1).unwrap());
+            }
+            let mut md = 0f32;
+            for (x, y) in got.iter().zip(&seq) {
+                md = md.max((x - y).abs());
+            }
+            assert!(md < 5e-3, "q8rows m={m} multi vs seq max diff {md}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "ручной бенч q8rows GEMV (нужен ~100 МБ VRAM)"]
+fn bench_q8rows_shapes() {
+    let be = CudaBackend::new(0).unwrap();
+    let mut seed = 0x2456_789au64;
+    for (n, k, m) in [
+        (8192usize, 2048usize, 1usize),
+        (8192, 2048, 5),
+        (8192, 256, 5),
+        (4096, 2048, 1),
+        (4096, 2048, 5),
+        (2048, 4096, 5),
+        (2048, 512, 5),
+        (1024, 2048, 5),
+        (640, 2048, 5),
+        (512, 2048, 5),
+        (256, 2048, 5),
+        (256, 8192, 5),
+        (64, 2048, 5),
+        (248320, 2048, 1),
+        (248320, 2048, 5),
+    ] {
+        let nblk = k / 32;
+        // Уникальные строки (иначе L2 кэширует повторяющиеся 64 строки и
+        // бенч меряет не DRAM): псевдослучайные байты + вариативные скейлы.
+        let mut q = vec![0i8; n * k];
+        for (i, x) in q.iter_mut().enumerate() {
+            let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            *x = (((h >> 33) as u32 & 0xff) as u8 as i8);
+        }
+        let mut sc = vec![0.0f32; n * nblk];
+        for (i, x) in sc.iter_mut().enumerate() {
+            *x = 0.001 + ((i as u32 * 2654435761u32) >> 24) as f32 * 0.0001;
+        }
+        let wt = be.from_cpu_i8_rows(&q, &sc, vec![n, k]).unwrap();
+        let a = rnd(&mut seed, m * k, 0.5);
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let mut out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &mut out).unwrap();
+        be.synchronize().unwrap();
+        let iters = if n > 100000 { 5 } else { 30 };
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            be.gemm_nt(&at, &wt, &mut out).unwrap();
+        }
+        be.synchronize().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let bytes = (n * k) as f64 * 1.125 + (m * k * 4) as f64;
+        eprintln!(
+            "q8rows n={n} k={k} m={m}: {us:.1} us, {:.1} GB/s (weight+act bytes)",
+            bytes / (us * 1e-6) / 1e9
+        );
+    }
+}
+
+fn nvfp4_test_row_bytes(k: usize) -> usize {
+    (k / 2 + k / 16 + 4).div_ceil(16) * 16
+}
+
+fn nvfp4_test_encode(w: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    let rb = nvfp4_test_row_bytes(k);
+    let half = k / 2;
+    let nsc = k / 16;
+    let levels = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let decode_e4 = |b: u8| -> f32 {
+        let exp = (b >> 3) & 0xf;
+        let man = (b & 7) as f32;
+        if exp == 0 { man * 0.001953125 } else { (1.0 + man * 0.125) * 2f32.powi(exp as i32 - 7) }
+    };
+    let encode_e4 = |x: f32| -> u8 {
+        // простой перебор ближайшего E4M3
+        let mut best = 0u8;
+        let mut bd = f32::MAX;
+        for b in 0u8..=0x7E {
+            let d = (decode_e4(b) - x).abs();
+            if d < bd {
+                bd = d;
+                best = b;
+            }
+        }
+        best
+    };
+    let mut bytes = vec![0u8; rows * rb];
+    let mut deq = vec![0f32; rows * k];
+    for r in 0..rows {
+        let row = &w[r * k..(r + 1) * k];
+        let row_max = row.iter().fold(0f32, |a, &x| a.max(x.abs()));
+        let gs = if row_max > 0.0 { row_max / (6.0 * 448.0) } else { 1.0 };
+        let dst = &mut bytes[r * rb..(r + 1) * rb];
+        for blk in 0..nsc {
+            let src = &row[blk * 16..(blk + 1) * 16];
+            let bmax = src.iter().fold(0f32, |a, &x| a.max(x.abs()));
+            let e4 = encode_e4(if gs > 0.0 { bmax / (6.0 * gs) } else { 0.0 });
+            dst[half + blk] = e4;
+            let scale = decode_e4(e4) * gs;
+            for j in 0..16 {
+                let q = if scale > 0.0 { src[j] / scale } else { 0.0 };
+                let mut bi = 0usize;
+                let mut bd = f32::MAX;
+                for (i, &lv) in levels.iter().enumerate() {
+                    let d = (lv - q.abs()).abs();
+                    if d < bd {
+                        bd = d;
+                        bi = i;
+                    }
+                }
+                let code = (if q < 0.0 { 8 } else { 0 }) | bi as u8;
+                let byte_i = (blk * 16 + j) >> 1;
+                if j % 2 == 0 {
+                    dst[byte_i] = (dst[byte_i] & 0xF0) | code;
+                } else {
+                    dst[byte_i] = (dst[byte_i] & 0x0F) | (code << 4);
+                }
+                deq[r * k + blk * 16 + j] = levels[bi] * if q < 0.0 { -1.0 } else { 1.0 } * scale;
+            }
+        }
+        dst[half + nsc..half + nsc + 4].copy_from_slice(&gs.to_le_bytes());
+    }
+    (bytes, deq)
+}
+
+#[test]
+fn nvfp4_dense_rows_match_reference() {
+    let Ok(be) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let mut seed = 0xabcd_1234u64;
+    for (n, k, m) in [
+        (64usize, 512usize, 1usize),
+        (64, 512, 5),
+        (256, 2048, 5),
+        (512, 2048, 3),
+        (1024, 2048, 4),
+        (64, 2048, 28),
+    ] {
+        let rb = nvfp4_test_row_bytes(k);
+        let w = rnd(&mut seed, n * k, 0.4);
+        let (bytes, deq) = nvfp4_test_encode(&w, n, k);
+        let wt = be.from_cpu_packed(&bytes, 18, rb, vec![n, k]).unwrap();
+        let a = rnd(&mut seed, m * k, 0.4);
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let mut out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &mut out).unwrap();
+        let got = be.to_cpu_f32(&out).unwrap();
+        let mut want = vec![0f32; m * n];
+        for i in 0..m {
+            for r in 0..n {
+                let mut acc = 0f32;
+                for j in 0..k {
+                    acc += a[i * k + j] * deq[r * k + j];
+                }
+                want[i * n + r] = acc;
+            }
+        }
+        let tol = if m <= 8 {
+            5e-3
+        } else {
+            0.01 * want.iter().fold(0f32, |a, &x| a.max(x.abs())) + 5e-3
+        };
+        close(&format!("nvfp4 gemm_nt n={n} k={k} m={m}"), &got, &want, tol);
+
+        if m <= 8 {
+            let scale = 0.25f32;
+            let mut out2 = be.zeros(vec![m, n]).unwrap();
+            assert!(be.gemm_nt_scale_silu(&at, &wt, &out2, scale).unwrap());
+            let got2 = be.to_cpu_f32(&out2).unwrap();
+            let want2: Vec<f32> = want
+                .iter()
+                .map(|&v| {
+                    let x = v * scale;
+                    x / (1.0 + (-x).exp())
+                })
+                .collect();
+            close(
+                &format!("nvfp4 scale_silu n={n} k={k} m={m}"),
+                &got2,
+                &want2,
+                tol,
+            );
+            // multi vs sequential (lossless spec)
+            if m > 1 {
+                let mut seq = vec![0f32; m * n];
+                for t in 0..m {
+                    let at1 = be.from_cpu_f32(&a[t * k..(t + 1) * k], vec![1, k]).unwrap();
+                    let mut o1 = be.zeros(vec![1, n]).unwrap();
+                    be.gemm_nt(&at1, &wt, &mut o1).unwrap();
+                    seq[t * n..(t + 1) * n].copy_from_slice(&be.to_cpu_f32(&o1).unwrap());
+                }
+                let mut md = 0f32;
+                for (x, y) in got.iter().zip(&seq) {
+                    md = md.max((x - y).abs());
+                }
+                assert!(md < 1e-3, "nvfp4 m={m} multi vs seq max diff {md}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "ручной бенч NVFP4 rows GEMV (нужен ~300 МБ VRAM)"]
+fn bench_nvfp4_rows_shapes() {
+    let be = CudaBackend::new(0).unwrap();
+    for (n, k, m) in [
+        (8192usize, 2048usize, 1usize),
+        (8192, 2048, 5),
+        (4096, 2048, 1),
+        (4096, 2048, 5),
+        (2048, 4096, 5),
+        (256, 8192, 5),
+        (512, 2048, 5),
+        (248320, 2048, 1),
+        (248320, 2048, 5),
+    ] {
+        let rb = nvfp4_test_row_bytes(k);
+        let half = k / 2;
+        let nsc = k / 16;
+        let mut bytes = vec![0u8; n * rb];
+        let mut st = 0x1234_5678u64;
+        for r in 0..n {
+            let base = r * rb;
+            for byte in bytes[base..base + half].iter_mut() {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *byte = (st >> 40) as u8;
+            }
+            for i in 0..nsc {
+                bytes[base + half + i] = 0x38; // e4m3 1.0
+            }
+            bytes[base + half + nsc..base + half + nsc + 4]
+                .copy_from_slice(&0.01f32.to_le_bytes());
+        }
+        let wt = be.from_cpu_packed(&bytes, 18, rb, vec![n, k]).unwrap();
+        let a = vec![0.01f32; m * k];
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let mut out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &mut out).unwrap();
+        be.synchronize().unwrap();
+        let iters = if n > 100000 { 5 } else { 30 };
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            be.gemm_nt(&at, &wt, &mut out).unwrap();
+        }
+        be.synchronize().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let bytes_n = (n * rb) as f64 + (m * k * 4) as f64;
+        eprintln!(
+            "nvfp4 n={n} k={k} m={m}: {us:.1} us, {:.1} GB/s (rowbytes+act)",
+            bytes_n / (us * 1e-6) / 1e9
+        );
+    }
+}
+
+#[test]
+fn i8row_gemm_matches_reference() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let _ = DefaultHasher::new().finish();
+    let Ok(be) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let mut seed = 0x9753_1edcu64;
+    for (n, k, m) in [
+        (64usize, 512usize, 1usize),
+        (64, 512, 5),
+        (512, 2048, 5),
+        (1024, 2048, 3),
+        (256, 8192, 4),
+        (64, 2048, 28),
+        (2048, 4096, 28),
+    ] {
+        let w = rnd(&mut seed, n * k, 0.4);
+        let mut q = vec![0i8; n * k];
+        let mut ws = vec![0f32; n];
+        for r in 0..n {
+            let row = &w[r * k..(r + 1) * k];
+            let mx = row.iter().fold(0f32, |a, &v| a.max(v.abs()));
+            let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+            ws[r] = s;
+            for j in 0..k {
+                q[r * k + j] = (row[j] / s).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        let wt = be.from_cpu_i8_row(&q, &ws, vec![n, k]).unwrap();
+        let a = rnd(&mut seed, m * k, 0.4);
+        // эталонная per-row активационная квантизация
+        let mut aq = vec![0i8; m * k];
+        let mut xs = vec![0f32; m];
+        for t in 0..m {
+            let row = &a[t * k..(t + 1) * k];
+            let mx = row.iter().fold(0f32, |acc, &v| acc.max(v.abs()));
+            let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+            xs[t] = s;
+            for j in 0..k {
+                aq[t * k + j] = (row[j] / s).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let mut out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &mut out).unwrap();
+        let got = be.to_cpu_f32(&out).unwrap();
+        let mut want = vec![0f32; m * n];
+        for t in 0..m {
+            for r in 0..n {
+                let mut acc = 0f32;
+                for j in 0..k {
+                    acc += (aq[t * k + j] as f32) * (q[r * k + j] as f32);
+                }
+                want[t * n + r] = acc * xs[t] * ws[r];
+            }
+        }
+        let wmax = want.iter().fold(0f32, |a, &x| a.max(x.abs()));
+        // m>8 идёт через bf16-декаст (cuBLAS bf16 как prefill-фолбэк).
+        let tol = if m <= 8 {
+            2e-3f32.max(2e-4 * wmax)
+        } else {
+            5e-3f32.max(1e-3 * wmax)
+        };
+        close(&format!("i8row gemm n={n} k={k} m={m}"), &got, &want, tol);
+        if m <= 8 {
+            let scale = 0.25f32;
+            let mut out2 = be.zeros(vec![m, n]).unwrap();
+            assert!(be.gemm_nt_scale_silu(&at, &wt, &out2, scale).unwrap());
+            let got2 = be.to_cpu_f32(&out2).unwrap();
+            let want2: Vec<f32> = want
+                .iter()
+                .map(|&v| {
+                    let x = v * scale;
+                    x / (1.0 + (-x).exp())
+                })
+                .collect();
+            close(
+                &format!("i8row scale_silu n={n} k={k} m={m}"),
+                &got2,
+                &want2,
+                tol,
+            );
+            if m > 1 {
+                let mut seq = vec![0f32; m * n];
+                for t in 0..m {
+                    let at1 = be.from_cpu_f32(&a[t * k..(t + 1) * k], vec![1, k]).unwrap();
+                    let mut o1 = be.zeros(vec![1, n]).unwrap();
+                    be.gemm_nt(&at1, &wt, &mut o1).unwrap();
+                    seq[t * n..(t + 1) * n].copy_from_slice(&be.to_cpu_f32(&o1).unwrap());
+                }
+                let mut md = 0f32;
+                for (x, y) in got.iter().zip(&seq) {
+                    md = md.max((x - y).abs());
+                }
+                assert!(md < 1e-5, "i8row m={m} multi vs seq max diff {md}");
+            }
+        }
+    }
+}
+
+#[test]
+fn topk_rows_matches_cpu_reference() {
+    let Ok(be) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let mut seed = 0x1111_2222u64;
+    for (rows, vocab, k) in [(2usize, 37usize, 5usize), (3, 20_000, 16), (2, 50_000, 16)] {
+        let x = rnd(&mut seed, rows * vocab, 3.0);
+        let xt = be.from_cpu_f32(&x, vec![rows, vocab]).unwrap();
+        let ids = be.zeros(vec![rows, k]).unwrap();
+        let vals = be.zeros(vec![rows, k]).unwrap();
+        be.topk_rows(&xt, k, &ids, &vals).unwrap();
+        let iv = be.to_cpu_f32(&ids).unwrap();
+        let vv = be.to_cpu_f32(&vals).unwrap();
+        for r in 0..rows {
+            let row = &x[r * vocab..(r + 1) * vocab];
+            let mut idx: Vec<usize> = (0..vocab).collect();
+            idx.sort_by(|&a, &b| {
+                row[b]
+                    .partial_cmp(&row[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let got: Vec<usize> = (0..k).map(|i| iv[r * k + i].round() as usize).collect();
+            let mut want = idx[..k].to_vec();
+            // В ядре кандидаты группируются по порогу (порядок внутри top-k
+            // не определён) — сравниваем множества и значения.
+            let mut got_s = got.clone();
+            got_s.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got_s, want, "rows={rows} vocab={vocab} k={k} row={r}");
+            for i in 0..k {
+                let id = got[i];
+                assert!((vv[r * k + i] - row[id]).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
+fn nvfp4_prefill_large_shape_smoke() {
+    let Ok(be) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    for (n, k, m) in [(8192usize, 2048usize, 44usize), (2048, 4096, 44), (4096, 2048, 44)] {
+        let rb = nvfp4_test_row_bytes(k);
+        let half = k / 2;
+        let nsc = k / 16;
+        let mut bytes = vec![0u8; n * rb];
+        let mut st = 0xabcdef123456789u64;
+        for byte in bytes[..n * half].iter_mut() {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *byte = (st >> 40) as u8;
+        }
+        for r in 0..n {
+            let base = r * rb;
+            for i in 0..nsc {
+                bytes[base + half + i] = 0x38;
+            }
+            bytes[base + half + nsc..base + half + nsc + 4]
+                .copy_from_slice(&0.01f32.to_le_bytes());
+        }
+        let wt = be.from_cpu_packed(&bytes, 18, rb, vec![n, k]).unwrap();
+        let a = vec![0.01f32; m * k];
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let mut out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &mut out).unwrap();
+        let got = be.to_cpu_f32(&out).unwrap();
+        assert!(got.iter().all(|v| v.is_finite()), "n={n} k={k} m={m}");
     }
 }

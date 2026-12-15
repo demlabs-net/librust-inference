@@ -95,7 +95,308 @@ fn to_f32(fmt: &str, bytes: &[u8], name: &str) -> Result<Vec<f32>, String> {
     }
 }
 
-/// bf16 GEMM-вес для `gemm_nt` (`from_cpu_bf16` сам кладёт kb-major).
+/// Декод E2M1 (код 0..15, 8 — знак) в f32 — зеркало `e2m1_to_f32`.
+fn e2m1_decode(n: u8) -> f32 {
+    let exp = (n >> 1) & 3;
+    let man = (n & 1) as f32;
+    let v = if exp == 0 {
+        man * 0.5
+    } else {
+        (1.0 + man * 0.5) * (1u32 << (exp - 1)) as f32
+    };
+    if n & 8 != 0 { -v } else { v }
+}
+
+/// Квантование f32 в код E2M1 (round-to-nearest по 8 уровням, знак — бит 3).
+fn e2m1_encode(v: f32) -> u8 {
+    let sign = if v < 0.0 { 8u8 } else { 0u8 };
+    let a = v.abs();
+    let idx = if a < 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a < 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a < 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | idx
+}
+
+/// Декод E4M3 (FN, 0x7F/0xFF — NaN) в f32 — зеркало `fp8_e4m3_to_f32`.
+fn e4m3_decode(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exp = (b >> 3) & 0x0F;
+    let man = (b & 7) as f32;
+    if exp == 0 {
+        sign * man * 0.001953125
+    } else if exp == 15 && (b & 7) == 7 {
+        f32::NAN
+    } else {
+        sign * (1.0 + man * 0.125) * 2f32.powi(exp as i32 - 7)
+    }
+}
+
+/// Ближайшее представимое E4M3 (0..448) для неотрицательного x.
+fn e4m3_encode(x: f32) -> u8 {
+    if !(x > 0.0) || x.is_nan() {
+        return 0;
+    }
+    if x >= 448.0 {
+        return 0x7E;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    if exp < -6 {
+        let m = (x * 512.0).round();
+        if m >= 8.0 {
+            return 0x08;
+        }
+        return m.max(0.0) as u8;
+    }
+    let mut e = exp + 7;
+    let mut m = ((bits >> 20) & 7) as i32;
+    let rem = bits & 0xF_FFFF;
+    if rem > 0x8_0000 || (rem == 0x8_0000 && (m & 1) == 1) {
+        m += 1;
+    }
+    if m >= 8 {
+        m -= 8;
+        e += 1;
+    }
+    if e > 15 || (e == 15 && m >= 7) {
+        return 0x7E;
+    }
+    ((e as u8) << 3) | (m as u8)
+}
+
+fn nvfp4_dense_row_bytes(k: usize) -> usize {
+    (k / 2 + k / 16 + 4).div_ceil(16) * 16
+}
+
+/// Квантизация bf16-строк в NVFP4-раскладку `CudaPacked` fmt=18:
+/// на строку — E2M1 пары (k/2 байт), E4M3-скейлы на 16-блок (k/16 байт),
+/// f32 row_scale, выравнивание до 16. Раскладка совпадает с ядрами
+/// `25_nvfp4_rows` и `nvfp4_rg16_block`.
+fn quantize_nvfp4_rows(
+    b: &dyn Backend,
+    v: &[bf16],
+    shape: &[usize],
+    name: &str,
+) -> Result<Tensor, String> {
+    let (rows, cols) = (shape[0], shape[1]);
+    if cols % 64 != 0 {
+        return Err(format!(
+            "{name}: NVFP4 требует cols кратный 64 (k={cols})"
+        ));
+    }
+    let rb = nvfp4_dense_row_bytes(cols);
+    let half = cols / 2;
+    let nsc = cols / 16;
+    let mut out = vec![0u8; rows * rb];
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(32)
+        .min(rows.max(1));
+    let rows_per = rows.div_ceil(nthreads);
+    std::thread::scope(|scope| {
+        for (ti, chunk) in out.chunks_mut(rows_per * rb).enumerate() {
+            let r0 = ti * rows_per;
+            let nr = chunk.len() / rb;
+            scope.spawn(move || {
+                for lr in 0..nr {
+                    let r = r0 + lr;
+                    let row = &v[r * cols..(r + 1) * cols];
+                    let dst = &mut chunk[lr * rb..(lr + 1) * rb];
+                    let mut row_max = 0f32;
+                    for x in row {
+                        row_max = row_max.max(f32::from(*x).abs());
+                    }
+                    let gs = if row_max > 0.0 {
+                        row_max / (6.0 * 448.0)
+                    } else {
+                        1.0
+                    };
+                    for blk in 0..nsc {
+                        let src = &row[blk * 16..(blk + 1) * 16];
+                        let mut bmax = 0f32;
+                        for x in src {
+                            bmax = bmax.max(f32::from(*x).abs());
+                        }
+                        let desired = if gs > 0.0 { bmax / (6.0 * gs) } else { 0.0 };
+                        let e4 = e4m3_encode(desired);
+                        dst[half + blk] = e4;
+                        let scale = e4m3_decode(e4) * gs;
+                        for j in 0..16 {
+                            let val = f32::from(src[j]);
+                            let q = if scale > 0.0 { val / scale } else { 0.0 };
+                            let code = e2m1_encode(q);
+                            let bi = (blk * 16 + j) >> 1;
+                            if j % 2 == 0 {
+                                dst[bi] = (dst[bi] & 0xF0) | code;
+                            } else {
+                                dst[bi] = (dst[bi] & 0x0F) | (code << 4);
+                            }
+                        }
+                    }
+                    let gb = half + nsc;
+                    dst[gb..gb + 4].copy_from_slice(&gs.to_le_bytes());
+                }
+            });
+        }
+    });
+    b.from_cpu_packed(&out, 18, rb, shape.to_vec())
+        .map_err(|e| be(name, e))
+}
+
+/// Квантизация bf16-строк в int8 row-major + ОДИН скейл max/127 на строку
+/// (W8A8 per-row путь cuBLAS INT8 tensor cores).
+fn quantize_i8_row(
+    b: &dyn Backend,
+    v: &[bf16],
+    shape: &[usize],
+    name: &str,
+) -> Result<Tensor, String> {
+    let (rows, cols) = (shape[0], shape[1]);
+    let mut q = vec![0i8; rows * cols];
+    let mut sc = vec![0f32; rows];
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(32)
+        .min(rows.max(1));
+    let rows_per = rows.div_ceil(nthreads);
+    std::thread::scope(|scope| {
+        let qchunks: Vec<_> = q.chunks_mut(rows_per * cols).collect();
+        let schunks: Vec<_> = sc.chunks_mut(rows_per).collect();
+        for (ti, (qchunk, schunk)) in qchunks.into_iter().zip(schunks).enumerate() {
+            let r0 = ti * rows_per;
+            let nr = qchunk.len() / cols;
+            scope.spawn(move || {
+                for lr in 0..nr {
+                    let r = r0 + lr;
+                    let vrow = &v[r * cols..(r + 1) * cols];
+                    let qrow = &mut qchunk[lr * cols..(lr + 1) * cols];
+                    let mut mx = 0f32;
+                    for x in vrow {
+                        mx = mx.max(f32::from(*x).abs());
+                    }
+                    let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                    schunk[lr] = s;
+                    let inv = 1.0 / s;
+                    for j in 0..cols {
+                        qrow[j] = (f32::from(vrow[j]) * inv)
+                            .round()
+                            .clamp(-127.0, 127.0) as i8;
+                    }
+                }
+            });
+        }
+    });
+    b.from_cpu_i8_row(&q, &sc, shape.to_vec())
+        .map_err(|e| be(name, e))
+}
+
+/// Квантизация bf16-строк в int8 row-major: скейл max/127 на 32-блок,
+/// скейлы row-major [rows, cols/32]. Параллельно по строкам (32 ядра на
+/// хосте; 2.6B элементов иначе занимают десятки секунд загрузки).
+fn quantize_i8_rows(
+    b: &dyn Backend,
+    v: &[bf16],
+    shape: &[usize],
+    name: &str,
+) -> Result<Tensor, String> {
+    let (rows, cols) = (shape[0], shape[1]);
+    let nblk = cols / 32;
+    let mut q = vec![0i8; rows * cols];
+    let mut sc = vec![0f32; rows * nblk];
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(32)
+        .min(rows.max(1));
+    let rows_per = rows.div_ceil(nthreads);
+    std::thread::scope(|scope| {
+        let qchunks: Vec<_> = q.chunks_mut(rows_per * cols).collect();
+        let schunks: Vec<_> = sc.chunks_mut(rows_per * nblk).collect();
+        for (ti, (qchunk, schunk)) in qchunks.into_iter().zip(schunks).enumerate() {
+            let r0 = ti * rows_per;
+            let nr = qchunk.len() / cols;
+            scope.spawn(move || {
+                for lr in 0..nr {
+                    let r = r0 + lr;
+                    let vrow = &v[r * cols..(r + 1) * cols];
+                    let qrow = &mut qchunk[lr * cols..(lr + 1) * cols];
+                    let srow = &mut schunk[lr * nblk..(lr + 1) * nblk];
+                    for kb in 0..nblk {
+                        let blk = &vrow[kb * 32..(kb + 1) * 32];
+                        let mut mx = 0f32;
+                        for x in blk {
+                            mx = mx.max(f32::from(*x).abs());
+                        }
+                        let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                        srow[kb] = s;
+                        let qb = &mut qrow[kb * 32..(kb + 1) * 32];
+                        for j in 0..32 {
+                            let x = (f32::from(blk[j]) / s).round().clamp(-127.0, 127.0);
+                            qb[j] = x as i8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    b.from_cpu_i8_rows(&q, &sc, shape.to_vec())
+        .map_err(|e| be(name, e))
+}
+
+fn qmode_skips(shape: &[usize], name: &str) -> bool {
+    let qmode = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
+    (qmode.contains("nolm") && name.contains("lm_head"))
+        || (qmode.contains("nohc") && name.contains("hyper_connection"))
+        || (qmode.contains("noq") && name == "q_proj")
+        || (qmode.contains("nosep") && (name == "shared_gu" || name == "in_proj_ab"))
+        || shape.len() != 2
+        || shape[0] < 16
+        || !shape[1].is_multiple_of(32)
+}
+
+fn qmode_separate() -> bool {
+    std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| v.contains("separate"))
+}
+
+fn qmode_quant(qmode: &str) -> bool {
+    qmode.contains("int8") || qmode.contains("nvfp4") || qmode.contains("i8row")
+}
+
+fn quantize_dense(
+    b: &dyn Backend,
+    v: &[bf16],
+    shape: &[usize],
+    name: &str,
+) -> Result<Tensor, String> {
+    let qmode = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
+    if qmode.contains("nvfp4") {
+        quantize_nvfp4_rows(b, v, shape, name)
+    } else if qmode.contains("i8row") {
+        quantize_i8_row(b, v, shape, name)
+    } else {
+        quantize_i8_rows(b, v, shape, name)
+    }
+}
+
+/// bf16 GEMM-вес для `gemm_nt`. При `QWEN4_QUANT_DENSE` c `int8`/`nvfp4`
+/// плотные веса (кроме `nolm`/`nohc`/`noq` и совсем узких строк)
+/// квантизуются.
 fn load_gemm_bf16(
     b: &dyn Backend,
     n: &Ninfer,
@@ -107,36 +408,19 @@ fn load_gemm_bf16(
         return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
     }
     let v = to_bf16(&fmt, &bytes, name)?;
-    // Экспериментальная квантизация плотных bf16-весов в int8 (per-32-block
-    // симметрично, kb-major под существующий int8-путь CUDA): рычаг перфа
-    // AR/верификации против падения точности — включается только env.
     let qmode = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
-    if qmode.contains("int8")
-        && !(qmode.contains("nolm") && name.contains("lm_head"))
-        && !(qmode.contains("nohc") && name.contains("hyper_connection"))
+    // lmrow: lm_head отдельно — int8 per-row (cuBLAS INT8 tensor cores;
+    // draft-окно считает lm_head на 8 строках и NVFP4-GEMV там
+    // instruction-bound ~4.4 мс против ~2.3 мс у cuBLAS).
+    if qmode.contains("lmrow")
+        && name.contains("lm_head")
         && shape.len() == 2
         && shape[1].is_multiple_of(32)
     {
-        let (rows, cols) = (shape[0], shape[1]);
-        let nblk = cols / 32;
-        let mut q = vec![0i8; rows * cols];
-        let mut sc = vec![0f32; nblk * rows];
-        for r in 0..rows {
-            for kb in 0..nblk {
-                let base = r * cols + kb * 32;
-                let mut mx = 0f32;
-                for j in 0..32 {
-                    mx = mx.max(f32::from(v[base + j]).abs());
-                }
-                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
-                sc[kb * rows + r] = s;
-                for j in 0..32 {
-                    let x = (f32::from(v[base + j]) / s).round().clamp(-127.0, 127.0);
-                    q[(kb * rows + r) * 32 + j] = x as i8;
-                }
-            }
-        }
-        return b.from_cpu_i8(&q, &sc, shape).map_err(|e| be(name, e));
+        return quantize_i8_row(b, &v, &shape, name);
+    }
+    if qmode_quant(&qmode) && !qmode_skips(&shape, name) {
+        return quantize_dense(b, &v, &shape, name);
     }
     b.from_cpu_bf16_rows(&v, shape)
         .map_err(|e| be(name, e))
@@ -413,7 +697,8 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             &format!("{moe_base}.shared_expert_gate.weight"),
             vec![1, h],
         )?;
-        let shared_gu = if std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| v.contains("int8")) {
+        let qany = std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| qmode_quant(&v));
+        let shared_gu = if qany && qmode_separate() {
             None
         } else {
             let (_, fg, bg) = dense_bytes(n, &format!("{moe_base}.shared_expert.gate_proj.weight"))?;
@@ -427,10 +712,15 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             let mut all = Vec::with_capacity(2 * want);
             all.extend_from_slice(&vg);
             all.extend_from_slice(&vu);
-            Some(
-                b.from_cpu_bf16_rows(&all, vec![2 * si, h])
-                    .map_err(|e| be("shared_gu", e))?,
-            )
+            let shape = vec![2 * si, h];
+            if qany && !qmode_skips(&shape, "shared_gu") {
+                Some(quantize_dense(b, &all, &shape, "shared_gu")?)
+            } else {
+                Some(
+                    b.from_cpu_bf16_rows(&all, shape)
+                        .map_err(|e| be("shared_gu", e))?,
+                )
+            }
         };
         let (eg, egg) = load_bank(
             b,
@@ -501,9 +791,16 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                     qr[dg..dg + h].copy_from_slice(&qraw[sg..sg + h]);
                 }
             }
-            let q_proj = b
-                .from_cpu_bf16_rows(&qr, vec![nh * 2 * hd, h])
-                .map_err(|e| be("q_proj", e))?;
+            let q_shape = vec![nh * 2 * hd, h];
+            let qmode_p = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
+            let q_proj = if qmode_quant(&qmode_p)
+                && !qmode_skips(&q_shape, "q_proj")
+            {
+                quantize_dense(b, &qr, &q_shape, "q_proj")?
+            } else {
+                b.from_cpu_bf16_rows(&qr, q_shape)
+                    .map_err(|e| be("q_proj", e))?
+            };
             let k_proj = load_gemm_bf16(
                 b,
                 n,
@@ -583,9 +880,9 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             let z = load_gemm_bf16(b, n, &format!("{g}in_proj_z.weight"), vec![vh * vd, h])?;
             let bproj = load_gemm_bf16(b, n, &format!("{g}in_proj_b.weight"), vec![vh, h])?;
             let aproj = load_gemm_bf16(b, n, &format!("{g}in_proj_a.weight"), vec![vh, h])?;
-            // Совмещённая [a; b] для гейтов одним GEMM (не при int8-эксперименте —
-            // там нужен общий int8-путь проекций).
-            let ab = if std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| v.contains("int8")) {
+            // Совмещённая [a; b] для гейтов одним GEMM (в т.ч. int8-строки).
+            let qany_ab = std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| qmode_quant(&v));
+            let ab = if qany_ab && qmode_separate() {
                 None
             } else {
                 let (_, fa, ba) = dense_bytes(n, &format!("{g}in_proj_a.weight"))?;
@@ -598,10 +895,15 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                 let mut all = Vec::with_capacity(2 * vh * h);
                 all.extend_from_slice(&va);
                 all.extend_from_slice(&vb);
-                Some(
-                    b.from_cpu_bf16_rows(&all, vec![2 * vh, h])
-                        .map_err(|e| be("in_proj_ab", e))?,
-                )
+                let shape = vec![2 * vh, h];
+                if qany_ab && !qmode_skips(&shape, "in_proj_ab") {
+                    Some(quantize_dense(b, &all, &shape, "in_proj_ab")?)
+                } else {
+                    Some(
+                        b.from_cpu_bf16_rows(&all, shape)
+                            .map_err(|e| be("in_proj_ab", e))?,
+                    )
+                }
             };
             let conv = load_f32_reshaped(
                 b,

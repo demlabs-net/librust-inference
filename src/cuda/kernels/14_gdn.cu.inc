@@ -578,7 +578,8 @@ extern "C" __global__ void gdn_qwen4_delta_packed_f32(
     const float* __restrict__ qkv,
     const float* __restrict__ g,
     const float* __restrict__ beta,
-    float* __restrict__ state,
+    const float* __restrict__ state,
+    float* __restrict__ out_state,
     float* __restrict__ out,
     int t, int hk, int hv, int s,
     int q_off, int k_off, int v_off, int in_stride)
@@ -596,7 +597,7 @@ extern "C" __global__ void gdn_qwen4_delta_packed_f32(
     const int rep = hv / hk;
     const int hq = h / rep;
     const float qscale = rsqrtf((float)s);
-    float* st_g = state + (size_t)h * (size_t)s * (size_t)s + (size_t)j0 * (size_t)s;
+    const float* st_g = state + (size_t)h * (size_t)s * (size_t)s + (size_t)j0 * (size_t)s;
     for (int i = tid; i < ROWS * s; i += blockDim.x) sS[i] = st_g[i];
     const int lane_in_row = tid & 7;
     const int rlocal = tid >> 3;
@@ -636,7 +637,8 @@ extern "C" __global__ void gdn_qwen4_delta_packed_f32(
         if (lane_in_row == 0) out[((size_t)tt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)j] = o;
         __syncthreads();
     }
-    for (int i = tid; i < ROWS * s; i += blockDim.x) st_g[i] = sS[i];
+    float* ost_g = out_state + (size_t)h * (size_t)s * (size_t)s + (size_t)j0 * (size_t)s;
+    for (int i = tid; i < ROWS * s; i += blockDim.x) ost_g[i] = sS[i];
 }
 
 // Гейты GDN по построчной раскладке [t, 2·Hv] ([a | b] в строке).

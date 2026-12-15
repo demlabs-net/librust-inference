@@ -536,6 +536,23 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(unsigned int b) {
     return (b & 0x80u) ? -v : v;
 }
 
+// 16 E2M1-нибблов (8 байт, мл. ниббл — чётный вес) → 16 f32 × scale через
+// аппаратную конверсию fp4x2→half2 (cvt.rn.f16x2.e2m1x2 на Blackwell):
+// дешевле софтового e2m1_to_f32 на каждый ниббл в instruction-bound GEMV.
+__device__ __forceinline__ void e2m1x16_to_f32_scaled(
+    unsigned long long w8, float sc, float wf[16])
+{
+    const unsigned char* by = reinterpret_cast<const unsigned char*>(&w8);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const __half2 h2 =
+            __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)by[i], __NV_E2M1);
+        const float2 f = __half22float2(h2);
+        wf[2 * i] = f.x * sc;
+        wf[2 * i + 1] = f.y * sc;
+    }
+}
+
 // Декод-GEMV: y[row] = gs · Σ_i e2m1(w) · e4m3(s) · x[i].
 // ОДИН ВАРП НА СТРОКУ: лейн берёт блоки 16 весов с шагом 32 (соседние лейны
 // читают соседние 8-байтные блоки — варп-загрузка 256 Б подряд), в конце —

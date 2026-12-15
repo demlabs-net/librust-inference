@@ -732,11 +732,13 @@ impl DevSession {
                 qsa_snaps.push(None);
             }
             if let Some(g) = self.gdn[i].as_ref() {
-                let conv = b.empty(g.conv.shape().to_vec())?;
-                b.copy_range(&g.conv, 0, &conv, 0, g.conv.numel())?;
-                let ssm = b.empty(g.ssm.shape().to_vec())?;
-                b.copy_range(&g.ssm, 0, &ssm, 0, g.ssm.numel())?;
-                gdn_snaps.push(Some(GdnSnap { conv, ssm }));
+                // GDN-состояния в forward не мутируются (conv/ssm пишутся
+                // в новые буферы) — снимок это дешёвые клоны Tensor-хендлов,
+                // без копирования ~60 МБ ssm на каждом окне спека.
+                gdn_snaps.push(Some(GdnSnap {
+                    conv: g.conv.clone(),
+                    ssm: g.ssm.clone(),
+                }));
             } else {
                 gdn_snaps.push(None);
             }
@@ -836,12 +838,14 @@ impl DevSession {
                         .as_ref()
                         .unwrap()
                         .view_restricted(vec![accepted_len, hv]);
+                    let new_ssm = b.empty(vec![hv, g.v_dim, g.k_dim])?;
                     let (_, new_conv) = b
                         .gdn_qwen4_tail(
                             &proj_pref,
                             &g.conv,
                             &gdn_snap.conv,
                             &gdn_snap.ssm,
+                            &new_ssm,
                             &gv,
                             &bv,
                             accepted_len,
@@ -858,7 +862,7 @@ impl DevSession {
                             )
                         })?;
                     st.conv = new_conv;
-                    st.ssm = gdn_snap.ssm;
+                    st.ssm = new_ssm;
                 } else {
                     let g = model.layers[i]
                         .gdn

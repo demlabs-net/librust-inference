@@ -68,6 +68,44 @@ macro_rules! cuda_backend_qwen4_fused {
             out: &Tensor,
             scale: f32,
         ) -> Result<bool, BackendError> {
+            if let Some(p) = w.as_cuda_generic_packed() {
+                if !is_cuda_f32(a) || !is_cuda_f32(out) || a.shape().len() != 2 {
+                    return Ok(false);
+                }
+                let (m, k) = (a.shape()[0], a.shape()[1]);
+                let n = w.shape()[0];
+                if m == 0 || m > 8 || out.numel() != m * n
+                    || !CudaBackend::is_nvfp4_dense_packed(p, k)
+                {
+                    return Ok(false);
+                }
+                self.gemm_nt_nvfp4_dense(a, p, out, m, k, n, Some(scale))?;
+                return Ok(true);
+            }
+            if let TensorInner::CudaI8Row { data, scale: wscale } = &w.inner {
+                if !is_cuda_f32(a) || !is_cuda_f32(out) || a.shape().len() != 2 {
+                    return Ok(false);
+                }
+                let (m, k) = (a.shape()[0], a.shape()[1]);
+                let n = w.shape()[0];
+                if m == 0 || m > 8 || out.numel() != m * n {
+                    return Ok(false);
+                }
+                self.gemm_nt_i8row(a, data, wscale, out, m, k, n, Some(scale))?;
+                return Ok(true);
+            }
+            if let TensorInner::CudaI8Rows { data, scale: wscale, nblk } = &w.inner {
+                if !is_cuda_f32(a) || !is_cuda_f32(out) || a.shape().len() != 2 {
+                    return Ok(false);
+                }
+                let (m, k) = (a.shape()[0], a.shape()[1]);
+                let n = w.shape()[0];
+                if m == 0 || m > 8 || k % 32 != 0 || out.numel() != m * n {
+                    return Ok(false);
+                }
+                self.gemm_nt_i8rows(a, data, wscale, *nblk, out, m, k, n, Some(scale))?;
+                return Ok(true);
+            }
             let TensorInner::CudaBF16Rows(wb) = &w.inner else {
                 return Ok(false);
             };
@@ -473,6 +511,7 @@ macro_rules! cuda_backend_qwen4_fused {
             conv_w: &Tensor,
             conv_state: &Tensor,
             ssm_state: &Tensor,
+            ssm_out: &Tensor,
             g: &Tensor,
             beta: &Tensor,
             t: usize,
@@ -487,6 +526,7 @@ macro_rules! cuda_backend_qwen4_fused {
                 || !is_cuda_f32(conv_w)
                 || !is_cuda_f32(conv_state)
                 || !is_cuda_f32(ssm_state)
+                || !is_cuda_f32(ssm_out)
                 || !is_cuda_f32(g)
                 || !is_cuda_f32(beta)
             {
@@ -557,6 +597,7 @@ macro_rules! cuda_backend_qwen4_fused {
             lb.arg(g.as_cuda());
             lb.arg(beta.as_cuda());
             lb.arg(ssm_state.as_cuda());
+            lb.arg(ssm_out.as_cuda());
             lb.arg(out.as_cuda());
             lb.arg(&t32);
             lb.arg(&hk32);
@@ -663,18 +704,28 @@ macro_rules! cuda_backend_qwen4_fused {
             if x.numel() < need_x && div == 1 {
                 return Ok(false);
             }
+            // Узкий k (down k=512 → nb=32) даёт всего 1 чанк на lane и
+            // 4× больше блоков: варп обрабатывает rpw строк подряд, чтобы
+            // не тонуть в планировщике блоков.
+            let nb = k >> 4;
+            let rpw = if nb < 128 {
+                (128 / nb.max(1)).clamp(1, 4)
+            } else {
+                1
+            };
             let f = self.function("moe_experts_mv_nvfp4_grouped_small_f32")?;
             let cfg = LaunchConfig {
-                grid_dim: (rows.div_ceil(8) as u32, total as u32, 1),
+                grid_dim: (rows.div_ceil(8 * rpw) as u32, total as u32, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let (r32, k32, rb32, d32, ma32) = (
+            let (r32, k32, rb32, d32, ma32, rpw32) = (
                 rows as i32,
                 k as i32,
                 p.row_bytes as i32,
                 div as i32,
                 total as i32,
+                rpw as i32,
             );
             let mut la = self.launcher(&f);
             la.arg(x.as_cuda());
@@ -690,6 +741,7 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&rb32);
             la.arg(&d32);
             la.arg(&ma32);
+            la.arg(&rpw32);
             unsafe { la.launch(cfg) }.map_err(map_err)?;
             Ok(true)
         }

@@ -678,15 +678,19 @@ impl DevModel {
         };
         let nk = w.k_heads * w.k_dim;
         let nv = w.v_heads * w.v_dim;
-        // Fused хвост (CUDA): conv+silu+state → l2norm q/k → delta packed
-        // с обновлением ssm на месте (3 кернела вместо ~8 и без слайсов).
-        let mut fused: Option<(Tensor, Tensor)> = None;
+        // Fused хвост (CUDA): conv+silu+state → l2norm q/k → delta packed.
+        // ssm пишется в НОВЫЙ буфер (ssm_out), старый не мутируется — снимок
+        // для отката спека тогда zero-copy (clone Tensor-хендла), без
+        // копирования 60 МБ состояний на каждом окне.
+        let mut fused: Option<(Tensor, Tensor, Tensor)> = None;
         if let Some(s) = st.as_deref() {
+            let ns = b.empty(vec![w.v_heads, w.v_dim, w.k_dim])?;
             if let Some((o, nc)) = b.gdn_qwen4_tail(
                 &proj,
                 &w.conv,
                 &s.conv,
                 &s.ssm,
+                &ns,
                 &g,
                 &beta,
                 t,
@@ -697,16 +701,18 @@ impl DevModel {
                 w.v_heads,
                 1e-6,
             )? {
-                fused = Some((o, nc));
+                fused = Some((o, nc, ns));
             }
         } else {
             let zc = b.zeros_clean(vec![conv_dim, w.conv_k - 1])?;
             let zs = b.zeros_clean(vec![w.v_heads, w.v_dim, w.k_dim])?;
+            let ns = b.empty(vec![w.v_heads, w.v_dim, w.k_dim])?;
             if let Some((o, nc)) = b.gdn_qwen4_tail(
                 &proj,
                 &w.conv,
                 &zc,
                 &zs,
+                &ns,
                 &g,
                 &beta,
                 t,
@@ -717,12 +723,13 @@ impl DevModel {
                 w.v_heads,
                 1e-6,
             )? {
-                fused = Some((o, nc));
+                fused = Some((o, nc, ns));
             }
         }
-        let out3 = if let Some((o, nc)) = fused {
+        let out3 = if let Some((o, nc, ns)) = fused {
             if let Some(s) = st.as_deref_mut() {
                 s.conv = nc;
+                s.ssm = ns;
                 s.last_q = None;
                 s.last_k = None;
                 s.last_v = None;

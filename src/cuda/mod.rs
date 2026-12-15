@@ -178,12 +178,33 @@ fn push_capped<T>(
     sl: cudarc::driver::CudaSlice<T>,
     elem_bytes: usize,
 ) {
-    const MAX_POOL_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_PER_BUCKET: usize = 8;
+    // Prefill-активации (2048×8192 bf16 = 33 МиБ) раньше не возвращались в
+    // пул из-за капа 8 МиБ: каждый cast_bf16 делал cudaMalloc/free (синхр.)
+    // на каждый GEMM слоя → префилл 2К токенов тормозил на секунды.
+    const SMALL_BYTES: usize = 2 * 1024 * 1024;
+    const HUGE_BYTES: usize = 512 * 1024 * 1024;
+    const BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    let bytes = sl.len() * elem_bytes;
+    if bytes > HUGE_BYTES {
+        return;
+    }
+    let cap = if bytes <= SMALL_BYTES { 16 } else if bytes <= 64 * 1024 * 1024 { 4 } else { 2 };
     let mut pool = lock_poison_resilient(pool);
-    let bucket = pool.entry(sl.len()).or_default();
-    if bucket.len() < MAX_PER_BUCKET && sl.len() * elem_bytes <= MAX_POOL_BYTES {
-        bucket.push(sl);
+    let cur_len = pool.get(&sl.len()).map(|v| v.len()).unwrap_or(0);
+    let keep = if cur_len >= cap {
+        false
+    } else if bytes <= 8 * 1024 * 1024 {
+        true
+    } else {
+        let total: usize = pool
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|x| x.len() * elem_bytes)
+            .sum();
+        total + bytes <= BUDGET_BYTES
+    };
+    if keep {
+        pool.entry(sl.len()).or_default().push(sl);
     }
 }
 
@@ -215,6 +236,10 @@ pub struct CudaBackend {
     /// tensor cores): 178 МБ на матрицу 5120×17408, поэтому он живёт одним
     /// буфером «не меньше нужного», а не в пуле мелких (тот режет 8 МБ).
     bf16_scratch: Mutex<Option<cudarc::driver::CudaSlice<half::bf16>>>,
+    /// Скретчи W8A8 int8 (per-row): активация, её скейлы и int32-выход cuBLAS.
+    i8row_act: Mutex<Option<cudarc::driver::CudaSlice<i8>>>,
+    i8row_ascale: Mutex<Option<cudarc::driver::CudaSlice<f32>>>,
+    i8row_out: Mutex<Option<cudarc::driver::CudaSlice<i32>>>,
     /// Скретчи префилл-внимания на cuBLAS: score/выход головы (f32) и
     /// Q/вероятности (f16). Растут по требованию, один буфер на каждый тип.
     attn_f32: Mutex<Option<cudarc::driver::CudaSlice<f32>>>,
@@ -255,6 +280,9 @@ impl CudaBackend {
             pool_f16: Arc::new(Mutex::new(HashMap::new())),
             pool_bf16: Arc::new(Mutex::new(HashMap::new())),
             bf16_scratch: Mutex::new(None),
+            i8row_act: Mutex::new(None),
+            i8row_ascale: Mutex::new(None),
+            i8row_out: Mutex::new(None),
             attn_f32: Mutex::new(None),
             attn_f16: Mutex::new(None),
             activation: std::sync::atomic::AtomicU8::new(0),
@@ -374,6 +402,12 @@ mod gemm_internals;
 mod inkling;
 #[macro_use]
 mod moe_nvfp4;
+#[macro_use]
+mod i8row;
+#[macro_use]
+mod nvfp4_rows;
+#[macro_use]
+mod q8rows;
 #[macro_use]
 mod qwen4_fused;
 use qwen4_fused::is_cuda_f32;

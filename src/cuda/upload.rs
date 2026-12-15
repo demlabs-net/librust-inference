@@ -499,6 +499,66 @@ macro_rules! cuda_backend_upload {
         Ok(Tensor::from_cuda_i8(s, sc, shape))
     }
 
+    fn from_cpu_i8_row(
+        &self,
+        data: &[i8],
+        scale: &[f32],
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        if shape.len() != 2 {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_row: нужна 2-D форма, дано {shape:?}"
+            )));
+        }
+        let (rows, per) = (shape[0], shape[1]);
+        if rows == 0 || per == 0 || data.len() != rows * per || scale.len() != rows {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_row: data {} scale {} для shape {shape:?}",
+                data.len(),
+                scale.len()
+            )));
+        }
+        let n = rows * per;
+        let mut s = unsafe { self.stream.alloc::<i8>(n) }.map_err(map_err)?;
+        self.stream.memcpy_htod(data, &mut s).map_err(map_err)?;
+        let mut sc = unsafe { self.stream.alloc::<f32>(rows) }.map_err(map_err)?;
+        self.stream.memcpy_htod(scale, &mut sc).map_err(map_err)?;
+        Ok(Tensor::from_cuda_i8_row(s, sc, shape))
+    }
+
+    fn from_cpu_i8_rows(
+        &self,
+        data: &[i8],
+        scale: &[f32],
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        if shape.len() != 2 {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_rows: нужна 2-D форма, дано {shape:?}"
+            )));
+        }
+        let (rows, per) = (shape[0], shape[1]);
+        if rows == 0 || per == 0 || !per.is_multiple_of(32) {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_rows: k={per} не кратно 32 (shape {shape:?})"
+            )));
+        }
+        let nblk = per / 32;
+        let n = rows * per;
+        if data.len() != n || scale.len() != rows * nblk {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_rows: data {} scale {} для shape {shape:?}",
+                data.len(),
+                scale.len()
+            )));
+        }
+        let mut s = unsafe { self.stream.alloc::<i8>(n) }.map_err(map_err)?;
+        self.stream.memcpy_htod(data, &mut s).map_err(map_err)?;
+        let mut sc = unsafe { self.stream.alloc::<f32>(scale.len()) }.map_err(map_err)?;
+        self.stream.memcpy_htod(scale, &mut sc).map_err(map_err)?;
+        Ok(Tensor::from_cuda_i8_rows(s, sc, nblk, shape))
+    }
+
     fn from_cpu_q6k(&self, data: &[u8], shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let per: usize = shape[1..].iter().product();
         if !per.is_multiple_of(256) {
@@ -676,6 +736,37 @@ macro_rules! cuda_backend_upload {
             crate::backend::TensorInner::CudaBF16Rows(b) => {
                 let raw: Vec<half::bf16> = self.stream.clone_dtoh(b).map_err(map_err)?;
                 Ok(raw.into_iter().map(f32::from).collect())
+            }
+            crate::backend::TensorInner::CudaI8Row { data, scale } => {
+                let raw: Vec<i8> = self.stream.clone_dtoh(data).map_err(map_err)?;
+                let sc: Vec<f32> = self.stream.clone_dtoh(scale).map_err(map_err)?;
+                let rows = t.shape()[0];
+                let per = t.shape()[1..].iter().product::<usize>();
+                let mut out = vec![0f32; rows * per];
+                for r in 0..rows {
+                    let s = sc[r];
+                    for j in 0..per {
+                        out[r * per + j] = raw[r * per + j] as f32 * s;
+                    }
+                }
+                Ok(out)
+            }
+            crate::backend::TensorInner::CudaI8Rows { data, scale, nblk } => {
+                let raw: Vec<i8> = self.stream.clone_dtoh(data).map_err(map_err)?;
+                let sc: Vec<f32> = self.stream.clone_dtoh(scale).map_err(map_err)?;
+                let rows = t.shape()[0];
+                let per = t.shape()[1..].iter().product::<usize>();
+                let mut out = vec![0f32; rows * per];
+                for r in 0..rows {
+                    for b in 0..*nblk {
+                        let s = sc[r * *nblk + b];
+                        for j in 0..32 {
+                            out[r * per + b * 32 + j] =
+                                raw[r * per + b * 32 + j] as f32 * s;
+                        }
+                    }
+                }
+                Ok(out)
             }
             crate::backend::TensorInner::CudaI8 { data, scale } => {
                 let raw: Vec<i8> = self.stream.clone_dtoh(data).map_err(map_err)?;

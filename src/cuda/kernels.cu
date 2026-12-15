@@ -1,4 +1,5 @@
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
 // CUDA kernels for the rust-inference CudaBackend (Phase 3).
 //
 // Compiled to PTX at build time (build.rs, nvcc -arch=compute_86) — one PTX
@@ -38,3 +39,6 @@
 #include "kernels/21_moe_grouped.cu.inc"
 #include "kernels/22_argmax.cu.inc"
 #include "kernels/23_topk.cu.inc"
+#include "kernels/24_q8rows.cu.inc"
+#include "kernels/25_nvfp4_rows.cu.inc"
+#include "kernels/26_i8row.cu.inc"

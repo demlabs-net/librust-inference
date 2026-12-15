@@ -380,7 +380,9 @@ macro_rules! cuda_backend_vecops {
             )));
         }
         let f = self.function("rmsnorm_grouped_f32")?;
-        let block = 64usize.min(group.next_power_of_two().max(32));
+        // Группы 2048 (HC norm) на блоке 64 давали лишь 20 блоков×2 варпа
+        // и ~14 мкс/вызов; до 256 потоков на группу — заметно меньше.
+        let block = group.next_power_of_two().clamp(64, 256);
         let cfg = LaunchConfig {
             grid_dim: (rows as u32, (width / group) as u32, 1),
             block_dim: (block as u32, 1, 1),
@@ -514,7 +516,7 @@ macro_rules! cuda_backend_vecops {
         let f = self.function("topk_rows_f32")?;
         let cfg = LaunchConfig {
             grid_dim: (rows as u32, 1, 1),
-            block_dim: (256, 1, 1),
+            block_dim: (1024, 1, 1),
             shared_mem_bytes: 0,
         };
         let (r32, v32, k32) = (rows as i32, v as i32, k as i32);
@@ -583,10 +585,80 @@ macro_rules! cuda_backend_vecops {
                 "argmax_rows: rows={t} > 65535 (grid.x)"
             )));
         }
-        let tmp = self
-            .stream
-            .alloc_zeros::<f32>(2 * t)
-            .map_err(map_err)?;
+        // Малый T + большой словарь (verify спека): один блок на строку
+        // оставляет GPU почти пустым. Режем vocab на чанки (несколько
+        // блоков на строку), партиалы сводим вторым ядром; lse — вторым
+        // проходом по чанкам.
+        const CHUNK_ELEMS: usize = 8192;
+        let use_chunked = t < 64 && v > CHUNK_ELEMS;
+        if use_chunked {
+            let chunks = v.div_ceil(CHUNK_ELEMS);
+            let chunk = CHUNK_ELEMS;
+            let part_len = t * chunks * 2;
+            let lse_len = t * chunks;
+            let part = self.take_pooled(part_len)?;
+            let lse_part = self.take_pooled(lse_len)?;
+            let tmp = self.take_pooled(2 * t)?;
+            let fpart = self.function("argmax_rows_part_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (chunks as u32, t as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (v32, c32, ch32) = (v as i32, chunks as i32, chunk as i32);
+            let mut la = self.launcher(&fpart);
+            la.arg(logits.as_cuda());
+            la.arg(&part);
+            la.arg(&v32);
+            la.arg(&c32);
+            la.arg(&ch32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
+
+            let freduce = self.function("argmax_rows_reduce_f32")?;
+            let cfg_r = LaunchConfig {
+                grid_dim: (t as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let t32 = t as i32;
+            let mut lb = self.launcher(&freduce);
+            lb.arg(&part);
+            lb.arg(&tmp);
+            lb.arg(&t32);
+            lb.arg(&c32);
+            unsafe { lb.launch(cfg_r) }.map_err(map_err)?;
+
+            let flse = self.function("lse_rows_part_f32")?;
+            let mut lc = self.launcher(&flse);
+            lc.arg(logits.as_cuda());
+            lc.arg(&tmp);
+            lc.arg(&lse_part);
+            lc.arg(&v32);
+            lc.arg(&c32);
+            lc.arg(&ch32);
+            unsafe { lc.launch(cfg) }.map_err(map_err)?;
+
+            let flser = self.function("lse_rows_reduce_f32")?;
+            let mut ld = self.launcher(&flser);
+            ld.arg(&lse_part);
+            ld.arg(&tmp);
+            ld.arg(&t32);
+            ld.arg(&c32);
+            unsafe { ld.launch(cfg_r) }.map_err(map_err)?;
+
+            let got = self.stream.clone_dtoh(&tmp).map_err(map_err)?;
+            push_capped(&self.pool, part, std::mem::size_of::<f32>());
+            push_capped(&self.pool, lse_part, std::mem::size_of::<f32>());
+            push_capped(&self.pool, tmp, std::mem::size_of::<f32>());
+            let mut ids = Vec::with_capacity(t);
+            let mut lse = Vec::with_capacity(t);
+            for r in 0..t {
+                ids.push(got[2 * r].round() as u32);
+                lse.push(got[2 * r + 1]);
+            }
+            return Ok((ids, lse));
+        }
+        let tmp = self.take_pooled(2 * t)?;
         let f = self.function("argmax_rows_f32")?;
         let cfg = LaunchConfig {
             grid_dim: (t as u32, 1, 1),
@@ -601,6 +673,7 @@ macro_rules! cuda_backend_vecops {
         la.arg(&v32);
         unsafe { la.launch(cfg) }.map_err(map_err)?;
         let got = self.stream.clone_dtoh(&tmp).map_err(map_err)?;
+        push_capped(&self.pool, tmp, std::mem::size_of::<f32>());
         let mut ids = Vec::with_capacity(t);
         let mut lse = Vec::with_capacity(t);
         for r in 0..t {

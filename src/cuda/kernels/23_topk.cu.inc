@@ -31,14 +31,14 @@ extern "C" __global__ void topk_rows_f32(
         return;
     }
     __shared__ unsigned hist[256];
-    __shared__ int sh_gt[256];
-    __shared__ int sh_eq[256];
+    __shared__ int sh_gt[1024];
+    __shared__ int sh_eq[1024];
     __shared__ unsigned sh_pref;
     __shared__ int sh_tot_gt;
     int rem = k;
     unsigned prefix = 0u;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0u;
+        if (tid < 256) hist[tid] = 0u;
         __syncthreads();
         const unsigned hi_mask = (shift == 24) ? 0u : (~0u << (shift + 8));
         const unsigned want = (shift == 24) ? 0u : (prefix & hi_mask);
@@ -84,7 +84,7 @@ extern "C" __global__ void topk_rows_f32(
     __syncthreads();
     if (tid == 0) {
         int a = 0, e = 0;
-        for (int i = 0; i < 256; ++i) {
+        for (int i = 0; i < (int)blockDim.x; ++i) {
             int g = sh_gt[i];
             int q = sh_eq[i];
             sh_gt[i] = a;

@@ -316,7 +316,7 @@ extern "C" __global__ void moe_experts_mv_nvfp4_grouped_small_f32(
     const float* __restrict__ active_cnt,
     const float* __restrict__ slots,
     float* __restrict__ y,
-    int rows, int k, int row_bytes, int div, int max_active)
+    int rows, int k, int row_bytes, int div, int max_active, int rpw)
 {
     __shared__ int sslot[8];
     __shared__ int stok[8];
@@ -336,63 +336,60 @@ extern "C" __global__ void moe_experts_mv_nvfp4_grouped_small_f32(
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int warps = blockDim.x >> 5;
-    const int row = (int)blockIdx.x * warps + warp;
-    if (row >= rows) return;
     const unsigned long long expert_bytes = (unsigned long long)rows * (unsigned long long)row_bytes;
-    const unsigned char* base =
-        w + (unsigned long long)e * expert_bytes + (unsigned long long)row * (unsigned long long)row_bytes;
-    const unsigned char* sp = base + (size_t)(k >> 1);
     const float g = gs[e];
     const int nb = k >> 4;
-    float acc[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-    for (int b = lane; b < nb; b += 32) {
-        const unsigned long long w8 =
-            *reinterpret_cast<const unsigned long long*>(base + (size_t)b * 8);
-        const float sc = fp8_e4m3_to_f32((unsigned int)sp[b]) * g;
-        float wf[16];
-        const unsigned int lo = (unsigned int)w8;
-        const unsigned int hi = (unsigned int)(w8 >> 32);
+    const int row_base = ((int)blockIdx.x * warps + warp) * rpw;
+    for (int rr = 0; rr < rpw; ++rr) {
+        const int row = row_base + rr;
+        if (row >= rows) break;
+        const unsigned char* base =
+            w + (unsigned long long)e * expert_bytes + (unsigned long long)row * (unsigned long long)row_bytes;
+        const unsigned char* sp = base + (size_t)(k >> 1);
+        float acc[8];
         #pragma unroll
-        for (int q = 0; q < 8; ++q) {
-            wf[q] = e2m1_to_f32((lo >> (4 * q)) & 0xFu) * sc;
-            wf[8 + q] = e2m1_to_f32((hi >> (4 * q)) & 0xFu) * sc;
+        for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+        for (int b = lane; b < nb; b += 32) {
+            const unsigned long long w8 =
+                *reinterpret_cast<const unsigned long long*>(base + (size_t)b * 8);
+            const float sc = fp8_e4m3_to_f32((unsigned int)sp[b]) * g;
+            float wf[16];
+            e2m1x16_to_f32_scaled(w8, sc, wf);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (j < cap) {
+                    const int tok = stok[j];
+                    const float* xb = x + (size_t)tok * (size_t)k + (size_t)b * 16;
+                    const float4 x0 = *reinterpret_cast<const float4*>(xb);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xb + 4);
+                    const float4 x2 = *reinterpret_cast<const float4*>(xb + 8);
+                    const float4 x3 = *reinterpret_cast<const float4*>(xb + 12);
+                    const float* f0 = reinterpret_cast<const float*>(&x0);
+                    const float* f1 = reinterpret_cast<const float*>(&x1);
+                    const float* f2 = reinterpret_cast<const float*>(&x2);
+                    const float* f3 = reinterpret_cast<const float*>(&x3);
+                    float ssum = 0.0f;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        ssum += wf[q] * f0[q] + wf[4 + q] * f1[q] +
+                                wf[8 + q] * f2[q] + wf[12 + q] * f3[q];
+                    }
+                    acc[j] += ssum;
+                }
+            }
         }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             if (j < cap) {
-                const int tok = stok[j];
-                const float* xb = x + (size_t)tok * (size_t)k + (size_t)b * 16;
-                const float4 x0 = *reinterpret_cast<const float4*>(xb);
-                const float4 x1 = *reinterpret_cast<const float4*>(xb + 4);
-                const float4 x2 = *reinterpret_cast<const float4*>(xb + 8);
-                const float4 x3 = *reinterpret_cast<const float4*>(xb + 12);
-                const float* f0 = reinterpret_cast<const float*>(&x0);
-                const float* f1 = reinterpret_cast<const float*>(&x1);
-                const float* f2 = reinterpret_cast<const float*>(&x2);
-                const float* f3 = reinterpret_cast<const float*>(&x3);
-                float s = 0.0f;
+                float a0 = acc[j];
                 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    s += wf[q] * f0[q] + wf[4 + q] * f1[q] +
-                         wf[8 + q] * f2[q] + wf[12 + q] * f3[q];
+                for (int off = 16; off > 0; off >>= 1) {
+                    a0 += __shfl_down_sync(0xffffffffu, a0, off);
                 }
-                acc[j] += s;
-            }
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (j < cap) {
-            float a0 = acc[j];
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                a0 += __shfl_down_sync(0xffffffffu, a0, off);
-            }
-            if (lane == 0) {
-                const int slot = sslot[j];
-                y[(size_t)slot * (size_t)rows + (size_t)row] = a0;
+                if (lane == 0) {
+                    const int slot = sslot[j];
+                    y[(size_t)slot * (size_t)rows + (size_t)row] = a0;
+                }
             }
         }
     }

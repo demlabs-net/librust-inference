@@ -177,6 +177,12 @@ impl CausalLm for Qwen4Llm {
         let (logits_all, extract) =
             self.session
                 .forward_verify_logits(&self.model, backend, &ids, &taps)?;
+        // Под профилем синхронизируем, чтобы fwd мерил реальное GPU-время
+        // verify-форварда, а verify — argmax+D2H (без профиля sync делает
+        // argmax_rows ниже, и таймеры делят CPU-очередь и хвост GPU).
+        if prof {
+            backend.synchronize()?;
+        }
         let t_fwd = t1.elapsed().as_secs_f64();
         let v = self.cfg.vocab;
         let gpu_greedy =

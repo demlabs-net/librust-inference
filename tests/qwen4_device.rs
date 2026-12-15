@@ -1283,3 +1283,47 @@ fn argmax_rows_gpu_matches_host() {
     // tie: (1,5) и (1,30) равны — берём меньший индекс
     assert_eq!(ids[1], 5);
 }
+
+#[test]
+fn argmax_rows_large_vocab_chunked_matches_host() {
+    let Ok(gpu) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let rows = 4usize;
+    let vocab = 50_000usize;
+    let mut data: Vec<f32> = (0..rows * vocab)
+        .map(|i| ((i * 17 + 3) % 97) as f32 * 0.02 - 1.0)
+        .collect();
+    // Tie across chunks + NaN handling in another row.
+    data[vocab + 5] = 9.0;
+    data[vocab + 49_000] = 9.0;
+    data[2 * vocab + 49_999] = 11.0;
+    data[3 * vocab + 100] = f32::NAN;
+    let t = gpu.from_cpu_f32(&data, vec![rows, vocab]).unwrap();
+    let (ids, lse) = gpu.argmax_rows(&t, None).unwrap();
+    for r in 0..rows {
+        let row = &data[r * vocab..(r + 1) * vocab];
+        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+        for (i, &v) in row.iter().enumerate() {
+            if v.is_finite() && v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+        let sum: f32 = row
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|&v| (v - bv).exp())
+            .sum();
+        assert_eq!(ids[r] as usize, bi, "row {r}");
+        assert!(
+            (lse[r] - (bv + sum.ln())).abs() < 2e-3,
+            "lse row {r}: {} vs {}",
+            lse[r],
+            bv + sum.ln()
+        );
+    }
+    assert_eq!(ids[1], 5);
+    assert_eq!(ids[2] as usize, 49_999);
+}

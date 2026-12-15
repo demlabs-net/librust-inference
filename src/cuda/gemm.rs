@@ -51,6 +51,9 @@ macro_rules! cuda_backend_gemm {
         // Универсальный упакованный путь (3/4-битные форматы без
         // специализированного ядра): один поток на выходной элемент.
         if let Some(w) = b.as_cuda_generic_packed() {
+            if Self::is_nvfp4_dense_packed(w, k) {
+                return self.gemm_nt_nvfp4_dense(a, w, c, m, k, n, None);
+            }
             return self.gemm_rows_q(a, &w.data, w.fmt, w.row_bytes, c, m, k, n);
         }
         // IQ3_S / IQ4_NL как НЕ-экспертные веса (чистый IQ4_NL-файл, attn
@@ -192,6 +195,12 @@ macro_rules! cuda_backend_gemm {
         // Gemm forces fp16 output, so the half-weight paths never touch
         // cuBLAS. The A operand follows the activation axis (f32 default,
         // fp16/bf16 cast) — gemm_halfw_splitk_{f32,f16,bf16}_{f16,bf16}.
+        if let crate::backend::TensorInner::CudaI8Row { data, scale } = &b.inner {
+            return self.gemm_nt_i8row(a, data, scale, c, m, k, n, None);
+        }
+        if let crate::backend::TensorInner::CudaI8Rows { data, scale, nblk } = &b.inner {
+            return self.gemm_nt_i8rows(a, data, scale, *nblk, c, m, k, n, None);
+        }
         if let crate::backend::TensorInner::CudaBF16Rows(b16) = &b.inner {
             if m >= 1
                 && m <= 8

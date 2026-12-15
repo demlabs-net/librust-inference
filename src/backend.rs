@@ -56,6 +56,21 @@ pub(crate) enum TensorInner {
         data: cudarc::driver::CudaSlice<i8>,
         scale: cudarc::driver::CudaSlice<f32>,
     },
+    /// int8 weights row-major + per-32-block f32 scales row-major [rows, k/32]
+    /// (GEMM operands only): fast dense decode/verify GEMV path.
+    #[cfg(feature = "cuda")]
+    CudaI8Rows {
+        data: cudarc::driver::CudaSlice<i8>,
+        scale: cudarc::driver::CudaSlice<f32>,
+        nblk: usize,
+    },
+    /// int8 weights row-major + per-row f32 scale [rows] (W8A8 cuBLAS int8
+    /// tensor-core path; активация тоже per-row int8 в скретче).
+    #[cfg(feature = "cuda")]
+    CudaI8Row {
+        data: cudarc::driver::CudaSlice<i8>,
+        scale: cudarc::driver::CudaSlice<f32>,
+    },
     /// Q6_K packed weights (GEMM operands only): canonical llama.cpp layout,
     /// 210 bytes per 256-weight super-block (ql[128] + qh[64] + scales[16] +
     /// f16 d) — dequantized inline in the fused GEMM kernel.
@@ -212,6 +227,8 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
+            | TensorInner::CudaI8Rows { .. }
+            | TensorInner::CudaI8Row { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
@@ -240,6 +257,8 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
+            | TensorInner::CudaI8Rows { .. }
+            | TensorInner::CudaI8Row { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
@@ -390,6 +409,35 @@ impl Tensor {
     ) -> Self {
         Self {
             inner: TensorInner::CudaI8 { data, scale },
+            shape,
+            dtype: Dtype::I8,
+        }
+    }
+
+    /// int8 row-major weights + per-row scale [rows].
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_i8_row(
+        data: cudarc::driver::CudaSlice<i8>,
+        scale: cudarc::driver::CudaSlice<f32>,
+        shape: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: TensorInner::CudaI8Row { data, scale },
+            shape,
+            dtype: Dtype::I8,
+        }
+    }
+
+    /// int8 row-major weights + per-32-block row-major scales [rows, k/32].
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_i8_rows(
+        data: cudarc::driver::CudaSlice<i8>,
+        scale: cudarc::driver::CudaSlice<f32>,
+        nblk: usize,
+        shape: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: TensorInner::CudaI8Rows { data, scale, nblk },
             shape,
             dtype: Dtype::I8,
         }
@@ -560,6 +608,8 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
+            | TensorInner::CudaI8Rows { .. }
+            | TensorInner::CudaI8Row { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
@@ -637,6 +687,8 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaI8 { .. }
+            | TensorInner::CudaI8Rows { .. }
+            | TensorInner::CudaI8Row { .. }
             | TensorInner::CudaQ6K(_)
             | TensorInner::CudaQ5K(_)
             | TensorInner::CudaQ3K(_)
@@ -1136,6 +1188,67 @@ pub trait Backend: Send + Sync {
                 for j in 0..32 {
                     f32s[r * per + b * 32 + j] = data[(b * rows + r) * 32 + j] as f32 * s;
                 }
+            }
+        }
+        self.from_cpu_f32(&f32s, shape)
+    }
+
+    /// Плотные int8-веса row-major + скейлы на 32-блока row-major [rows, k/32].
+    /// Дефолт раскрывает в f32 и грузит обычным путём (тестовый/QEMU бэкенд).
+    fn from_cpu_i8_rows(
+        &self,
+        data: &[i8],
+        scale: &[f32],
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let rows = shape[0];
+        let per = shape[1..].iter().product::<usize>();
+        if rows == 0 || per == 0 || !per.is_multiple_of(32) {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_rows: shape {shape:?} не кратен 32 по последней оси"
+            )));
+        }
+        let nblk = per / 32;
+        if data.len() != rows * per || scale.len() != rows * nblk {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_rows: data {} scale {} для shape {shape:?}",
+                data.len(),
+                scale.len()
+            )));
+        }
+        let mut f32s = vec![0.0f32; rows * per];
+        for r in 0..rows {
+            for b in 0..nblk {
+                let s = scale[r * nblk + b];
+                for j in 0..32 {
+                    f32s[r * per + b * 32 + j] = data[r * per + b * 32 + j] as f32 * s;
+                }
+            }
+        }
+        self.from_cpu_f32(&f32s, shape)
+    }
+
+    /// Плотные int8-веса row-major + один f32-скейл на строку [rows].
+    fn from_cpu_i8_row(
+        &self,
+        data: &[i8],
+        scale: &[f32],
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let rows = shape[0];
+        let per = shape[1..].iter().product::<usize>();
+        if rows == 0 || per == 0 || data.len() != rows * per || scale.len() != rows {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_i8_row: data {} scale {} для shape {shape:?}",
+                data.len(),
+                scale.len()
+            )));
+        }
+        let mut f32s = vec![0.0f32; rows * per];
+        for r in 0..rows {
+            let s = scale[r];
+            for j in 0..per {
+                f32s[r * per + j] = data[r * per + j] as f32 * s;
             }
         }
         self.from_cpu_f32(&f32s, shape)
@@ -1719,6 +1832,7 @@ pub trait Backend: Send + Sync {
         _conv_w: &Tensor,
         _conv_state: &Tensor,
         _ssm_state: &Tensor,
+        _ssm_out: &Tensor,
         _g: &Tensor,
         _beta: &Tensor,
         _t: usize,

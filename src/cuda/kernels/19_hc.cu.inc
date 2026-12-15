@@ -80,6 +80,37 @@ extern "C" __global__ void rmsnorm_grouped_f32(
     }
 }
 
+// RMSNorm по группам с выходом в bf16 (HC prefill: normed идёт только в
+// bf16-потребители — вдвое меньше трафика, без cast-ядра).
+extern "C" __global__ void rmsnorm_grouped_bf16_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int rows, int width, int group, float eps, int one_plus)
+{
+    const int r = blockIdx.x;
+    const int g = blockIdx.y;
+    extern __shared__ float sh[];
+    const int base = r * width + g * group;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const float v = x[base + i];
+        ss += v * v;
+    }
+    sh[threadIdx.x] = ss;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sh[0] / (float)group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const float wi = w[g * group + i];
+        const float ww = one_plus ? (1.0f + wi) : wi;
+        y[base + i] = __float2bfloat16(x[base + i] * inv * ww);
+    }
+}
+
 // Gather строк FP8 E4M3 (таблица PLE): y[r, j] = e4m3(table[idx[r]*d + j]).
 // Таблица держится сырыми байтами (CudaPacked fmt=19): 160M×128 f32 не влезли бы.
 extern "C" __global__ void embedding_f8e4m3_f32(
@@ -209,6 +240,50 @@ extern "C" __global__ void NAME(                                               \
 DEFINE_HC_UP_MIX_KERNEL(hc_up_mix_t1_bf16_f32, 1)
 DEFINE_HC_UP_MIX_KERNEL(hc_up_mix_t8_bf16_f32, 8)
 
+// HC up-mix epilogue (prefill): mixed = (1/hc)·Σ_c sigmoid(mix[t,c·h+j])·normed[t,c·h+j].
+extern "C" __global__ void hc_mix_sigmoid_sum_f32(
+    const float* __restrict__ mix,
+    const float* __restrict__ normed,
+    float* __restrict__ mixed,
+    int t, int width, int h, int hc)
+{
+    const size_t total = (size_t)t * (size_t)h;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int tok = (int)(idx / (size_t)h);
+    const int col = (int)(idx - (size_t)tok * (size_t)h);
+    const float* mb = mix + (size_t)tok * (size_t)width + (size_t)col;
+    const float* nb = normed + (size_t)tok * (size_t)width + (size_t)col;
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t off = (size_t)c * (size_t)h;
+        s += (1.0f / (1.0f + expf(-mb[off]))) * nb[off];
+    }
+    mixed[idx] = s / (float)hc;
+}
+
+// То же, normed в bf16 (HC prefill).
+extern "C" __global__ void hc_mix_sigmoid_sum_normbf16_f32(
+    const float* __restrict__ mix,
+    const __nv_bfloat16* __restrict__ normed,
+    float* __restrict__ mixed,
+    int t, int width, int h, int hc)
+{
+    const size_t total = (size_t)t * (size_t)h;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int tok = (int)(idx / (size_t)h);
+    const int col = (int)(idx - (size_t)tok * (size_t)h);
+    const float* mb = mix + (size_t)tok * (size_t)width + (size_t)col;
+    const __nv_bfloat16* nb = normed + (size_t)tok * (size_t)width + (size_t)col;
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t off = (size_t)c * (size_t)h;
+        s += (1.0f / (1.0f + expf(-mb[off]))) * __bfloat162float(nb[off]);
+    }
+    mixed[idx] = s / (float)hc;
+}
+
 // HC inject: inj[c] = 2·sigmoid((normed·inject_w[c])/hc);
 // out[t, c*h+j] = x[t, c*h+j] + block[t,h j]·inj[c]. Один блок на токен,
 // 8 варпов: по 2 варпа на поток (float4 normed × 4 bf16 веса), затем
@@ -249,6 +324,73 @@ extern "C" __global__ void hc_inject_add_f32(
                    nf[1] * __bfloat162float(wh[1]) +
                    nf[2] * __bfloat162float(wh[2]) +
                    nf[3] * __bfloat162float(wh[3]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) sh[warp] = acc;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < hc) {
+        const int c = threadIdx.x;
+        const float s = sh[2 * c] + sh[2 * c + 1];
+        sinj[c] = 2.0f / (1.0f + expf(-(s / (float)hc)));
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x * 4; i < width; i += (int)blockDim.x * 4) {
+        const int c = i / h;
+        const int j = i - c * h;
+        const float4 xv = *reinterpret_cast<const float4*>(xrow + i);
+        const float* xf = reinterpret_cast<const float*>(&xv);
+        const float sc = sinj[c];
+        float4 ov;
+        ov.x = xf[0] + brow[j] * sc;
+        ov.y = xf[1] + brow[j + 1] * sc;
+        ov.z = xf[2] + brow[j + 2] * sc;
+        ov.w = xf[3] + brow[j + 3] * sc;
+        *reinterpret_cast<float4*>(orow + i) = ov;
+    }
+}
+
+// HC inject с bf16-normed (HC prefill): те же вычисления, normed читается
+// как bf16 (4 значения = 8 байт).
+extern "C" __global__ void hc_inject_add_normbf16_f32(
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ inject_w,
+    const float* __restrict__ x,
+    const float* __restrict__ block,
+    float* __restrict__ out,
+    int t, int h, int hc)
+{
+    __shared__ float sh[8];
+    __shared__ float sinj[4];
+    const int tt = blockIdx.x;
+    if (tt >= t) return;
+    const int width = hc * h;
+    const __nv_bfloat16* nrow = normed + (size_t)tt * (size_t)width;
+    const float* xrow = x + (size_t)tt * (size_t)width;
+    const float* brow = block + (size_t)tt * (size_t)h;
+    float* orow = out + (size_t)tt * (size_t)width;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp < 2 * hc) {
+        const int c = warp >> 1;
+        const int half = warp & 1;
+        const int seg = width >> 1;
+        const int lo = half * seg;
+        const int hi = lo + seg;
+        const __nv_bfloat16* wrow = inject_w + (size_t)c * (size_t)width;
+        float acc = 0.0f;
+        for (int i = lo + lane * 4; i < hi; i += 128) {
+            const uint2 nv = *reinterpret_cast<const uint2*>(nrow + i);
+            const uint2 wv = *reinterpret_cast<const uint2*>(wrow + i);
+            const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+            const __nv_bfloat16* wh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            acc += __bfloat162float(nh[0]) * __bfloat162float(wh[0]) +
+                   __bfloat162float(nh[1]) * __bfloat162float(wh[1]) +
+                   __bfloat162float(nh[2]) * __bfloat162float(wh[2]) +
+                   __bfloat162float(nh[3]) * __bfloat162float(wh[3]);
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {

@@ -641,6 +641,99 @@ extern "C" __global__ void gdn_qwen4_delta_packed_f32(
     for (int i = tid; i < ROWS * s; i += blockDim.x) ost_g[i] = sS[i];
 }
 
+// Qwen4 delta rule v2: состояние в РЕГИСТРАХ (4 строки на варп, 8 варпов,
+// блок = 32 строки состояния), q/k — в shared на токен. Рассчитан на
+// kdim=128 (4 элемента на lane); другие размерности идут старым путём.
+extern "C" __global__ void gdn_qwen4_delta_packed_v2_f32(
+    const float* __restrict__ qkv,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const float* __restrict__ state,
+    float* __restrict__ out_state,
+    float* __restrict__ out,
+    int t, int hk, int hv, int s,
+    int q_off, int k_off, int v_off, int in_stride)
+{
+    extern __shared__ float sh[];
+    float* sq = sh;
+    float* sk = sh + s;
+    float* seg = sh + 2 * s;
+    float* sbeta = seg + 1;
+    const int h = blockIdx.x;
+    if (h >= hv) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int jbase = blockIdx.y * 32 + warp * 4;
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const float qscale = rsqrtf((float)s);
+    float st[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int j = jbase + r;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            st[r][k] = (j < s)
+                ? state[(size_t)h * (size_t)s * (size_t)s + (size_t)j * (size_t)s
+                        + (size_t)(lane + 32 * k)]
+                : 0.0f;
+        }
+    }
+    for (int tt = 0; tt < t; ++tt) {
+        const float* row = qkv + (size_t)tt * (size_t)in_stride;
+        if (threadIdx.x < s) {
+            sq[threadIdx.x] = row[q_off + hq * s + threadIdx.x] * qscale;
+        } else if (threadIdx.x < 2 * s) {
+            sk[threadIdx.x - s] = row[k_off + hq * s + (threadIdx.x - s)];
+        }
+        if (threadIdx.x == 0) {
+            seg[0] = expf(g[(size_t)tt * (size_t)hv + (size_t)h]);
+            sbeta[0] = beta[(size_t)tt * (size_t)hv + (size_t)h];
+        }
+        __syncthreads();
+        const float eg = seg[0];
+        const float b = sbeta[0];
+        const float q0 = sq[lane], q1 = sq[lane + 32], q2 = sq[lane + 64], q3 = sq[lane + 96];
+        const float k0 = sk[lane], k1 = sk[lane + 32], k2 = sk[lane + 64], k3 = sk[lane + 96];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int j = jbase + r;
+            float kv = st[r][0] * k0 + st[r][1] * k1 + st[r][2] * k2 + st[r][3] * k3;
+            kv += __shfl_xor_sync(0xffffffffu, kv, 16);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 8);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 4);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+            const float vv = (j < s) ? row[v_off + (size_t)h * (size_t)s + (size_t)j] : 0.0f;
+            const float delta = (vv - kv * eg) * b;
+            st[r][0] = st[r][0] * eg + delta * k0;
+            st[r][1] = st[r][1] * eg + delta * k1;
+            st[r][2] = st[r][2] * eg + delta * k2;
+            st[r][3] = st[r][3] * eg + delta * k3;
+            float o = st[r][0] * q0 + st[r][1] * q1 + st[r][2] * q2 + st[r][3] * q3;
+            o += __shfl_xor_sync(0xffffffffu, o, 16);
+            o += __shfl_xor_sync(0xffffffffu, o, 8);
+            o += __shfl_xor_sync(0xffffffffu, o, 4);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            if (lane == 0 && j < s) {
+                out[((size_t)tt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)j] = o;
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int j = jbase + r;
+        if (j >= s) continue;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out_state[(size_t)h * (size_t)s * (size_t)s + (size_t)j * (size_t)s
+                      + (size_t)(lane + 32 * k)] = st[r][k];
+        }
+    }
+}
+
 // Гейты GDN по построчной раскладке [t, 2·Hv] ([a | b] в строке).
 extern "C" __global__ void gdn_gates_row_f32(
     const float* __restrict__ ba,

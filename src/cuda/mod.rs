@@ -151,20 +151,87 @@ impl Drop for CudaBuffer {
                 4
             };
             let bytes = key * 4;
-            let cur_len = pool.get(&key).map(|v| v.len()).unwrap_or(0);
-            let keep = cur_len < cap
-                && (bytes <= BIG_BYTES || {
-                    let total: usize = pool
-                        .values()
-                        .flat_map(|v| v.iter())
-                        .map(|x| x.len() * 4)
-                        .sum();
-                    total + bytes <= POOL_BUDGET_BYTES
-                });
-            if keep {
-                pool.entry(key).or_default().push(s);
+            let pool_total = |p: &HashMap<usize, Vec<CudaSlice<f32>>>| -> usize {
+                p.iter().map(|(k, v)| k * 4 * v.len()).sum()
+            };
+            if bytes <= BIG_BYTES {
+                let bucket = pool.entry(key).or_default();
+                if bucket.len() >= cap {
+                    bucket.remove(0);
+                }
+                bucket.push(s);
+            } else {
+                // Крупные буферы: держим в общем бюджете, но НЕ выбрасываем
+                // входящий при переполнении — вытесняем самый крупный из
+                // пула. Иначе горячие размеры слоя (mask/attn/выходы MoE)
+                // при заполненном пуле промахивались каждый слой и
+                // cuMemAllocAsync вставал на сотни мс (unified memory).
+                loop {
+                    let total = pool_total(&pool);
+                    if total + bytes <= POOL_BUDGET_BYTES {
+                        break;
+                    }
+                    let mut victim: Option<(usize, usize)> = None;
+                    for (k, v) in pool.iter() {
+                        if v.is_empty() {
+                            continue;
+                        }
+                        match victim {
+                            Some((best_k, _)) if best_k * 4 >= k * 4 => {}
+                            _ => victim = Some((*k, 0)),
+                        }
+                    }
+                    let Some((vk, _)) = victim else { break };
+                    if let Some(v) = pool.get_mut(&vk) {
+                        v.pop();
+                        if v.is_empty() {
+                            pool.remove(&vk);
+                        }
+                    }
+                }
+                let total = pool_total(&pool);
+                if total + bytes <= POOL_BUDGET_BYTES {
+                    let bucket = pool.entry(key).or_default();
+                    if bucket.len() >= cap {
+                        bucket.remove(0);
+                    }
+                    bucket.push(s);
+                }
             }
-            // else: drop — the cudaMalloc'd memory is released.
+        }
+    }
+}
+
+/// Пул-обёртка bf16-буфера: Arc делится между view-тензорами, при последнем
+/// drop срез возвращается в `pool_bf16` (а не освобождается cudaFreeAsync).
+#[derive(Debug)]
+pub struct CudaBf16Buf {
+    slice: Option<cudarc::driver::CudaSlice<half::bf16>>,
+    pool: Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<half::bf16>>>>>,
+}
+
+impl CudaBf16Buf {
+    pub(crate) fn new(
+        slice: cudarc::driver::CudaSlice<half::bf16>,
+        pool: Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<half::bf16>>>>>,
+    ) -> Self {
+        Self {
+            slice: Some(slice),
+            pool,
+        }
+    }
+    pub(crate) fn as_slice(&self) -> &cudarc::driver::CudaSlice<half::bf16> {
+        self.slice.as_ref().expect("CudaBf16Buf empty")
+    }
+    pub(crate) fn as_slice_mut(&mut self) -> &mut cudarc::driver::CudaSlice<half::bf16> {
+        self.slice.as_mut().expect("CudaBf16Buf empty")
+    }
+}
+
+impl Drop for CudaBf16Buf {
+    fn drop(&mut self) {
+        if let Some(s) = self.slice.take() {
+            push_capped(&self.pool, s, 2);
         }
     }
 }
@@ -247,6 +314,8 @@ pub struct CudaBackend {
     /// Activation compute dtype for GEMM A-operands (the plan's activation
     /// axis — `set_activation_dtype`; 0=f32, 1=f16, 2=bf16).
     activation: std::sync::atomic::AtomicU8,
+    /// Состояние быстрого W4A4 MoE через cuBLASLt FP4 (лениво).
+    lt: Mutex<Option<lt::LtState>>,
 }
 
 impl CudaBackend {
@@ -287,6 +356,7 @@ impl CudaBackend {
             attn_f16: Mutex::new(None),
             activation: std::sync::atomic::AtomicU8::new(0),
             launches: std::sync::atomic::AtomicU64::new(0),
+            lt: Mutex::new(None),
         })
     }
 
@@ -312,6 +382,21 @@ impl CudaBackend {
             return Ok(s);
         }
         POOL_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("QWEN35_POOL_MISS_LOG").is_some() && n * 4 > 1024 * 1024 {
+            let total: usize = pool
+                .iter()
+                .map(|(k, v)| k * 4 * v.len())
+                .sum();
+            eprintln!(
+                "POOL MISS n={n} MB={:.1} pool_total_MB={:.0} buckets={}",
+                n as f64 * 4.0 / 1048576.0,
+                total as f64 / 1048576.0,
+                pool.len()
+            );
+            if std::env::var_os("QWEN35_POOL_BT").is_some() && n * 4 > 200 * 1024 * 1024 {
+                eprintln!("POOL MISS BT:\n{}", std::backtrace::Backtrace::force_capture());
+            }
+        }
         if std::env::var_os("QWEN35_POOL_STATS").is_some() {
             let m = POOL_MISSES.load(std::sync::atomic::Ordering::Relaxed);
             if m.is_multiple_of(256) {
@@ -410,6 +495,8 @@ mod nvfp4_rows;
 mod q8rows;
 #[macro_use]
 mod qwen4_fused;
+#[macro_use]
+mod lt;
 use qwen4_fused::is_cuda_f32;
 #[macro_use]
 mod nvfp4_gemm;
@@ -440,4 +527,5 @@ impl Backend for CudaBackend {
     cuda_backend_qwen4_fused!();
     cuda_backend_upload!();
     cuda_backend_vecops!();
+    cuda_backend_lt!();
 }

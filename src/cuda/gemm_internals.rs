@@ -32,6 +32,17 @@ impl CudaBackend {
         unsafe { self.stream.alloc::<half::bf16>(n) }.map_err(map_err)
     }
 
+    /// bf16 row-major активации из pool_bf16 (Arc-обёртка, drop вернёт срез).
+    pub(super) fn empty_bf16_rows_impl(
+        &self,
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let n: usize = shape.iter().product();
+        let s = self.take_pooled_bf16(n)?;
+        let buf = Arc::new(CudaBf16Buf::new(s, self.pool_bf16.clone()));
+        Ok(Tensor::from_cuda_bf16_rows_pooled(buf, shape))
+    }
+
     /// Cast x (f32) into a bf16 scratch buffer of the same size (pooled).
     pub(super) fn cast_bf16(&self, x: &Tensor) -> Result<cudarc::driver::CudaSlice<half::bf16>, BackendError> {
         let n = x.numel();
@@ -461,16 +472,16 @@ impl CudaBackend {
         if crate::flags::cuda_no_cublas() || crate::flags::cuda_no_attn_blas() {
             return Ok(false);
         }
-        // Ведущие размерности cuBLAS для 16/32-бит должны быть кратны 8/4 —
-        // выравниваем tkv (значимых столбцов остаётся tkv, k-размерность не
-        // меняется, поэтому математика та же).
         let tkv_pad = (tkv + 7) & !7usize;
         let rows_pad = tq * tkv_pad;
-        // score f32 + вероятности f16: бюджет 512 МБ, длинный контекст
-        // уходит тайловому ядру.
         if rows_pad.saturating_mul(6) > 512 * 1024 * 1024 {
             return Ok(false);
         }
+        // Чанк запросов: score/P [CH, tkv] остаются горячими в L2 и не
+        // материализуем весь [tq, tkv] (было 30+ МБ на голову и read-back
+        // из DRAM). Число gemm-вызовов растёт, но CPU-цена мала.
+        let ch = tq.min(512).max(1);
+        let q_stride = q.shape()[2];
         let mut guard = lock_poison_resilient(&self.cublas);
         if guard.is_none() {
             match CudaBlas::new(self.stream.clone()) {
@@ -479,9 +490,10 @@ impl CudaBackend {
             }
         }
         let blas = guard.as_ref().expect("cuBLAS инициализирован").clone();
-        let q16_len = tq * n_heads * hd;
-        let need_f16 = q16_len + rows_pad;
-        let need_f32 = rows_pad;
+        let q16_len = ch * q_stride;
+        let rows_ch = ch * tkv_pad;
+        let need_f16 = q16_len + rows_ch;
+        let need_f32 = rows_ch;
         let mut f16s = lock_poison_resilient(&self.attn_f16);
         if !f16s.as_ref().is_some_and(|s| s.len() >= need_f16) {
             *f16s = Some(unsafe { self.stream.alloc::<half::f16>(need_f16) }.map_err(map_err)?);
@@ -492,20 +504,7 @@ impl CudaBackend {
         }
         let f16buf = f16s.as_mut().expect("f16 скретч");
         let f32buf = f32s.as_mut().expect("f32 скретч");
-        // Q → f16 в начало f16-скретча (один раз на все головы).
-        {
-            let f = self.function("cast_f32_f16")?;
-            let cfg = LaunchConfig::for_num_elems(q16_len as u32);
-            let mut la = self.launcher(&f);
-            la.arg(q.as_cuda());
-            la.arg(&mut *f16buf);
-            let n32 = q16_len as i32;
-            la.arg(&n32);
-            unsafe { la.launch(cfg) }.map_err(map_err)?;
-        }
         use cudarc::driver::DevicePtr;
-        // Указатели берём и сразу отпускаем guard'ы: работа идёт на том же
-        // потоке, буферы живут в скретче до конца вызова.
         let f16_base = {
             let (p, _g) = f16buf.device_ptr(&self.stream);
             p
@@ -522,88 +521,96 @@ impl CudaBackend {
             let (p, _g) = v16.device_ptr(&self.stream);
             p
         };
-        // Выход голов писать прямо в y (см. шаг 3 ниже) — берём его базу.
         let y_base = {
             let (p, _g) =
                 cudarc::driver::DevicePtrMut::device_ptr_mut(y.as_cuda_mut(), &self.stream);
             p
         };
-        let q_stride = q.shape()[2] as i32;
+        let q_stride32 = q_stride as i32;
         let kv_stride = (kv_heads * hd) as i32;
         let q16_off = q16_len as u64 * 2;
-        let (tq32, tkv32, hd32) = (tq as i32, tkv as i32, hd as i32);
+        let tkv32 = tkv as i32;
         let tkvpad32 = tkv_pad as i32;
-        let (nh32, nkv32) = (n_heads as i32, kv_heads as i32);
+        let hd32 = hd as i32;
         let has_mask = if mask.is_some() { 1i32 } else { 0i32 };
-        let (mslice, _) = match mask {
-            Some(m) => (m.as_cuda(), ()),
-            None => (q.as_cuda(), ()),
+        let mslice = match mask {
+            Some(m) => m.as_cuda(),
+            None => q.as_cuda(),
         };
-        // Маска — в f32-буфере? Нет: отдельный тензор, берём срез как есть.
-        for h in 0..n_heads {
-            let g = h / (n_heads / kv_heads);
-            // 1) score[tq, tkv] = Q_h · K_gᵀ · 1/√hd (col-major: m=tkv, n=tq, k=hd)
-            let scale = 1.0f32 / (hd as f32).sqrt();
-            self.gemm_ex_f16(
-                &blas,
-                k_base + (g * hd * 2) as u64,
-                kv_stride,
-                f16_base + (h * hd * 2) as u64,
-                q_stride,
-                f32_base,
-                tkvpad32,
-                tkv32,
-                tq32,
-                hd32,
-                scale,
-                true,
-                false,
-            )?;
-            // 2) softmax + маска → вероятности f16
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        for q0 in (0..tq).step_by(ch) {
+            let c = (tq - q0).min(ch);
+            // Q-чанк → f16 (одна голова за другой внутри цикла).
             {
-                let f = self.function("attn_softmax_mask_f16")?;
-                let cfg = LaunchConfig {
-                    grid_dim: (tq as u32, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 256 * 4,
-                };
-                let sc_off = 0i64;
-                // p_off — смещение вероятностей в f16-буфере В ЭЛЕМЕНТАХ
-                // (q16 занимает q16_len элементов).
-                let p_off = q16_len as i64;
-                let stride32 = tkvpad32;
+                let f = self.function("cast_f32_f16_slice")?;
+                let cfg = LaunchConfig::for_num_elems((c * q_stride) as u32);
                 let mut la = self.launcher(&f);
-                la.arg(&*f32buf);
-                la.arg(mslice);
+                la.arg(q.as_cuda());
                 la.arg(&mut *f16buf);
-                la.arg(&tkv32);
-                la.arg(&has_mask);
-                la.arg(&sc_off);
-                la.arg(&p_off);
-                la.arg(&stride32);
+                let off = (q0 * q_stride) as i64;
+                let n = (c * q_stride) as i32;
+                la.arg(&off);
+                la.arg(&n);
                 unsafe { la.launch(cfg) }.map_err(map_err)?;
             }
-            // 3) out[q, d] = Σ_k P[q,k]·V[k,d] — пишем СРАЗУ в срез y головы h:
-            // y row-major [tq][q_stride], значит col-major C (hd, tq) с
-            // ldc = q_stride и базой y + h·hd — ровно раскладка y. Копия
-            // выхода головы отдельным ядром больше не нужна.
-            self.gemm_ex_f16(
-                &blas,
-                v_base + (g * hd * 2) as u64,
-                kv_stride,
-                f16_base + q16_off,
-                tkvpad32,
-                y_base + (h * hd * 4) as u64,
-                q_stride,
-                hd32,
-                tq32,
-                tkv32,
-                1.0,
-                false,
-                false,
-            )?;
+            let c32 = c as i32;
+            for h in 0..n_heads {
+                let g = h / (n_heads / kv_heads);
+                self.gemm_ex_f16(
+                    &blas,
+                    k_base + (g * hd * 2) as u64,
+                    kv_stride,
+                    f16_base + (h * hd * 2) as u64,
+                    q_stride32,
+                    f32_base,
+                    tkvpad32,
+                    tkv32,
+                    c32,
+                    hd32,
+                    scale,
+                    true,
+                    false,
+                )?;
+                {
+                    let f = self.function("attn_softmax_mask_f16")?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (c as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 256 * 4,
+                    };
+                    let sc_off = 0i64;
+                    let p_off = q16_len as i64;
+                    let stride32 = tkvpad32;
+                    let mask_row0 = q0 as i32;
+                    let mut la = self.launcher(&f);
+                    la.arg(&*f32buf);
+                    la.arg(mslice);
+                    la.arg(&mut *f16buf);
+                    la.arg(&tkv32);
+                    la.arg(&has_mask);
+                    la.arg(&sc_off);
+                    la.arg(&p_off);
+                    la.arg(&stride32);
+                    la.arg(&mask_row0);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                }
+                self.gemm_ex_f16(
+                    &blas,
+                    v_base + (g * hd * 2) as u64,
+                    kv_stride,
+                    f16_base + q16_off,
+                    tkvpad32,
+                    y_base + ((q0 * q_stride + h * hd) * 4) as u64,
+                    q_stride32,
+                    hd32,
+                    c32,
+                    tkv32,
+                    1.0,
+                    false,
+                    false,
+                )?;
+            }
         }
-        let _ = (nh32, nkv32);
         Ok(true)
     }
 
@@ -674,9 +681,9 @@ impl CudaBackend {
     /// GEMM с bf16-весами в row-major (Qwen4 NINFER): активации кастуются в
     /// bf16, счёт — cuBLAS `gemm_ex` (BF16×BF16 → f32 accumulate, тензорные
     /// ядра). Ожидает k кратным 8 (формы модели — 2048/512/256/8192 и т.п.).
-    pub(super) fn gemm_bf16_rows(
+    pub(super) fn gemm_bf16_rows_raw(
         &self,
-        a: &Tensor,
+        a_bf: &cudarc::driver::CudaSlice<half::bf16>,
         w: &cudarc::driver::CudaSlice<half::bf16>,
         c: &Tensor,
         m: usize,
@@ -705,7 +712,6 @@ impl CudaBackend {
             }
         }
         let blas = guard.as_ref().expect("cuBLAS инициализирован выше").clone();
-        let a_bf = self.cast_bf16(a)?;
         let alpha = 1.0f32;
         let beta = 0.0f32;
         use cudarc::driver::{DevicePtr, DevicePtrMut};
@@ -738,9 +744,23 @@ impl CudaBackend {
                 )
             }
         };
-        self.pool_a_scratch(KernA::BF16(a_bf));
         res.map_err(|e| BackendError::native(format!("cublas gemm_ex bf16 rows: {e}")))?;
         Ok(())
+    }
+
+    pub(super) fn gemm_bf16_rows(
+        &self,
+        a: &Tensor,
+        w: &cudarc::driver::CudaSlice<half::bf16>,
+        c: &Tensor,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        let a_bf = self.cast_bf16(a)?;
+        let res = self.gemm_bf16_rows_raw(&a_bf, w, c, m, k, n);
+        self.pool_a_scratch(KernA::BF16(a_bf));
+        res
     }
 
     /// Prefill-GEMM на bf16-тензорных ядрах: вес раскладывается в плотный

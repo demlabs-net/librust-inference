@@ -270,7 +270,16 @@ impl DevSession {
         let mut last: Option<Tensor> = None;
         let mut start = 0usize;
         while start < t_all {
-            let end = (start + chunk).min(t_all);
+            // Хвост короче половины чанка подклеиваем к текущему: иначе
+            // последний огрызок платит полную фиксированную цену слоёв
+            // (MoE-вызовы по экспертам, дельты весов) — на 4К-промпте это
+            // ~140-230 мс за 67 токенов.
+            let merged = if start + chunk < t_all && t_all - (start + chunk) <= chunk / 2 {
+                t_all
+            } else {
+                (start + chunk).min(t_all)
+            };
+            let end = merged;
             let t = end - start;
             let (logits, taps, _) = self.forward_inner_core(
                 model,
@@ -417,7 +426,16 @@ impl DevSession {
         let mut last: Option<Tensor> = None;
         let mut start = 0usize;
         while start < t_all {
-            let end = (start + chunk).min(t_all);
+            // Хвост короче половины чанка подклеиваем к текущему: иначе
+            // последний огрызок платит полную фиксированную цену слоёв
+            // (MoE-вызовы по экспертам, дельты весов) — на 4К-промпте это
+            // ~140-230 мс за 67 токенов.
+            let merged = if start + chunk < t_all && t_all - (start + chunk) <= chunk / 2 {
+                t_all
+            } else {
+                (start + chunk).min(t_all)
+            };
+            let end = merged;
             let t = end - start;
             let (logits, taps, _) = self.forward_inner_core(
                 model,

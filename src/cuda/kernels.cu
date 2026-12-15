@@ -42,3 +42,5 @@
 #include "kernels/24_q8rows.cu.inc"
 #include "kernels/25_nvfp4_rows.cu.inc"
 #include "kernels/26_i8row.cu.inc"
+#include "kernels/27_moe_lt.cu.inc"
+#include "kernels/28_ple.cu.inc"

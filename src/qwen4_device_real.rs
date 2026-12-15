@@ -19,7 +19,8 @@ use crate::dtype::WeightFormat;
 use crate::ninfer::Ninfer;
 use crate::qwen4::Qwen4Config;
 use crate::qwen4_device::{
-    DevAttn, DevExperts, DevGdn, DevHc, DevLayer, DevModel, DevMoe, DevPle, DevPleTable,
+    DevAttn, DevExperts, DevGdn, DevHc, DevLayer, DevModel, DevMoe, DevMoeLt, DevPle,
+    DevPleTable,
 };
 use crate::qwen4_ple::Qwen4Ngram;
 
@@ -490,7 +491,61 @@ fn load_bf16_as_f32(
     b.from_cpu_f32(&v, shape).map_err(|e| be(name, e))
 }
 
-/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E].
+/// Тайловая раскладка скейлов банка под cuBLASLt VEC16_UE4M3:
+/// outer-плитки 128 строк × 4 внутренних блока (512 Б), как в
+/// CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3. rows кратен 128, bk=cols/16
+/// кратен 4. Возвращает [E, rows, bk] в тайловой раскладке (на эксперта).
+fn tile_bank_scales(bytes: &[u8], e_count: usize, rows: usize, cols: usize) -> Vec<u8> {
+    let bk = cols / 16;
+    let rb = cols / 2 + bk;
+    let per_e = rows * bk;
+    let mut out = vec![0u8; e_count * per_e];
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(32)
+        .min(e_count.max(1));
+    let chunks_per = e_count.div_ceil(nthreads);
+    std::thread::scope(|sc| {
+        for (ti, chunk) in out.chunks_mut(chunks_per * per_e).enumerate() {
+            let e0 = ti * chunks_per;
+            let ne = chunk.len() / per_e;
+            sc.spawn(move || {
+                for le in 0..ne {
+                    let e = e0 + le;
+                    let slab = &mut chunk[le * per_e..(le + 1) * per_e];
+                    let src_base = e * rows * rb + cols / 2;
+                    for r in 0..rows {
+                        let tr = r / 128;
+                        let o = r % 128;
+                        let src_row = src_base + r * rb;
+                        let row_dst = tr * ((bk / 4) * 512);
+                        for b in 0..bk {
+                            let tb = b / 4;
+                            let ib = b % 4;
+                            let off = row_dst + tb * 512
+                                + (o % 32) * 16 + (o / 32) * 4 + ib;
+                            slab[off] = bytes[src_row + b];
+                        }
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Банк экспертов `nvfp4_rg16` [E, rows, cols] + per-expert `weight_scale_2` [E]
+/// и `input_scale` [E]. Дополнительно (на CUDA sm120+) готовит тайловые
+/// скейлы под cuBLASLt FP4, host-альфы и статический input_scale.
+struct BankLoaded {
+    bank: Tensor,
+    gs: Tensor,
+    alpha: Vec<f32>,
+    input_scale: Option<f32>,
+    scales_tiled: Option<Tensor>,
+}
+
 fn load_bank(
     b: &dyn Backend,
     n: &Ninfer,
@@ -499,7 +554,7 @@ fn load_bank(
     e_count: usize,
     rows: usize,
     cols: usize,
-) -> Result<(Tensor, Tensor), String> {
+) -> Result<BankLoaded, String> {
     let (got, fmt) = shape_of(n, name)?;
     let want = vec![e_count, rows, cols];
     if got != want {
@@ -527,7 +582,37 @@ fn load_bank(
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     let gs_t = b.from_cpu_f32(&gs, vec![e_count]).map_err(|e| be(gs_name, e))?;
-    Ok((w, gs_t))
+    let inp_name = gs_name.replace(".weight_scale_2", ".input_scale");
+    let (inp_shape, inp_fmt, inp_bytes) = dense_bytes(n, &inp_name)?;
+    if inp_shape != vec![e_count] || inp_fmt != "fp32" {
+        return Err(format!(
+            "{inp_name}: {inp_shape:?} {inp_fmt}, ждали [{e_count}] fp32"
+        ));
+    }
+    let inp: Vec<f32> = inp_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let alpha: Vec<f32> = gs.iter().zip(&inp).map(|(&g, &i)| g * i).collect();
+    let uniform = inp.iter().all(|&v| v == inp[0]);
+    let input_scale = if uniform { Some(inp[0]) } else { None };
+    let bk = cols / 16;
+    let mut scales_tiled = None;
+    if b.supports_nvfp4_lt() && rows % 128 == 0 && bk % 4 == 0 {
+        let tiled = tile_bank_scales(&bytes, e_count, rows, cols);
+        let t = b
+            .from_cpu_packed(&tiled, 0xF0, tiled.len(), vec![1, tiled.len()])
+            .map_err(|e| be(&format!("{name}.scales_tiled"), e))?;
+        scales_tiled = Some(t);
+    }
+    drop(bytes);
+    Ok(BankLoaded {
+        bank: w,
+        gs: gs_t,
+        alpha,
+        input_scale,
+        scales_tiled,
+    })
 }
 
 /// Склеить PLE-шарды FP8 в одну таблицу [rows, hd] + глобальный скейл.
@@ -722,7 +807,7 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                 )
             }
         };
-        let (eg, egg) = load_bank(
+        let gb = load_bank(
             b,
             n,
             &format!("{moe_base}.experts.gate_proj.weight"),
@@ -731,7 +816,7 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             cfg.moe_inter,
             h,
         )?;
-        let (eu, eug) = load_bank(
+        let ub = load_bank(
             b,
             n,
             &format!("{moe_base}.experts.up_proj.weight"),
@@ -740,7 +825,7 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             cfg.moe_inter,
             h,
         )?;
-        let (ed, edg) = load_bank(
+        let db = load_bank(
             b,
             n,
             &format!("{moe_base}.experts.down_proj.weight"),
@@ -749,16 +834,38 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             h,
             cfg.moe_inter,
         )?;
+        let lt = match (
+            gb.scales_tiled.as_ref(),
+            ub.scales_tiled.as_ref(),
+            db.scales_tiled.as_ref(),
+            gb.input_scale,
+            ub.input_scale,
+            db.input_scale,
+        ) {
+            (Some(gs), Some(us), Some(ds), Some(gi), Some(ui), Some(di)) => Some(DevMoeLt {
+                gate_scales: gs.clone(),
+                up_scales: us.clone(),
+                down_scales: ds.clone(),
+                gate_alpha: gb.alpha.clone(),
+                up_alpha: ub.alpha.clone(),
+                down_alpha: db.alpha.clone(),
+                gate_input_scale: gi,
+                up_input_scale: ui,
+                down_input_scale: di,
+            }),
+            _ => None,
+        };
         let moe = DevMoe {
             gate,
             experts: DevExperts::Nvfp4 {
-                gate: eg,
-                up: eu,
-                down: ed,
-                gate_gs: egg,
-                up_gs: eug,
-                down_gs: edg,
+                gate: gb.bank,
+                up: ub.bank,
+                down: db.bank,
+                gate_gs: gb.gs,
+                up_gs: ub.gs,
+                down_gs: db.gs,
             },
+            lt,
             shared_gate,
             shared_up,
             shared_gu,

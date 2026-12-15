@@ -38,7 +38,7 @@ rand = "0.9"
 # this only compiles the reference backend in.
 default = ["cpu"]
 metal = ["dep:metal", "dep:objc"]
-cuda = ["dep:cudarc", "cudarc/std", "cudarc/driver", "cudarc/nvrtc", "cudarc/dynamic-loading", "cudarc/cuda-13030", "cudarc/cublas", "cudarc/f16"]
+cuda = ["dep:cudarc", "cudarc/std", "cudarc/driver", "cudarc/nvrtc", "cudarc/dynamic-loading", "cudarc/cuda-13030", "cudarc/cublas", "cudarc/cublaslt", "cudarc/f16"]
 vulkan = []
 wasm-webgpu = []
 cpu = []

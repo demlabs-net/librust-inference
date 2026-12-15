@@ -58,7 +58,7 @@ macro_rules! cuda_backend_attn {
                 "attn_ar: grid.z {grid_z} (b={b} · nchunks={nchunks}) exceeds the CUDA limit 65535"
             )));
         }
-        let scratch = self.take_pooled(b * tq * n_heads * nchunks * nwarps * 34)?;
+
         // K/V storage dtype: 0=f32, 1=f16/bf16, 2=q8_0 — the v4 kernels
         // dequantize inline on read (f16 → float, q8_0 block-scale).
         let kfmt = match &k.inner {
@@ -167,6 +167,10 @@ macro_rules! cuda_backend_attn {
             _ => unreachable!(),
         };
         let f = self.function(fname)?;
+        // v4 partial buffer нужен ТОЛЬКО этому фолбэку: прежний безусловный
+        // take_pooled сверху аллоцировал b·tq·nh·nchunks·nwarps·34 f32
+        // (сотни МБ на 2К-префилле) даже когда сработал prefill_blas/tiled.
+        let scratch = self.take_pooled(b * tq * n_heads * nchunks * nwarps * 34)?;
         // N (iter-10): size the block to the ACTIVE warps (nwarps = hd/32) —
         // the old fixed 256-thread block left 4 of 8 warps idle at hd=128
         // (the real qwen3/DFlash dim) — half the issue slots wasted on a

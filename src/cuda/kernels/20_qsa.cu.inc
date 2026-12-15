@@ -326,3 +326,83 @@ extern "C" __global__ void qsa_scores_f32(
     }
     if (lane == 0) scores[(size_t)row * (size_t)sb + (size_t)b] = tot * scale;
 }
+
+// Построение плотной маски QSA [rows, tkv] для cuBLAS-префилла:
+// -1e9 на невидимых/невыбранных ключах, 0 на выбранных блоках и хвосте.
+// sel [rows, topk] (индексы блоков) — по подчанку c строк.
+extern "C" __global__ void qsa_mask_dense_f32(
+    const float* __restrict__ sel,
+    float* __restrict__ mask,
+    int rows, int row0, int tkv, int pos0_abs, int ratio, int topk)
+{
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    float* mrow = mask + (size_t)(row0 + r) * (size_t)tkv;
+    for (int j = tid; j < tkv; j += blockDim.x) mrow[j] = -1e9f;
+    __syncthreads();
+    const int pos = pos0_abs + r;
+    const int visible = pos + 1;
+    const int blk_vis = visible / ratio;
+    const int nsel = (blk_vis < topk) ? blk_vis : topk;
+    const float* srow = sel + (size_t)r * (size_t)topk;
+    for (int i = tid; i < nsel; i += blockDim.x) {
+        const int b = (int)srow[i];
+        for (int q = 0; q < ratio; ++q) {
+            const int k = b * ratio + q;
+            if (k >= 0 && k < visible && k < tkv) mrow[k] = 0.0f;
+        }
+    }
+    const int tail = blk_vis * ratio;
+    for (int k = tail + tid; k < visible && k < tkv; k += blockDim.x) {
+        mrow[k] = 0.0f;
+    }
+}
+
+// Чисто каузальная маска [rows, tkv] (для случая, когда все блоки видны
+// и выбор QSA не нужен).
+extern "C" __global__ void qsa_mask_causal_f32(
+    float* __restrict__ mask,
+    int rows, int row0, int tkv, int pos0_abs)
+{
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    float* mrow = mask + (size_t)(row0 + r) * (size_t)tkv;
+    const int visible = pos0_abs + r + 1;
+    for (int j = threadIdx.x; j < tkv; j += blockDim.x) {
+        mrow[j] = (j < visible) ? 0.0f : -1e9f;
+    }
+}
+
+// Извлечь голову индексных q и кастовать в bf16: out[r,d] = bf16(q[r,head*idx_dim+d]).
+extern "C" __global__ void qsa_extract_head_cast_bf16(
+    const float* __restrict__ q,
+    __nv_bfloat16* __restrict__ out,
+    int rows, int heads, int idx_dim, int head)
+{
+    const size_t total = (size_t)rows * (size_t)idx_dim;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = (int)(idx / (size_t)idx_dim);
+    const int d = (int)(idx - (size_t)r * (size_t)idx_dim);
+    out[idx] = __float2bfloat16(
+        q[(size_t)r * (size_t)heads * (size_t)idx_dim + (size_t)head * (size_t)idx_dim + (size_t)d]);
+}
+
+// scores += scale*relu(tmp) (или = при first=1).
+extern "C" __global__ void qsa_relu_add_f32(
+    const float* __restrict__ tmp,
+    float* __restrict__ scores,
+    int rows, int nb, int sb, float scale, int first)
+{
+    const size_t total = (size_t)rows * (size_t)nb;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = (int)(idx / (size_t)nb);
+    const int b = (int)(idx - (size_t)r * (size_t)nb);
+    float v = tmp[idx];
+    if (v < 0.0f) v = 0.0f;
+    v *= scale;
+    const size_t o = (size_t)r * (size_t)sb + (size_t)b;
+    scores[o] = first ? v : scores[o] + v;
+}

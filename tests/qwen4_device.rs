@@ -194,6 +194,7 @@ fn device_model_matches_reference() {
             top_k: 2,
             inter,
             shared_inter: shared,
+            lt: None,
         };
         let ple_w = l.get("ple").map(|p| {
     let nk = f32s(p, "norm_key");
@@ -480,6 +481,7 @@ fn device_blocks_vs_host() {
         top_k: 2,
         inter: 8,
         shared_inter: 8,
+        lt: None,
     };
     let moe_d = model.moe_forward(&gpu, &devm, &xt_h, t, h).unwrap();
     let moe_h = rust_inference::qwen4_ops::moe_forward(

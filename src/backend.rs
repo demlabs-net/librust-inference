@@ -50,6 +50,10 @@ pub(crate) enum TensorInner {
     /// tensor-core GEMMs (prefill/verify of the Qwen4 NINFER path).
     #[cfg(feature = "cuda")]
     CudaBF16Rows(cudarc::driver::CudaSlice<half::bf16>),
+    /// bf16 активации/скретчи row-major из пула (Arc: view-клон дешёвый,
+    /// drop возвращает срез в pool_bf16).
+    #[cfg(feature = "cuda")]
+    CudaBF16RowsPooled(Arc<crate::cuda::CudaBf16Buf>),
     /// int8 weights + per-channel fp32 scale (GEMM operands only).
     #[cfg(feature = "cuda")]
     CudaI8 {
@@ -226,6 +230,7 @@ impl Tensor {
             | TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
+            | TensorInner::CudaBF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -256,6 +261,7 @@ impl Tensor {
             | TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
+            | TensorInner::CudaBF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -395,6 +401,19 @@ impl Tensor {
     ) -> Self {
         Self {
             inner: TensorInner::CudaBF16Rows(b),
+            shape,
+            dtype: Dtype::BF16,
+        }
+    }
+
+    /// bf16 row-major активации из пула (Arc, shallow clone).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_bf16_rows_pooled(
+        b: Arc<crate::cuda::CudaBf16Buf>,
+        shape: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: TensorInner::CudaBF16RowsPooled(b),
             shape,
             dtype: Dtype::BF16,
         }
@@ -607,6 +626,7 @@ impl Tensor {
             TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
+            | TensorInner::CudaBF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -642,7 +662,20 @@ impl Tensor {
     pub(crate) fn as_cuda_bf16_rows(&self) -> &cudarc::driver::CudaSlice<half::bf16> {
         match &self.inner {
             TensorInner::CudaBF16Rows(b) => b,
+            TensorInner::CudaBF16RowsPooled(b) => b.as_slice(),
             _ => panic!("as_cuda_bf16_rows() on a non-CudaBF16Rows tensor"),
+        }
+    }
+
+    /// Есть ли у тензора bf16 row-major хранилище (активации/веса).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn as_cuda_bf16_rows_opt(
+        &self,
+    ) -> Option<&cudarc::driver::CudaSlice<half::bf16>> {
+        match &self.inner {
+            TensorInner::CudaBF16Rows(b) => Some(b),
+            TensorInner::CudaBF16RowsPooled(b) => Some(b.as_slice()),
+            _ => None,
         }
     }
 
@@ -686,6 +719,7 @@ impl Tensor {
             TensorInner::CudaF16(_)
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
+            | TensorInner::CudaBF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -1043,6 +1077,40 @@ pub struct GdnBatchGeom {
     pub eps: f32,
 }
 
+/// Запрос на быстрый W4A4-путь MoE Qwen4 через cuBLASLt FP4 block-scaled
+/// (только CUDA sm120+; остальные бэкенды возвращают false и идут общим
+/// путём). Все строки активаций/выходов — в групповом порядке экспертов
+/// (offs_host[e]..offs_host[e+1]).
+pub struct MoeLtRequest<'a> {
+    pub x: &'a Tensor, // [t, h] f32 (вход MoE)
+    pub gate_bank: &'a Tensor,
+    pub gate_scales: &'a Tensor,
+    pub up_bank: &'a Tensor,
+    pub up_scales: &'a Tensor,
+    pub down_bank: &'a Tensor,
+    pub down_scales: &'a Tensor,
+    pub gate_alpha: &'a [f32],
+    pub up_alpha: &'a [f32],
+    pub down_alpha: &'a [f32],
+    pub gate_input_scale: f32,
+    pub up_input_scale: f32,
+    pub down_input_scale: f32,
+    pub offs: &'a Tensor, // f32 [E+1] границы групп (число слотов)
+    pub slots: &'a Tensor, // f32 [total] slot id по группам
+    pub inv: &'a Tensor, // f32 [total] slot id -> позиция в групповом порядке
+    pub wts: &'a Tensor, // f32 [t, top_k]
+    pub shared: &'a Tensor, // f32 [t, h]
+    pub out: &'a Tensor, // f32 [t, h] (выход; уже с shared)
+    pub e_count: usize,
+    pub t: usize,
+    pub h: usize,
+    pub inter: usize,
+    pub top_k: usize,
+    pub total: usize,
+    pub offs_host: &'a [usize], // [E+1]
+    pub pad_off: &'a [u64], // [E+1] префикс pad128(n_e)
+}
+
 pub trait Backend: Send + Sync {
     /// Allocate a zero-initialized tensor of `shape`.
     fn zeros(&self, shape: Vec<usize>) -> Result<Tensor, BackendError>;
@@ -1144,6 +1212,20 @@ pub trait Backend: Send + Sync {
         Err(BackendError::UnsupportedFormat(
             "from_cpu_packed: бэкенд не умеет упакованные веса".into(),
         ))
+    }
+
+    /// Поддерживает ли бэкенд быстрый W4A4 MoE через cuBLASLt FP4.
+    fn supports_nvfp4_lt(&self) -> bool {
+        false
+    }
+
+    /// Быстрый prefill-MoE Qwen4 на cuBLASLt FP4 block-scaled (W4A4).
+    /// `Ok(false)` — бэкенд/режим не подходит, вызывающий идёт общим путём.
+    fn moe_experts_nvfp4_lt(
+        &self,
+        _req: &MoeLtRequest<'_>,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
     }
 
     /// Эксперты MoE с дисковым тиром (Swiftlet-подход): тензор-хэндл, данные
@@ -3253,6 +3335,124 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Оценки блоков QSA через тензорные ядра (bf16 cuBLAS): scores = scale·Σ_h relu(q_h·pooledᵀ).
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_scores_gemm(
+        &self,
+        _q: &Tensor,
+        _pooled: &Tensor,
+        _scores: &Tensor,
+        _nb: usize,
+        _sb: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _scale: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Плотная маска QSA [rows, tkv] для cuBLAS-внимания: -1e9 кроме
+    /// выбранных блоков sel [rows, topk] и хвоста [blk_vis*ratio, visible).
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_mask_dense(
+        &self,
+        _sel: &Tensor,
+        _mask: &Tensor,
+        _rows: usize,
+        _row0: usize,
+        _tkv: usize,
+        _pos0_abs: usize,
+        _ratio: usize,
+        _topk: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "qsa_mask_dense: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// Чисто каузальная маска [rows, tkv] (все блоки видны, выбор не нужен).
+    fn qsa_mask_causal(
+        &self,
+        _mask: &Tensor,
+        _rows: usize,
+        _row0: usize,
+        _tkv: usize,
+        _pos0_abs: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "qsa_mask_causal: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// PLE-гейт: sig = sigmoid(copysign(sqrt(|g|),g)), g = mean_h norm_key(key)·norm_query(x)/sqrt(h).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_gate_sigmoid(
+        &self,
+        _key: &Tensor,
+        _x: &Tensor,
+        _norm_key: &Tensor,
+        _norm_query: &Tensor,
+        _sig: &Tensor,
+        _t: usize,
+        _width: usize,
+        _h: usize,
+        _hc: usize,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// PLE scatter+norm: normed[t,c*h+i] = RMSNorm_h(val[t,i]*sig[t,c])*(1+w).
+    #[allow(clippy::too_many_arguments)]
+    fn ple_scatter_norm(
+        &self,
+        _val: &Tensor,
+        _sig: &Tensor,
+        _norm_w: &Tensor,
+        _normed: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// PLE conv+silu+residual: out = silu(conv(normed, ring)) + val*sig.
+    #[allow(clippy::too_many_arguments)]
+    fn ple_conv_silu_add_res(
+        &self,
+        _normed: &Tensor,
+        _ring: &Tensor,
+        _conv_w: &Tensor,
+        _val: &Tensor,
+        _sig: &Tensor,
+        _out: &Tensor,
+        _t: usize,
+        _width: usize,
+        _h: usize,
+        _hc: usize,
+        _k: usize,
+        _dil: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// HC up-mix эпилог: mixed = (1/hc)·Σ_c sigmoid(mix)·normed.
+    /// `Ok(false)` — не поддержано (старый путь sigmoid_mul + sum_rows).
+    fn hc_mix_sigmoid_sum(
+        &self,
+        _mix: &Tensor,
+        _normed: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _width: usize,
+        _h: usize,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// Батч-эмбеддинг Qwen4: out[t, c*h + j] = table[ids[t], j] для всех hc
     /// потоков (раскладка residual-потоков). `Ok(false)` — бэкенд не умеет,
     /// вызывающий делает старый путь через хост.
@@ -3628,6 +3828,27 @@ pub trait Backend: Send + Sync {
     /// (y = x̂·(1+w), как Qwen4ExpTextRMSNorm), иначе y = x̂·w.
     /// Дефолт — не поддержано (CUDA считает ядром; host-эталон живёт в
     /// `qwen4_ops::rmsnorm_grouped_1p`).
+    /// Аллокация bf16 row-major активаций из пула (view/клон — shallow Arc).
+    fn empty_bf16_rows(&self, _shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "empty_bf16_rows: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// RMSNorm по группам с выходом в bf16 (`y` — bf16 row-major).
+    /// `Ok(false)` — не поддержано, вызывающий идёт f32-путём.
+    fn rmsnorm_grouped_bf16(
+        &self,
+        _x: &Tensor,
+        _w: &Tensor,
+        _y: &Tensor,
+        _group: usize,
+        _eps: f32,
+        _one_plus: bool,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     fn rmsnorm_grouped(
         &self,
         _x: &Tensor,

@@ -202,9 +202,26 @@ pub enum DevExperts {
     },
 }
 
+/// Метаданные быстрого W4A4-пути MoE (cuBLASLt FP4 block-scaled, CUDA sm120+):
+/// тайловые скейлы весов, host-альфы (input_scale*weight_scale_2) и
+/// статические input_scale (None — у экспертов разные, путь выключается).
+pub struct DevMoeLt {
+    pub gate_scales: Tensor,
+    pub up_scales: Tensor,
+    pub down_scales: Tensor,
+    pub gate_alpha: Vec<f32>,
+    pub up_alpha: Vec<f32>,
+    pub down_alpha: Vec<f32>,
+    pub gate_input_scale: f32,
+    pub up_input_scale: f32,
+    pub down_input_scale: f32,
+}
+
 pub struct DevMoe {
     pub gate: Tensor, // роутер [E, h]
     pub experts: DevExperts,
+    /// Быстрый prefill-путь W4A4 (CUDA sm120+); None — общий путь.
+    pub lt: Option<DevMoeLt>,
     pub shared_gate: Tensor, // [si, h]
     pub shared_up: Tensor,
     /// Совмещённые [gate; up] ([2·si, h]) — один GEMM + silu_mul_fused.
@@ -466,28 +483,54 @@ impl DevModel {
     ) -> Result<(Tensor, Option<Tensor>), BackendError> {
         let width = hc * h;
         let lowrank = self.cfg.hc_lowrank;
-        let mut normed = b.empty(vec![t, width])?;
-        norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
-        let mut ds = b.empty(vec![t, lowrank])?;
         let scale = 1.0 / hc as f32;
-        if !b.gemm_nt_scale_silu(&normed, &w.down, &ds, scale)? {
+        // Prefill: normed храним в bf16 (вдвое меньше трафика в down-микшере
+        // и inject; без отдельного cast-ядра под cuBLAS). Decode остаётся f32.
+        let mut normed_bf: Option<Tensor> = None;
+        let mut normed_f32: Option<Tensor> = None;
+        if t >= 32 {
+            if let Ok(tb) = b.empty_bf16_rows(vec![t, width]) {
+                if b.rmsnorm_grouped_bf16(x, &w.norm, &tb, h, eps, true)? {
+                    normed_bf = Some(tb);
+                }
+            }
+        }
+        if normed_bf.is_none() {
+            let mut normed = b.empty(vec![t, width])?;
+            norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
+            normed_f32 = Some(normed);
+        }
+        let normed_ref: &Tensor = normed_bf.as_ref().or(normed_f32.as_ref()).unwrap();
+        let mut ds = b.empty(vec![t, lowrank])?;
+        if normed_bf.is_some() {
             let mut d = b.empty(vec![t, lowrank])?;
-            gemm_nt(b, &normed, &w.down, &mut d)?;
+            gemm_nt(b, normed_ref, &w.down, &mut d)?;
+            b.scale_silu(&d, &mut ds, scale)?;
+        } else if !b.gemm_nt_scale_silu(normed_ref, &w.down, &mut ds, scale)? {
+            let mut d = b.empty(vec![t, lowrank])?;
+            gemm_nt(b, normed_ref, &w.down, &mut d)?;
             b.scale_silu(&d, &mut ds, scale)?;
         }
         let mut mixed = b.empty(vec![t, h])?;
-        if !b.hc_up_mix(&ds, &w.up, &normed, &mixed, t, width, h, hc)? {
+        if !b.hc_up_mix(&ds, &w.up, normed_ref, &mut mixed, t, width, h, hc)? {
             let mut mix = b.empty(vec![t, width])?;
             gemm_nt(b, &ds, &w.up, &mut mix)?;
-            let mut prod = b.empty(vec![t, width])?;
-            b.sigmoid_mul(&normed, &mix, &mut prod)?;
-            let prod2 = prod.view_offset(vec![t * hc, h], 0);
-            b.sum_rows_grouped_scaled(&prod2, &mut mixed, hc, scale)?;
+            if !b.hc_mix_sigmoid_sum(&mix, normed_ref, &mut mixed, t, width, h, hc)? {
+                if normed_bf.is_some() {
+                    return Err(BackendError::UnsupportedFormat(
+                        "hc_mix_sigmoid_sum(bf16 normed): бэкенд не умеет".into(),
+                    ));
+                }
+                let mut prod = b.empty(vec![t, width])?;
+                b.sigmoid_mul(normed_ref, &mix, &mut prod)?;
+                let prod2 = prod.view_offset(vec![t * hc, h], 0);
+                b.sum_rows_grouped_scaled(&prod2, &mut mixed, hc, scale)?;
+            }
         }
         if w.inject.is_none() {
             return Ok((mixed, None));
         }
-        Ok((mixed, Some(normed)))
+        Ok((mixed, Some(normed_ref.clone())))
     }
 
     /// Fused inject: x + hc_scatter(block, 2·sigmoid((normed·inject_wᵀ)/hc)).
@@ -550,14 +593,77 @@ impl DevModel {
         // key = norm_key(Wk·emb); q = norm_query(x)
         let mut key = b.empty(vec![t, width])?;
         gemm_nt(b, emb, &w.key_proj, &mut key)?;
+        if t >= 32 && st.is_some() {
+            let mut sig = b.empty(vec![t, hc])?;
+            if b.ple_gate_sigmoid(
+                &key,
+                x,
+                &w.norm_key,
+                &w.norm_query,
+                &sig,
+                t,
+                width,
+                h,
+                hc,
+                eps,
+            )? {
+                let mut val = b.empty(vec![t, h])?;
+                gemm_nt(b, emb, &w.value_proj, &mut val)?;
+                let mut normed = b.empty(vec![t, width])?;
+                if !b.ple_scatter_norm(
+                    &val,
+                    &sig,
+                    &w.norm_conv,
+                    &mut normed,
+                    t,
+                    h,
+                    hc,
+                    eps,
+                )? {
+                    return Err(BackendError::UnsupportedFormat(
+                        "ple_scatter_norm: бэкенд не умеет (а ple_gate_sigmoid умеет)".into(),
+                    ));
+                }
+                let k = w.conv.shape()[2];
+                let dil = self.cfg.ngram_size;
+                let pad = (k - 1) * dil;
+                let mut out = b.empty(vec![t, width])?;
+                {
+                    let s = st.as_deref_mut().unwrap();
+                    if let Some(prev) = s.last_normed.as_ref() {
+                        let _ = prev;
+                    }
+                    if !b.ple_conv_silu_add_res(
+                        &normed,
+                        &s.ring,
+                        &w.conv,
+                        &val,
+                        &sig,
+                        &mut out,
+                        t,
+                        width,
+                        h,
+                        hc,
+                        k,
+                        dil,
+                    )? {
+                        return Err(BackendError::UnsupportedFormat(
+                            "ple_conv_silu_add_res: бэкенд не умеет".into(),
+                        ));
+                    }
+                    s.last_normed = Some(normed.clone());
+                    ple_advance_ring(b, &mut s.ring, &normed, t, width, pad)?;
+                }
+                return Ok(out);
+            }
+        }
+        // Fallback (CPU/Metal/малые t/тесты): прежняя цепочка.
         let mut key_n = b.empty(vec![t, width])?;
         norm_grouped(b, &key, &w.norm_key, &mut key_n, h, eps, true)?;
         let mut val = b.empty(vec![t, h])?;
         gemm_nt(b, emb, &w.value_proj, &mut val)?;
         let mut q = b.empty(vec![t, width])?;
         norm_grouped(b, x, &w.norm_query, &mut q, h, eps, true)?;
-        // gate[t,s] = Σ_{i<h} key·q / √h — СКАЛЯР на поток (свёртка по последней
-        // оси внутри потока): prod [t·hc, h] × ones[1,h] через gemm_nt.
         let mut prod = b.empty(vec![t, width])?;
         b.mul(&key_n, &q, &mut prod)?;
         let prod2 = prod.view_offset(vec![t * hc, h], 0);
@@ -566,7 +672,6 @@ impl DevModel {
         gemm_nt(b, &prod2, &ones, &mut g2)?;
         let mut g2s = b.empty(vec![t * hc, 1])?;
         b.scale(&g2, &mut g2s, 1.0 / (h as f32).sqrt())?;
-        // |g| = sqrt(g²), clamp ≥1e-6, sign = g/|g| → gate = sign·√|g|
         let mut sq = b.empty(vec![t * hc, 1])?;
         b.mul(&g2s, &g2s, &mut sq)?;
         let mut a = b.empty(vec![t * hc, 1])?;
@@ -582,10 +687,8 @@ impl DevModel {
         let mut sig1 = b.empty(vec![t * hc, 1])?;
         b.sigmoid(&gate, &mut sig1)?;
         let sig = sig1.view_offset(vec![t, hc], 0);
-        // gated = sig [t,hc] × value [t,h] → [t, hc*h]
         let mut gated = b.empty(vec![t, width])?;
         b.hc_scatter(&val, &sig, &mut gated)?;
-        // norm_conv → dilated depthwise conv (k=4, d=ngram_size) → silu
         let mut normed = b.empty(vec![t, width])?;
         norm_grouped(b, &gated, &w.norm_conv, &mut normed, h, eps, true)?;
         if let Some(s) = st.as_deref_mut() {
@@ -594,11 +697,6 @@ impl DevModel {
         let k = w.conv.shape()[2];
         let dil = self.cfg.ngram_size;
         let pad = (k - 1) * dil;
-        // conv1d_groups ждёт TIME-MAJOR [B, T, C]: слева pad строк истории
-        // (кольцо предыдущих normed-строк; на старте — нули).
-        // Весь conv на устройстве: история (ring) и новые normed-строки
-        // копируются в conv_in без D2H/H2D (префилл 2100 раньше гонял
-        // ~400 МБ host-кругов на слой).
         let pad_rows = pad * width;
         let mut conv_in = b.empty(vec![1, t + pad, width])?;
         if let Some(s) = st.as_deref() {
@@ -1037,11 +1135,96 @@ impl DevModel {
                     b.rope_head(&iqn3, &ct, &st, &iqr3, w.idx_heads, rot)?;
                 }
                 let q_idx = iqr;
-                // выбор блоков и разреженное внимание по чанкам запросов
-                let mut out_sp = b.empty(vec![t, nh * hd])?;
-                let chunk = 256usize.min(t.max(1));
                 let qw = w.idx_heads * idx_dim;
                 let nb_total = qs.nblocks;
+                let chunk = 256usize.min(t.max(1));
+                // Префилл на cuBLAS-внимании с плотной маской (выбранные
+                // блоки QSA + каузальный хвост): тензорные ядра вместо
+                // скалярного qsa_sparse_attn. Бюджет маски/скоринга — до
+                // 24M ячеек (~96 МБ маски); дальше — прежний разреженный путь.
+                let dense_ok = t >= 32
+                    && (t as u64).saturating_mul(tkv as u64) <= 24_000_000;
+                if dense_ok {
+                    let mut mask = b.empty(vec![t, tkv])?;
+                    let all_visible = (kindex + t) / ratio <= block_topk;
+                    if all_visible {
+                        b.qsa_mask_causal(&mask, t, 0, tkv, kindex)?;
+                    } else {
+                        for c0 in (0..t).step_by(chunk) {
+                            let c1 = (c0 + chunk).min(t);
+                            let c = c1 - c0;
+                            let pos0_abs = kindex + c0;
+                            let nb_use = ((pos0_abs + c) / ratio).min(nb_total);
+                            let q_chunk_owned;
+                            let q_chunk: &Tensor = if c0 == 0 && c == t {
+                                &q_idx
+                            } else {
+                                q_chunk_owned = b.empty(vec![c, qw])?;
+                                b.copy_range(&q_idx, c0 * qw, &q_chunk_owned, 0, c * qw)?;
+                                &q_chunk_owned
+                            };
+                            let sel = b.empty(vec![c, block_topk])?;
+                            if nb_use > 0 {
+                                let pooled_use = qs.pooled.view_restricted(vec![nb_use, idx_dim]);
+                                let nb_alloc = nb_use.div_ceil(256) * 256;
+                                let scores = b.empty(vec![c, nb_alloc])?;
+                                if !b.qsa_scores_gemm(
+                                    q_chunk,
+                                    &pooled_use,
+                                    &scores,
+                                    nb_use,
+                                    nb_alloc,
+                                    w.idx_heads,
+                                    idx_dim,
+                                    1.0 / (idx_dim as f32).sqrt(),
+                                )? {
+                                    b.qsa_scores(
+                                        q_chunk,
+                                        &pooled_use,
+                                        &scores,
+                                        nb_use,
+                                        w.idx_heads,
+                                        idx_dim,
+                                        1.0 / (idx_dim as f32).sqrt(),
+                                    )?;
+                                }
+                                b.qsa_select(
+                                    &scores,
+                                    nb_use,
+                                    &sel,
+                                    pos0_abs,
+                                    ratio,
+                                    block_topk,
+                                )?;
+                            }
+                            b.qsa_mask_dense(
+                                &sel,
+                                &mask,
+                                c,
+                                c0,
+                                tkv,
+                                pos0_abs,
+                                ratio,
+                                block_topk,
+                            )?;
+                        }
+                    }
+                    let q3 = qn.view(vec![1, t, nh * hd]);
+                    let mut o = b.empty(vec![1, t, nh * hd])?;
+                    b.attn_ar(
+                        &q3,
+                        &cache.view(),
+                        &cache.view_v(),
+                        Some(&mask),
+                        &mut o,
+                        nh,
+                        w.n_kv,
+                        hd,
+                    )?;
+                    o.view(vec![t, nh * hd])
+                } else {
+                // выбор блоков и разреженное внимание по чанкам запросов
+                let mut out_sp = b.empty(vec![t, nh * hd])?;
                 for c0 in (0..t).step_by(chunk) {
                     let c1 = (c0 + chunk).min(t);
                     let c = c1 - c0;
@@ -1062,15 +1245,26 @@ impl DevModel {
                         // брался из пула и не аллоцировался на каждый токен.
                         let nb_alloc = nb_use.div_ceil(256) * 256;
                         let scores = b.empty(vec![c, nb_alloc])?;
-                        b.qsa_scores(
+                        if !b.qsa_scores_gemm(
                             q_chunk,
                             &pooled_use,
                             &scores,
                             nb_use,
+                            nb_alloc,
                             w.idx_heads,
                             idx_dim,
                             1.0 / (idx_dim as f32).sqrt(),
-                        )?;
+                        )? {
+                            b.qsa_scores(
+                                q_chunk,
+                                &pooled_use,
+                                &scores,
+                                nb_use,
+                                w.idx_heads,
+                                idx_dim,
+                                1.0 / (idx_dim as f32).sqrt(),
+                            )?;
+                        }
                         b.qsa_select(&scores, nb_use, &sel, pos0_abs, ratio, block_topk)?;
                     }
                     b.qsa_attn(
@@ -1089,6 +1283,7 @@ impl DevModel {
                     )?;
                 }
                 out_sp
+                }
             } else {
                 let q3 = qn.view(vec![1, t, nh * hd]);
                 let mask_t = if t > 1 {
@@ -1447,24 +1642,73 @@ impl DevModel {
                         counts[e] += 1;
                     }
                     let mut offs_f = vec![0.0f32; e_count + 1];
+                    let mut offs_host = vec![0usize; e_count + 1];
                     let mut acc = 0usize;
                     for e in 0..e_count {
                         offs_f[e] = acc as f32;
+                        offs_host[e] = acc;
                         acc += counts[e];
                     }
                     offs_f[e_count] = acc as f32;
+                    offs_host[e_count] = acc;
                     let mut cur: Vec<usize> =
                         offs_f[..e_count].iter().map(|&v| v as usize).collect();
                     let mut slots_f = vec![0.0f32; total];
+                    let mut inv_f = vec![0.0f32; total];
                     for (slot, &id) in ids_v.iter().enumerate() {
                         let e = id as usize;
-                        slots_f[cur[e]] = slot as f32;
+                        let pos = cur[e];
+                        slots_f[pos] = slot as f32;
+                        inv_f[slot] = pos as f32;
                         cur[e] += 1;
                     }
                     let max_n = counts.iter().copied().max().unwrap_or(0);
                     let max_tiles = max_n.div_ceil(64).max(1);
                     let offs_t = b.from_cpu_f32(&offs_f, vec![e_count + 1])?;
                     let slots_t = b.from_cpu_f32(&slots_f, vec![total])?;
+                    // Быстрый prefill-путь W4A4 (cuBLASLt FP4 block-scaled):
+                    // результат сразу включает shared-эксперта.
+                    if let Some(lt) = w.lt.as_ref() {
+                        let mut pad_off = vec![0u64; e_count + 1];
+                        for e in 0..e_count {
+                            let np = counts[e].div_ceil(128) * 128;
+                            pad_off[e + 1] = pad_off[e] + np as u64;
+                        }
+                        let inv_t = b.from_cpu_f32(&inv_f, vec![total])?;
+                        let out = b.empty(vec![t, h])?;
+                        let req = crate::backend::MoeLtRequest {
+                            x,
+                            gate_bank: gate,
+                            gate_scales: &lt.gate_scales,
+                            up_bank: up,
+                            up_scales: &lt.up_scales,
+                            down_bank: down,
+                            down_scales: &lt.down_scales,
+                            gate_alpha: &lt.gate_alpha,
+                            up_alpha: &lt.up_alpha,
+                            down_alpha: &lt.down_alpha,
+                            gate_input_scale: lt.gate_input_scale,
+                            up_input_scale: lt.up_input_scale,
+                            down_input_scale: lt.down_input_scale,
+                            offs: &offs_t,
+                            slots: &slots_t,
+                            inv: &inv_t,
+                            wts: &wts,
+                            shared: &shared,
+                            out: &out,
+                            e_count,
+                            t,
+                            h,
+                            inter,
+                            top_k: w.top_k,
+                            total,
+                            offs_host: &offs_host,
+                            pad_off: &pad_off,
+                        };
+                        if b.moe_experts_nvfp4_lt(&req)? {
+                            return Ok(out);
+                        }
+                    }
                     let mut gate_y = b.empty(vec![total, inter])?;
                     b.moe_grouped_gemm_nvfp4(
                         x, gate, gate_gs, &offs_t, &slots_t, &gate_y, e_count, inter,

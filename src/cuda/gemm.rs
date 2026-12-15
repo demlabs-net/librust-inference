@@ -56,6 +56,12 @@ macro_rules! cuda_backend_gemm {
             }
             return self.gemm_rows_q(a, &w.data, w.fmt, w.row_bytes, c, m, k, n);
         }
+        // bf16-активация × bf16-row веса: cuBLAS bf16 напрямую, без cast-ядра.
+        if let Some(a_bf) = a.as_cuda_bf16_rows_opt() {
+            if let crate::backend::TensorInner::CudaBF16Rows(wb) = &b.inner {
+                return self.gemm_bf16_rows_raw(a_bf, wb, c, m, k, n);
+            }
+        }
         // IQ3_S / IQ4_NL как НЕ-экспертные веса (чистый IQ4_NL-файл, attn
         // IQ3_S): раньше у них не было gemm-пути вообще — паника в as_cuda().
         if let crate::backend::TensorInner::CudaIq3S(bp) = &b.inner {

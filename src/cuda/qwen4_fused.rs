@@ -240,7 +240,12 @@ macro_rules! cuda_backend_qwen4_fused {
             let TensorInner::CudaBF16Rows(wb) = &inject_w.inner else {
                 return Ok(false);
             };
-            if !is_cuda_f32(normed) || !is_cuda_f32(x) || !is_cuda_f32(block) || !is_cuda_f32(out) {
+            let norm_bf = normed.as_cuda_bf16_rows_opt();
+            if (!is_cuda_f32(normed) && norm_bf.is_none())
+                || !is_cuda_f32(x)
+                || !is_cuda_f32(block)
+                || !is_cuda_f32(out)
+            {
                 return Ok(false);
             }
             if t == 0 || hc == 0 || hc > 4 || h == 0 || !h.is_multiple_of(4) {
@@ -259,7 +264,11 @@ macro_rules! cuda_backend_qwen4_fused {
             if block.numel() < t * h {
                 return Ok(false);
             }
-            let f = self.function("hc_inject_add_f32")?;
+            let f = self.function(if norm_bf.is_some() {
+                "hc_inject_add_normbf16_f32"
+            } else {
+                "hc_inject_add_f32"
+            })?;
             let cfg = LaunchConfig {
                 grid_dim: (t as u32, 1, 1),
                 block_dim: (256, 1, 1),
@@ -267,7 +276,11 @@ macro_rules! cuda_backend_qwen4_fused {
             };
             let (t32, h32, hc32) = (t as i32, h as i32, hc as i32);
             let mut la = self.launcher(&f);
-            la.arg(normed.as_cuda());
+            if let Some(nb) = norm_bf {
+                la.arg(nb);
+            } else {
+                la.arg(normed.as_cuda());
+            }
             la.arg(wb);
             la.arg(x.as_cuda());
             la.arg(block.as_cuda());
@@ -584,14 +597,27 @@ macro_rules! cuda_backend_qwen4_fused {
             self.gdn_l2norm_rows(&y, &y, t, k_dim, segs, conv_dim, 1e-6)?;
             // 3) delta-rule по упакованному q|k|v, ssm на месте
             let out = self.empty(vec![t, hv, vdim])?;
-            let fb = self.function("gdn_qwen4_delta_packed_f32")?;
-            let cfg_b = LaunchConfig {
-                grid_dim: (hv as u32, (vdim / 16) as u32, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: ((16 * vdim + 2 * vdim + 2) * 4) as u32,
-            };
             let (hk32, hv32, s32) = (hk as i32, hv as i32, vdim as i32);
             let (qo, ko, vo, ins) = (0i32, nk as i32, (2 * nk) as i32, conv_dim as i32);
+            let use_v2 = vdim == 128 && vdim % 32 == 0;
+            let fb = self.function(if use_v2 {
+                "gdn_qwen4_delta_packed_v2_f32"
+            } else {
+                "gdn_qwen4_delta_packed_f32"
+            })?;
+            let cfg_b = if use_v2 {
+                LaunchConfig {
+                    grid_dim: (hv as u32, (vdim / 32) as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: ((2 * vdim + 2) * 4) as u32,
+                }
+            } else {
+                LaunchConfig {
+                    grid_dim: (hv as u32, (vdim / 16) as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: ((16 * vdim + 2 * vdim + 2) * 4) as u32,
+                }
+            };
             let mut lb = self.launcher(&fb);
             lb.arg(y.as_cuda());
             lb.arg(g.as_cuda());
@@ -745,5 +771,406 @@ macro_rules! cuda_backend_qwen4_fused {
             unsafe { la.launch(cfg) }.map_err(map_err)?;
             Ok(true)
         }
+        fn ple_gate_sigmoid(
+            &self,
+            key: &Tensor,
+            x: &Tensor,
+            norm_key: &Tensor,
+            norm_query: &Tensor,
+            sig: &Tensor,
+            t: usize,
+            width: usize,
+            h: usize,
+            hc: usize,
+            eps: f32,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(key) || !is_cuda_f32(x) || !is_cuda_f32(norm_key)
+                || !is_cuda_f32(norm_query) || !is_cuda_f32(sig)
+            {
+                return Ok(false);
+            }
+            if t == 0 || h == 0 || hc == 0 || width != hc * h || h > 65535 {
+                return Ok(false);
+            }
+            if key.numel() < t * width || x.numel() < t * width
+                || norm_key.numel() < width || norm_query.numel() < width
+                || sig.numel() < t * hc
+            {
+                return Ok(false);
+            }
+            let f = self.function("ple_gate_sigmoid_f32")?;
+            let block = h.next_power_of_two().clamp(64, 256);
+            let cfg = LaunchConfig {
+                grid_dim: (t as u32, hc as u32, 1),
+                block_dim: (block as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (t32, w32, h32, hc32) = (t as i32, width as i32, h as i32, hc as i32);
+            let mut la = self.launcher(&f);
+            la.arg(key.as_cuda());
+            la.arg(x.as_cuda());
+            la.arg(norm_key.as_cuda());
+            la.arg(norm_query.as_cuda());
+            la.arg(sig.as_cuda());
+            la.arg(&t32);
+            la.arg(&w32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&eps);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        fn ple_scatter_norm(
+            &self,
+            val: &Tensor,
+            sig: &Tensor,
+            norm_w: &Tensor,
+            normed: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            eps: f32,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(val) || !is_cuda_f32(sig) || !is_cuda_f32(norm_w)
+                || !is_cuda_f32(normed)
+            {
+                return Ok(false);
+            }
+            let width = hc * h;
+            if t == 0 || h == 0 || hc == 0 || h > 65535 {
+                return Ok(false);
+            }
+            if val.numel() < t * h || sig.numel() < t * hc || norm_w.numel() < width
+                || normed.numel() < t * width
+            {
+                return Ok(false);
+            }
+            let f = self.function("ple_scatter_norm_f32")?;
+            let block = h.next_power_of_two().clamp(64, 256);
+            let cfg = LaunchConfig {
+                grid_dim: (t as u32, hc as u32, 1),
+                block_dim: (block as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (t32, h32, hc32) = (t as i32, h as i32, hc as i32);
+            let mut la = self.launcher(&f);
+            la.arg(val.as_cuda());
+            la.arg(sig.as_cuda());
+            la.arg(norm_w.as_cuda());
+            la.arg(normed.as_cuda());
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&eps);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        fn ple_conv_silu_add_res(
+            &self,
+            normed: &Tensor,
+            ring: &Tensor,
+            conv_w: &Tensor,
+            val: &Tensor,
+            sig: &Tensor,
+            out: &Tensor,
+            t: usize,
+            width: usize,
+            h: usize,
+            hc: usize,
+            k: usize,
+            dil: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(normed) || !is_cuda_f32(ring) || !is_cuda_f32(conv_w)
+                || !is_cuda_f32(val) || !is_cuda_f32(sig) || !is_cuda_f32(out)
+            {
+                return Ok(false);
+            }
+            if t == 0 || width != hc * h || k < 2 || dil == 0 || conv_w.numel() < width * k {
+                return Ok(false);
+            }
+            let pad = (k - 1) * dil;
+            if ring.numel() < pad * width || normed.numel() < t * width
+                || val.numel() < t * h || sig.numel() < t * hc || out.numel() < t * width
+            {
+                return Ok(false);
+            }
+            let f = self.function("ple_conv_silu_add_res_f32")?;
+            let cfg = LaunchConfig::for_num_elems((t * width) as u32);
+            let (t32, w32, h32, hc32, k32, d32) = (
+                t as i32,
+                width as i32,
+                h as i32,
+                hc as i32,
+                k as i32,
+                dil as i32,
+            );
+            let mut la = self.launcher(&f);
+            la.arg(normed.as_cuda());
+            la.arg(ring.as_cuda());
+            la.arg(conv_w.as_cuda());
+            la.arg(val.as_cuda());
+            la.arg(sig.as_cuda());
+            la.arg(out.as_cuda());
+            la.arg(&t32);
+            la.arg(&w32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&k32);
+            la.arg(&d32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        fn rmsnorm_grouped_bf16(
+            &self,
+            x: &Tensor,
+            w: &Tensor,
+            y: &Tensor,
+            group: usize,
+            eps: f32,
+            one_plus: bool,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(x) || !is_cuda_f32(w) {
+                return Ok(false);
+            }
+            let Some(yb) = y.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            if x.shape().len() != 2 || y.shape() != x.shape() || w.numel() < x.shape()[1] {
+                return Ok(false);
+            }
+            let (rows, width) = (x.shape()[0], x.shape()[1]);
+            if group == 0 || !width.is_multiple_of(group) || y.numel() < rows * width {
+                return Ok(false);
+            }
+            let f = self.function("rmsnorm_grouped_bf16_f32")?;
+            let block = group.next_power_of_two().clamp(64, 256);
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, (width / group) as u32, 1),
+                block_dim: (block as u32, 1, 1),
+                shared_mem_bytes: (block * 4) as u32,
+            };
+            let (r32, w32, g32) = (rows as i32, width as i32, group as i32);
+            let one32 = i32::from(one_plus);
+            let mut la = self.launcher(&f);
+            la.arg(x.as_cuda());
+            la.arg(w.as_cuda());
+            la.arg(yb);
+            la.arg(&r32);
+            la.arg(&w32);
+            la.arg(&g32);
+            la.arg(&eps);
+            la.arg(&one32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        fn qsa_scores_gemm(
+            &self,
+            q: &Tensor,
+            pooled: &Tensor,
+            scores: &Tensor,
+            nb: usize,
+            sb: usize,
+            heads: usize,
+            idx_dim: usize,
+            scale: f32,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(q) || !is_cuda_f32(pooled) || !is_cuda_f32(scores) {
+                return Ok(false);
+            }
+            if q.shape().len() != 2 || pooled.shape().len() != 2 {
+                return Ok(false);
+            }
+            let rows = q.shape()[0];
+            if q.shape()[1] != heads * idx_dim
+                || pooled.shape()[1] != idx_dim
+                || pooled.shape()[0] < nb
+                || nb == 0
+                || rows == 0
+                || scores.numel() < rows * sb
+                || sb < nb
+                || idx_dim % 8 != 0
+            {
+                return Ok(false);
+            }
+            // pooled [nb, idx_dim] -> bf16 (в пуле); временный score [rows, nb].
+            let pooled_bf = self.cast_bf16(pooled)?;
+            let tmp = <Self as Backend>::empty(self, vec![rows, nb])?;
+            let mut qhead = self.take_pooled_bf16(rows * idx_dim)?;
+            let mut ok = true;
+            for head in 0..heads {
+                let f = self.function("qsa_extract_head_cast_bf16")?;
+                let cfg = LaunchConfig::for_num_elems((rows * idx_dim) as u32);
+                let (r32, h32, d32, hh32) =
+                    (rows as i32, heads as i32, idx_dim as i32, head as i32);
+                {
+                    let mut la = self.launcher(&f);
+                    la.arg(q.as_cuda());
+                    la.arg(&mut qhead);
+                    la.arg(&r32);
+                    la.arg(&h32);
+                    la.arg(&d32);
+                    la.arg(&hh32);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                }
+                self.gemm_bf16_rows_raw(&qhead, &pooled_bf, &tmp, rows, idx_dim, nb)?;
+                let f2 = self.function("qsa_relu_add_f32")?;
+                let cfg2 = LaunchConfig::for_num_elems((rows * nb) as u32);
+                let (nb32, sb32, first) =
+                    (nb as i32, sb as i32, if head == 0 { 1i32 } else { 0i32 });
+                let mut la = self.launcher(&f2);
+                la.arg(tmp.as_cuda());
+                la.arg(scores.as_cuda());
+                la.arg(&r32);
+                la.arg(&nb32);
+                la.arg(&sb32);
+                la.arg(&scale);
+                la.arg(&first);
+                unsafe { la.launch(cfg2) }.map_err(map_err)?;
+            }
+            let _ = &mut ok;
+            self.pool_a_scratch(KernA::BF16(qhead));
+            self.pool_a_scratch(KernA::BF16(pooled_bf));
+            Ok(true)
+        }
+
+        fn qsa_mask_dense(
+            &self,
+            sel: &Tensor,
+            mask: &Tensor,
+            rows: usize,
+            row0: usize,
+            tkv: usize,
+            pos0_abs: usize,
+            ratio: usize,
+            topk: usize,
+        ) -> Result<(), BackendError> {
+            if !is_cuda_f32(sel) || !is_cuda_f32(mask) || rows == 0 || tkv == 0 {
+                return Err(BackendError::UnsupportedFormat(
+                    "qsa_mask_dense: нужны f32 CUDA sel/mask".into(),
+                ));
+            }
+            if mask.numel() < (row0 + rows) * tkv || sel.numel() < rows * topk {
+                return Err(BackendError::Shape(format!(
+                    "qsa_mask_dense: mask {} sel {} rows={rows} row0={row0} tkv={tkv}",
+                    mask.numel(),
+                    sel.numel()
+                )));
+            }
+            let f = self.function("qsa_mask_dense_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (r32, r032, t32, p32, rat32, tk32) = (
+                rows as i32,
+                row0 as i32,
+                tkv as i32,
+                pos0_abs as i32,
+                ratio as i32,
+                topk as i32,
+            );
+            let mut la = self.launcher(&f);
+            la.arg(sel.as_cuda());
+            la.arg(mask.as_cuda());
+            la.arg(&r32);
+            la.arg(&r032);
+            la.arg(&t32);
+            la.arg(&p32);
+            la.arg(&rat32);
+            la.arg(&tk32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+        }
+
+        fn qsa_mask_causal(
+            &self,
+            mask: &Tensor,
+            rows: usize,
+            row0: usize,
+            tkv: usize,
+            pos0_abs: usize,
+        ) -> Result<(), BackendError> {
+            if !is_cuda_f32(mask) {
+                return Err(BackendError::UnsupportedFormat(
+                    "qsa_mask_causal: нужен f32 CUDA mask".into(),
+                ));
+            }
+            if mask.numel() < (row0 + rows) * tkv {
+                return Err(BackendError::Shape(format!(
+                    "qsa_mask_causal: mask {} rows={rows} row0={row0} tkv={tkv}",
+                    mask.numel()
+                )));
+            }
+            let f = self.function("qsa_mask_causal_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (r32, r032, t32, p32) = (
+                rows as i32,
+                row0 as i32,
+                tkv as i32,
+                pos0_abs as i32,
+            );
+            let mut la = self.launcher(&f);
+            la.arg(mask.as_cuda_mut());
+            la.arg(&r32);
+            la.arg(&r032);
+            la.arg(&t32);
+            la.arg(&p32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+        }
+
+        fn hc_mix_sigmoid_sum(
+            &self,
+            mix: &Tensor,
+            normed: &Tensor,
+            mixed: &Tensor,
+            t: usize,
+            width: usize,
+            h: usize,
+            hc: usize,
+        ) -> Result<bool, BackendError> {
+            let norm_bf = normed.as_cuda_bf16_rows_opt();
+            if !is_cuda_f32(mix)
+                || (!is_cuda_f32(normed) && norm_bf.is_none())
+                || !is_cuda_f32(mixed)
+            {
+                return Ok(false);
+            }
+            if t == 0 || h == 0 || hc == 0 || width != hc * h {
+                return Ok(false);
+            }
+            if mix.numel() < t * width || normed.numel() < t * width || mixed.numel() < t * h {
+                return Ok(false);
+            }
+            let f = self.function(if norm_bf.is_some() {
+                "hc_mix_sigmoid_sum_normbf16_f32"
+            } else {
+                "hc_mix_sigmoid_sum_f32"
+            })?;
+            let cfg = LaunchConfig::for_num_elems((t * h) as u32);
+            let (t32, w32, h32, hc32) = (t as i32, width as i32, h as i32, hc as i32);
+            let mut la = self.launcher(&f);
+            la.arg(mix.as_cuda());
+            if let Some(nb) = norm_bf {
+                la.arg(nb);
+            } else {
+                la.arg(normed.as_cuda());
+            }
+            la.arg(mixed.as_cuda_mut());
+            la.arg(&t32);
+            la.arg(&w32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
     };
 }

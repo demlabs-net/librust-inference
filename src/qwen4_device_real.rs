@@ -708,6 +708,7 @@ fn load_ple_table(
         shards,
         head_dim: hd,
         scale,
+        cache: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     })
 }
 

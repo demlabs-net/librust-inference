@@ -376,7 +376,20 @@ impl CudaBackend {
         self.stream.synchronize().map_err(map_err)
     }
 
+    /// Размер ёмкости пула: округляем вверх до ступени ~1/16 (не менее 4096
+    /// элементов), чтобы промпты с разным числом токенов попадали в один
+    /// бакет и не делали cuMemAllocAsync (десятки мс) на каждый слой.
+    fn pool_cap_n(n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let gran = (n / 16).next_power_of_two().max(4096);
+        n.div_ceil(gran) * gran
+    }
+
     fn take_pooled(&self, n: usize) -> Result<CudaSlice<f32>, BackendError> {
+        let n = Self::pool_cap_n(n);
+        let _req = n;
         let mut pool = lock_poison_resilient(&self.pool);
         if let Some(bucket) = pool.get_mut(&n)
             && let Some(s) = bucket.pop()
@@ -414,6 +427,7 @@ impl CudaBackend {
     /// `empty`, `from_cpu_f32`): `alloc_zeros` на 126 МБ-активациях стоил
     /// десятки мс zero-ядер на каждый промах пула.
     fn take_pooled_uninit(&self, n: usize) -> Result<CudaSlice<f32>, BackendError> {
+        let n = Self::pool_cap_n(n);
         let mut pool = lock_poison_resilient(&self.pool);
         if let Some(bucket) = pool.get_mut(&n)
             && let Some(s) = bucket.pop()

@@ -700,7 +700,8 @@ macro_rules! cuda_backend_upload {
                 Ok(crate::weights_map::dequant_f32(&wt))
             }
             crate::backend::TensorInner::CudaF16(b) => {
-                let raw: Vec<half::f16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                let mut raw: Vec<half::f16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                raw.truncate(t.numel());
                 let shape = t.shape();
                 if shape.len() == 2 && !raw.is_empty() && shape[1].is_multiple_of(32) {
                     let (rows, per) = (shape[0], shape[1]);
@@ -719,7 +720,8 @@ macro_rules! cuda_backend_upload {
                 }
             }
             crate::backend::TensorInner::CudaBF16(b) => {
-                let raw: Vec<half::bf16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                let mut raw: Vec<half::bf16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                raw.truncate(t.numel());
                 let shape = t.shape();
                 if shape.len() == 2 && !raw.is_empty() && shape[1].is_multiple_of(32) {
                     let (rows, per) = (shape[0], shape[1]);
@@ -738,7 +740,8 @@ macro_rules! cuda_backend_upload {
                 }
             }
             crate::backend::TensorInner::CudaBF16Rows(b) => {
-                let raw: Vec<half::bf16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                let mut raw: Vec<half::bf16> = self.stream.clone_dtoh(b).map_err(map_err)?;
+                raw.truncate(t.numel());
                 Ok(raw.into_iter().map(f32::from).collect())
             }
             crate::backend::TensorInner::CudaI8Row { data, scale } => {
@@ -970,7 +973,11 @@ macro_rules! cuda_backend_upload {
                 }
                 Ok(out)
             }
-            _ => self.stream.clone_dtoh(t.as_cuda()).map_err(map_err),
+            _ => {
+                let mut v = self.stream.clone_dtoh(t.as_cuda()).map_err(map_err)?;
+                v.truncate(t.numel());
+                Ok(v)
+            }
         }
     }
     };

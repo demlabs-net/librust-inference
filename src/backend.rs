@@ -3729,6 +3729,22 @@ pub trait Backend: Send + Sync {
         self.scale(&t2, y, 2.0)
     }
 
+    /// Fused HC up+mix: up=ds·W_upᵀ по потокам c, mixed=(1/hc)Σ sigmoid(up)·normed
+    /// (bf16-выход; ds f32, веса/normed bf16). false — фолбэк.
+    fn hc_up_mix_bf16_out(
+        &self,
+        _ds: &Tensor,
+        _w: &Tensor,
+        _normed: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _lr: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// HC mix с bf16-выходом: mixed[t,h] = sum_c sigmoid(mix)*normed / hc,
     /// mix/normed bf16, результат bf16.
     fn hc_mix_sigmoid_sum_bf16_out(

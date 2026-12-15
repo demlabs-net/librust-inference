@@ -778,8 +778,10 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
     int q_off, int k_off, int v_off, int in_stride)
 {
     const int CH = 16;
-    extern __shared__ float sqk[];
-    float* seg = sqk + CH * 2 * s;
+    extern __shared__ float gdn_smem[];
+    float* sqk = gdn_smem;
+    float* sv = sqk + CH * 2 * s;
+    float* seg = sv + CH * s;
     float* sbeta = seg + CH;
     const int h = blockIdx.x;
     if (h >= hv) return;
@@ -811,12 +813,14 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
             const float* row = qkv + (size_t)(t0 + tt) * (size_t)in_stride;
             const float* qr = row + q_off + hq * s;
             const float* kr = row + k_off + hq * s;
+            const float* vr = row + v_off + h * s;
             float qv[4], kv[4];
             #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
                 const int d = lane + 32 * kk;
                 qv[kk] = (d < s) ? qr[d] : 0.0f;
                 kv[kk] = (d < s) ? kr[d] : 0.0f;
+                if (d < s) sv[tt * s + d] = vr[d];
             }
             float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
             float kss = kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3];
@@ -862,7 +866,7 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
             dot += __shfl_xor_sync(0xffffffffu, dot, 4);
             const float eg = seg[tt];
             const float b = sbeta[tt];
-            const float vv = (jbase < s) ? row[v_off + (size_t)h * (size_t)s + (size_t)jbase] : 0.0f;
+            const float vv = (jbase < s) ? sv[tt * s + jbase] : 0.0f;
             const float delta = (vv - dot * eg) * b;
             float o = 0.0f;
             #pragma unroll

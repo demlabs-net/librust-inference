@@ -686,6 +686,127 @@ extern "C" __global__ void hc_inject_add_bf16res_f32(
 }
 
 
+// Fused HC up-проекция + sigmoid*mix-sum на bf16-MMA:
+// up_c[r,j] = ds[r,:] · W_up[c*h+j,:]^T (K=lowrank=256);
+// mixed[r,j] = (1/hc) Σ_c sigmoid(up_c[r,j]) * normed[r, c*h+j].
+// Убирает запись/чтение промежуточного mix [t, hc*h] и отдельное ядро mix.
+// Блок: 32 строк токенов × 32 j (h/32 по y), 2 варпа по 16 строк.
+#define HC_UP_PADK 264
+__device__ __forceinline__ void hc_mma_bf16_m16n8k16(
+    float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+extern "C" __global__ void hc_up_mix_tile_bf16_f32(
+    const float* __restrict__ ds,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ mixed,
+    int t, int h, int hc, int lr)
+{
+    extern __shared__ __nv_bfloat16 hc_smem[];
+    __nv_bfloat16* As = hc_smem;
+    __nv_bfloat16* Ws = hc_smem + 32 * HC_UP_PADK;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * 32;
+    const int jtile = blockIdx.y * 32;
+    if (row0 >= t || jtile >= h || lr != 256) return;
+    const int width = hc * h;
+    // A: ds [32, 256] f32 -> bf16 shared с паддингом строки.
+    for (int idx = tid; idx < 32 * lr; idx += 64) {
+        const int r = idx / lr;
+        const int k = idx - r * lr;
+        const int gr = row0 + r;
+        const float v = (gr < t) ? ds[(size_t)gr * lr + k] : 0.0f;
+        As[r * HC_UP_PADK + k] = __float2bfloat16_rn(v);
+    }
+    __syncthreads();
+    float mix_acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) mix_acc[i] = 0.0f;
+    const int cr = lane >> 2;
+    const int cc = (lane & 3) * 2;
+    const int ra_local = warp * 16 + cr;
+    const int ra_glob = row0 + ra_local;
+    const int rb_glob = ra_glob + 8;
+    for (int c = 0; c < hc; ++c) {
+        for (int idx = tid; idx < 32 * lr; idx += 64) {
+            const int r = idx / lr;
+            const int k = idx - r * lr;
+            const int wr = c * h + jtile + r;
+            Ws[r * HC_UP_PADK + k] = w[(size_t)wr * lr + k];
+        }
+        __syncthreads();
+        float acc[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 256; ks += 16) {
+            const int kc = ks + cc;
+            const unsigned* ar0 = (const unsigned*)(As + ra_local * HC_UP_PADK + kc);
+            const unsigned* ar1 = (const unsigned*)(As + (ra_local + 8) * HC_UP_PADK + kc);
+            const unsigned a0 = ar0[0], a2 = ar0[4];
+            const unsigned a1 = ar1[0], a3 = ar1[4];
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const unsigned* br =
+                    (const unsigned*)(Ws + (nt * 8 + cr) * HC_UP_PADK + kc);
+                hc_mma_bf16_m16n8k16(&acc[nt * 4], a0, a1, a2, a3, br[0], br[4]);
+            }
+        }
+        // sigmoid(acc) * normed_c -> mix_acc
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int j = jtile + nt * 8 + cc;
+            const int col = c * h + j;
+            if (ra_glob < t) {
+                const unsigned nv = *reinterpret_cast<const unsigned*>(
+                    normed + (size_t)ra_glob * width + col);
+                const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                mix_acc[nt * 4 + 0] += (1.0f / (1.0f + __expf(-acc[nt * 4 + 0])))
+                    * __bfloat162float(nh[0]);
+                mix_acc[nt * 4 + 1] += (1.0f / (1.0f + __expf(-acc[nt * 4 + 1])))
+                    * __bfloat162float(nh[1]);
+            }
+            if (rb_glob < t) {
+                const unsigned nv = *reinterpret_cast<const unsigned*>(
+                    normed + (size_t)rb_glob * width + col);
+                const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                mix_acc[nt * 4 + 2] += (1.0f / (1.0f + __expf(-acc[nt * 4 + 2])))
+                    * __bfloat162float(nh[0]);
+                mix_acc[nt * 4 + 3] += (1.0f / (1.0f + __expf(-acc[nt * 4 + 3])))
+                    * __bfloat162float(nh[1]);
+            }
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / (float)hc;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int j = jtile + nt * 8 + cc;
+        if (ra_glob < t) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(
+                mix_acc[nt * 4 + 0] * inv, mix_acc[nt * 4 + 1] * inv);
+            *reinterpret_cast<__nv_bfloat162*>(
+                mixed + (size_t)ra_glob * h + j) = o;
+        }
+        if (rb_glob < t) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(
+                mix_acc[nt * 4 + 2] * inv, mix_acc[nt * 4 + 3] * inv);
+            *reinterpret_cast<__nv_bfloat162*>(
+                mixed + (size_t)rb_glob * h + j) = o;
+        }
+    }
+}
+
 // HC mix: bf16 mix (up-GEMM выход в bf16) + bf16 normed → f32 mixed.
 extern "C" __global__ void hc_mix_sigmoid_sum_bf16mix_f32(
     const __nv_bfloat16* __restrict__ mix,

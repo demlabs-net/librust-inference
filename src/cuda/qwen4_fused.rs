@@ -641,7 +641,14 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&t32);
             la.arg(&c32);
             la.arg(&k32);
+            let _prof3 = std::env::var("QWEN4_PROF3").is_ok();
+            let mut _pt = std::time::Instant::now();
             unsafe { la.launch(cfg_a) }.map_err(map_err)?;
+            if _prof3 {
+                let _ = self.stream.synchronize();
+                eprintln!("P3 gdn_conv {:.3}", _pt.elapsed().as_secs_f64() * 1e3);
+                _pt = std::time::Instant::now();
+            }
             // 2) l2norm q/k на месте (первые 2*nk каналов = segs*hd). Для
             // тайлового ядра нормировка встроена в загрузку q/k — отдельное
             // ядро не запускаем.
@@ -666,7 +673,7 @@ macro_rules! cuda_backend_qwen4_fused {
                 LaunchConfig {
                     grid_dim: (hv as u32, (vdim / 32) as u32, 1),
                     block_dim: (256, 1, 1),
-                    shared_mem_bytes: (16 * 2 * vdim * 4 + 16 * 2 * 4) as u32,
+                    shared_mem_bytes: (16 * 3 * vdim * 4 + 16 * 2 * 4) as u32,
                 }
             } else if use_v2 {
                 LaunchConfig {
@@ -697,6 +704,10 @@ macro_rules! cuda_backend_qwen4_fused {
             lb.arg(&vo);
             lb.arg(&ins);
             unsafe { lb.launch(cfg_b) }.map_err(map_err)?;
+            if _prof3 {
+                let _ = self.stream.synchronize();
+                eprintln!("P3 gdn_delta {:.3}", _pt.elapsed().as_secs_f64() * 1e3);
+            }
             let _ = eps;
             Ok(Some((out, ns)))
         }
@@ -1070,6 +1081,58 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&scale);
             unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
             Ok(Some(out))
+        }
+
+        fn hc_up_mix_bf16_out(
+            &self,
+            ds: &Tensor,
+            w: &Tensor,
+            normed: &Tensor,
+            mixed: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            lr: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(ds) || lr != 256 || h == 0 || h % 32 != 0 || hc == 0 || hc > 4 {
+                return Ok(false);
+            }
+            let TensorInner::CudaBF16Rows(wb) = &w.inner else {
+                return Ok(false);
+            };
+            let Some(nb) = normed.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let Some(mb) = mixed.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let width = hc * h;
+            if w.shape() != [width, lr]
+                || ds.numel() < t * lr
+                || normed.numel() < t * width
+                || mixed.numel() < t * h
+            {
+                return Ok(false);
+            }
+            let smem = 2 * 32 * 264 * 2;
+            let f = self.function("hc_up_mix_tile_bf16_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: ((t.div_ceil(32)) as u32, (h / 32) as u32, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: smem as u32,
+            };
+            let (t32, h32, hc32, lr32) = (t as i32, h as i32, hc as i32, lr as i32);
+            let mut la = self.launcher(&f);
+            la.arg(ds.as_cuda());
+            la.arg(wb);
+            la.arg(nb);
+            la.arg(mb);
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&lr32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
+            Ok(true)
         }
 
         fn hc_mix_sigmoid_sum_bf16_out(

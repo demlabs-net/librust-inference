@@ -10,6 +10,7 @@ impl CudaBackend {
         &self,
         n: usize,
     ) -> Result<cudarc::driver::CudaSlice<half::f16>, BackendError> {
+        let n = CudaBackend::pool_cap_n(n);
         let mut pool = lock_poison_resilient(&self.pool_f16);
         if let Some(bucket) = pool.get_mut(&n)
             && let Some(s) = bucket.pop()
@@ -23,6 +24,7 @@ impl CudaBackend {
         &self,
         n: usize,
     ) -> Result<cudarc::driver::CudaSlice<half::bf16>, BackendError> {
+        let n = CudaBackend::pool_cap_n(n);
         let mut pool = lock_poison_resilient(&self.pool_bf16);
         if let Some(bucket) = pool.get_mut(&n)
             && let Some(s) = bucket.pop()

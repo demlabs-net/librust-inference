@@ -1119,7 +1119,11 @@ impl Backend for OclBackend {
         // План групп («эксперт → строки») строится на хосте из ОДНОГО маленького
         // чтения ids (T·k чисел): сами ids живут на устройстве. Построение плана
         // в ядре — следующий шаг, тогда уйдёт и это чтение.
+        let tdbg = std::env::var("INKLING_MOE_T").is_ok();
+        let t0 = std::time::Instant::now();
         let idv = self.to_cpu_f32(ids)?;
+        let t_rb = t0.elapsed();
+        let t1 = std::time::Instant::now();
         if idv.len() < n_pairs {
             return Err(BackendError::Shape(format!(
                 "inkling_experts_mv_q: ids {} < пар {n_pairs}",
@@ -1152,6 +1156,8 @@ impl Backend for OclBackend {
         } else {
             super::iq3s::ExpertsPlan::from_ids(&idv, n_tok, k_used, mt)
         };
+        let t_plan = t1.elapsed();
+        let t2 = std::time::Instant::now();
         let out = self.zeros(vec![n_pairs, out_rows])?;
         // Дисковый тир: если к тензору прикреплён ExpertStore, веса слоя в VRAM
         // не лежат — поднимаем только выбранных экспертов в LRU-слоты и отдаём
@@ -1279,6 +1285,8 @@ impl Backend for OclBackend {
                 slots_buf = Some(t);
             }
         }
+        let t_store = t2.elapsed();
+        let t3 = std::time::Instant::now();
         let wdev: &super::tensor::OclTensor = match (&slots_buf, &packed) {
             (Some(b), _) => b,
             (None, Some(p)) => p.data.as_ref(),
@@ -1290,7 +1298,7 @@ impl Backend for OclBackend {
                 }
             }
         };
-        super::moe_dev::experts_gemm_dev(
+        let res = super::moe_dev::experts_gemm_dev(
             &self.ocl,
             wdev,
             e2s_buf.as_ref(),
@@ -1305,7 +1313,23 @@ impl Backend for OclBackend {
             out_rows,
             "",
         )
-        .map_err(Self::kerr)?;
+        .map_err(Self::kerr);
+        if tdbg {
+            let t_enq = t3.elapsed();
+            let tf = std::time::Instant::now();
+            res?;
+            self.ocl.finish().map_err(Self::kerr)?;
+            eprintln!(
+                "MOE_T fmt={fmt} per_slot={per_slot} n_pairs={n_pairs} readback={:.2} plan={:.2} store={:.2} enq={:.2} gpu={:.2} мс",
+                t_rb.as_secs_f64() * 1e3,
+                t_plan.as_secs_f64() * 1e3,
+                t_store.as_secs_f64() * 1e3,
+                t_enq.as_secs_f64() * 1e3,
+                tf.elapsed().as_secs_f64() * 1e3,
+            );
+        } else {
+            res?;
+        }
         Ok(out)
     }
     fn layernorm_head(

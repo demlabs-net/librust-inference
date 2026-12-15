@@ -93,6 +93,11 @@ pub enum DevPleTable {
         shards: Vec<HostPleShardFile>,
         head_dim: usize,
         scale: f32,
+        /// Кэш уже прочитанных строк PLE (ngram-id → сырые FP8-байты строки):
+        /// у промптов/истории много общих n-грамм; decode-токен почти целиком
+        /// берёт строки из кэша. Ограничен по числу строк, без вытеснения
+        /// (ранние токены системного промпта остаются).
+        cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, Box<[u8]>>>>,
     },
 }
 
@@ -120,7 +125,13 @@ impl DevPleTable {
         ngram: &Qwen4Ngram,
         ids: &[u32],
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        let DevPleTable::HostPread { shards, head_dim, .. } = self else {
+        let DevPleTable::HostPread {
+            shards,
+            head_dim,
+            cache,
+            ..
+        } = self
+        else {
             return Ok(None);
         };
         let hd = *head_dim;
@@ -184,39 +195,67 @@ impl DevPleTable {
                 }
                 Ok(())
             };
-            let nthreads = if nu >= 512 {
-                (nu / 256).clamp(2, 32)
-            } else if nu >= 2 {
-                nu.min(8)
-            } else {
-                1
-            };
             let mut udata = vec![0u8; nu * hd];
-            if nthreads <= 1 {
-                for (i, &id) in uniq.iter().enumerate() {
-                    read_one(id, &mut udata[i * hd..(i + 1) * hd])?;
-                }
-            } else {
-                let per = nu.div_ceil(nthreads);
-                let mut err: Option<BackendError> = None;
-                std::thread::scope(|sc| {
-                    let mut handles = Vec::new();
-                    for (ic, oc) in uniq.chunks(per).zip(udata.chunks_mut(per * hd)) {
-                        handles.push(sc.spawn(move || -> Result<(), BackendError> {
-                            for (i, &id) in ic.iter().enumerate() {
-                                read_one(id, &mut oc[i * hd..(i + 1) * hd])?;
-                            }
-                            Ok(())
-                        }));
-                    }
-                    for h in handles {
-                        if let Err(e) = h.join().expect("PLE pread thread") {
-                            err = Some(e);
+            let mut missing: Vec<(usize, u32)> = Vec::new();
+            {
+                let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                for (slot, &id) in uniq.iter().enumerate() {
+                    if let Some(row) = c.get(&id) {
+                        if row.len() == hd {
+                            udata[slot * hd..(slot + 1) * hd].copy_from_slice(row);
+                            continue;
                         }
                     }
-                });
-                if let Some(e) = err {
-                    return Err(e);
+                    missing.push((slot, id));
+                }
+            }
+            if !missing.is_empty() {
+                let nm = missing.len();
+                let mut mdata = vec![0u8; nm * hd];
+                let mt = if nm >= 512 {
+                    (nm / 256).clamp(2, 32)
+                } else if nm >= 2 {
+                    nm.min(8)
+                } else {
+                    1
+                };
+                if mt <= 1 {
+                    for (i, &(_, id)) in missing.iter().enumerate() {
+                        read_one(id, &mut mdata[i * hd..(i + 1) * hd])?;
+                    }
+                } else {
+                    let per = nm.div_ceil(mt);
+                    let mut err: Option<BackendError> = None;
+                    std::thread::scope(|sc| {
+                        let mut handles = Vec::new();
+                        for (ic, oc) in missing.chunks(per).zip(mdata.chunks_mut(per * hd)) {
+                            handles.push(sc.spawn(move || -> Result<(), BackendError> {
+                                for (i, &(_, id)) in ic.iter().enumerate() {
+                                    read_one(id, &mut oc[i * hd..(i + 1) * hd])?;
+                                }
+                                Ok(())
+                            }));
+                        }
+                        for h in handles {
+                            if let Err(e) = h.join().expect("PLE pread thread") {
+                                err = Some(e);
+                            }
+                        }
+                    });
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                }
+                {
+                    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    const PLE_CACHE_MAX_ROWS: usize = 1 << 19;
+                    for (i, &(slot, id)) in missing.iter().enumerate() {
+                        let src = &mdata[i * hd..(i + 1) * hd];
+                        udata[slot * hd..(slot + 1) * hd].copy_from_slice(src);
+                        if c.len() < PLE_CACHE_MAX_ROWS {
+                            c.insert(id, src.to_vec().into_boxed_slice());
+                        }
+                    }
                 }
             }
             let mut out = vec![0u8; total];
@@ -253,6 +292,7 @@ impl DevPleTable {
                 shards,
                 head_dim,
                 scale,
+                ..
             } => {
                 let k = HostGatherKind::Pread(shards);
                 (*head_dim, *scale, k)
@@ -811,7 +851,15 @@ impl DevModel {
         };
         // bf16 mix: up-выход в bf16 вдвое меньше пишется и читается.
         let mut up_mix_done = false;
-        if normed_bf.is_some() {
+        if std::env::var("QWEN4_HC_FUSED").is_ok() {
+            if let (Some(mb), Some(norm_bf)) = (mixed_bf.as_ref(), normed_bf.as_ref()) {
+                if b.hc_up_mix_bf16_out(&ds, &w.up, norm_bf, mb, t, h, hc, lowrank)? {
+                    up_mix_done = true;
+                    __p3(b, "hc_up");
+                }
+            }
+        }
+        if !up_mix_done && normed_bf.is_some() {
             if let Ok(mix_bf) = b.empty_bf16_rows(vec![t, width]) {
                 let up_ok = if b.dense_fp4_weight(&w.up) {
                     b.gemm_nt_dense_fp4_group(&ds, &[&w.up], &[&mix_bf])?
@@ -847,7 +895,9 @@ impl DevModel {
                 }
             }
         }
-        __p3(b, "hc_up");
+        if !up_mix_done {
+            __p3(b, "hc_up");
+        }
         if !up_mix_done {
             // Фолбэк всегда в f32-выход (если просили bf16 — вернём f32).
             mixed_bf = None;

@@ -291,6 +291,44 @@ fn fused_qwen4_ops_match_reference() {
         }
         close("int8 gemm_nt", &got, &want, 2e-2);
     }
+    // int8 gemm_nt на крупных k и разных m (m=1 splitk, m=8/28 tiled)
+    for (m, n, k) in [(1usize, 64usize, 2048usize), (8, 64, 2048), (8, 64, 8192), (28, 64, 2048)] {
+        let wf = rnd(&mut seed, n * k, 0.7);
+        let nblk = k / 32;
+        let mut q = vec![0i8; n * k];
+        let mut sc = vec![0f32; nblk * n];
+        for r in 0..n {
+            for kb in 0..nblk {
+                let base = r * k + kb * 32;
+                let mx = wf[base..base + 32].iter().fold(0f32, |a, &v| a.max(v.abs()));
+                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                sc[kb * n + r] = s;
+                for j in 0..32 {
+                    q[(kb * n + r) * 32 + j] = (wf[base + j] / s).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+        let a = rnd(&mut seed, m * k, 0.5);
+        let wt = be.from_cpu_i8(&q, &sc, vec![n, k]).unwrap();
+        let at = be.from_cpu_f32(&a, vec![m, k]).unwrap();
+        let out = be.zeros(vec![m, n]).unwrap();
+        be.gemm_nt(&at, &wt, &out).unwrap();
+        let got = be.to_cpu_f32(&out).unwrap();
+        let mut want = vec![0f32; m * n];
+        for i in 0..m {
+            for r in 0..n {
+                let mut acc = 0f32;
+                for kb in 0..nblk {
+                    let s = sc[kb * n + r];
+                    for j in 0..32 {
+                        acc += a[i * k + kb * 32 + j] * (q[(kb * n + r) * 32 + j] as f32 * s);
+                    }
+                }
+                want[i * n + r] = acc;
+            }
+        }
+        close(&format!("int8 gemm_nt m={m} n={n} k={k}"), &got, &want, 5e-2);
+    }
 
     // Группировка слотов + grouped_small MoE против батчевого слот-ядра.
     {
@@ -350,7 +388,6 @@ fn fused_qwen4_ops_match_reference() {
             &be.to_cpu_f32(&y_b).unwrap(),
             2e-3,
         );
-
         // down: у каждого слота свой вход, div=1
         let act = rnd(&mut seed, total * k, 0.5);
         let act_t = be.from_cpu_f32(&act, vec![total, k]).unwrap();
@@ -757,5 +794,210 @@ fn bench_hc_ops() {
             be.synchronize().unwrap();
             eprintln!("m={m} {label}: {:.1} us", t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
         }
+    }
+}
+
+#[test]
+fn fused_qwen4_real_shapes_match_reference() {
+    let Ok(be) = CudaBackend::new(0) else {
+        eprintln!("CUDA недоступен — пропуск");
+        return;
+    };
+    let mut seed = 0xfeed_faceu64;
+    // GDN tail в реальных размерностях Qwen4 (hk=16, hv=32, kd=vd=128).
+    for t in [1usize, 8, 30] {
+        let (hk, hv, kd, vd, conv_k) = (16usize, 32usize, 128usize, 128usize, 4usize);
+        let conv_dim = 2 * hk * kd + hv * vd;
+        let nk = hk * kd;
+        let proj = rnd(&mut seed, t * conv_dim, 0.3);
+        let conv_w = rnd(&mut seed, conv_dim * conv_k, 0.3);
+        let conv_st = rnd(&mut seed, conv_dim * (conv_k - 1), 0.3);
+        let ssm = rnd(&mut seed, hv * vd * kd, 0.1);
+        let g = rnd(&mut seed, t * hv, 0.2);
+        let beta = rnd(&mut seed, t * hv, 0.5);
+        let pt = be.from_cpu_f32(&proj, vec![t, conv_dim]).unwrap();
+        let cwt = be.from_cpu_f32(&conv_w, vec![conv_dim, conv_k]).unwrap();
+        let cst = be.from_cpu_f32(&conv_st, vec![conv_dim, conv_k - 1]).unwrap();
+        let sst = be.from_cpu_f32(&ssm, vec![hv, vd, kd]).unwrap();
+        let gt = be.from_cpu_f32(&g, vec![t, hv]).unwrap();
+        let bt = be.from_cpu_f32(&beta, vec![t, hv]).unwrap();
+        let (conv_ref, ns_ref) = be.gdn_conv(&pt, &cwt, &cst).unwrap();
+        let mut conv_s = be.empty(vec![t, conv_dim]).unwrap();
+        be.silu(&conv_ref, &mut conv_s).unwrap();
+        let mut qf = be.empty(vec![t, nk]).unwrap();
+        let mut kf = be.empty(vec![t, nk]).unwrap();
+        let mut vf = be.empty(vec![t, hv * vd]).unwrap();
+        be.slice_last(&conv_s, &mut qf, 0).unwrap();
+        be.slice_last(&conv_s, &mut kf, nk).unwrap();
+        be.slice_last(&conv_s, &mut vf, 2 * nk).unwrap();
+        let qn = be.gdn_l2norm(&qf.view(vec![t, hk, kd]), kd, 1e-6).unwrap();
+        let kn = be.gdn_l2norm(&kf.view(vec![t, hk, kd]), kd, 1e-6).unwrap();
+        let (out_ref, ssm_ref) = be
+            .gdn_delta_rule_rpt(&qn, &kn, &vf.view(vec![t, hv, vd]), &gt, &bt, &sst)
+            .unwrap();
+        let mut sst2 = be.from_cpu_f32(&ssm, vec![hv, vd, kd]).unwrap();
+        let (out_f, ns_f) = be
+            .gdn_qwen4_tail(&pt, &cwt, &cst, &sst2, &gt, &bt, t, conv_dim, conv_k, kd, nk, hv, 1e-6)
+            .unwrap()
+            .expect("tail supported");
+        close(&format!("real gdn tail t={t} out"), &be.to_cpu_f32(&out_f).unwrap(), &be.to_cpu_f32(&out_ref).unwrap(), 5e-4);
+        close(&format!("real gdn tail t={t} conv"), &be.to_cpu_f32(&ns_f).unwrap(), &be.to_cpu_f32(&ns_ref).unwrap(), 1e-5);
+        close(&format!("real gdn tail t={t} ssm"), &be.to_cpu_f32(&sst2).unwrap(), &be.to_cpu_f32(&ssm_ref).unwrap(), 5e-4);
+    }
+    // rmsnorm_rope_head реальные размерности attention (tokens=30, heads=16, hd=256, rot=64).
+    {
+        let (rows, heads, hd, rot) = (30usize, 16usize, 256usize, 64usize);
+        let half = rot / 2;
+        let x = rnd(&mut seed, rows * heads * hd, 1.0);
+        let w = rnd(&mut seed, heads * hd, 0.5);
+        let cos = rnd(&mut seed, rows * half, 1.0);
+        let sin = rnd(&mut seed, rows * half, 1.0);
+        let xt = be.from_cpu_f32(&x, vec![rows, heads * hd]).unwrap();
+        let wt = be.from_cpu_f32(&w, vec![heads * hd]).unwrap();
+        let ct = be.from_cpu_f32(&cos, vec![rows, half]).unwrap();
+        let st = be.from_cpu_f32(&sin, vec![rows, half]).unwrap();
+        let mut yf = be.empty(vec![rows, heads * hd]).unwrap();
+        assert!(be.rmsnorm_rope_head(&xt, &wt, &ct, &st, &yf, rows, heads, hd, rot, 1e-6, true).unwrap());
+        let mut yn = be.empty(vec![rows, heads * hd]).unwrap();
+        be.rmsnorm_grouped(&xt, &wt, &yn, hd, 1e-6, true).unwrap();
+        let mut yr = be.empty(vec![rows, heads * hd]).unwrap();
+        be.rope_head(&yn.view(vec![1, rows, heads * hd]), &ct, &st, &yr.view(vec![1, rows, heads * hd]), heads, rot).unwrap();
+        close("real rmsnorm_rope_head", &be.to_cpu_f32(&yf).unwrap(), &be.to_cpu_f32(&yr).unwrap(), 3e-5);
+    }
+    // hc_inject_add реальные h=2048 hc=4 t=30.
+    {
+        let (t, h, hc) = (30usize, 2048usize, 4usize);
+        let width = hc * h;
+        let normed = rnd(&mut seed, t * width, 1.0);
+        let wb = bf_rowmajor(&rnd(&mut seed, hc * width, 0.3));
+        let x = rnd(&mut seed, t * width, 1.0);
+        let block = rnd(&mut seed, t * h, 1.0);
+        let nt = be.from_cpu_f32(&normed, vec![t, width]).unwrap();
+        let iwt = be.from_cpu_bf16_rows(&wb, vec![hc, width]).unwrap();
+        let xt = be.from_cpu_f32(&x, vec![t, width]).unwrap();
+        let bt = be.from_cpu_f32(&block, vec![t, h]).unwrap();
+        let mut out = be.empty(vec![t, width]).unwrap();
+        assert!(be.hc_inject_add(&nt, &iwt, &xt, &bt, &out, t, h, hc).unwrap());
+        // old chain: gemm_nt(normed, inject) + sigmoid_scale2 + hc_scatter + add
+        let mut inj = be.empty(vec![t, hc]).unwrap();
+        be.gemm_nt(&nt, &iwt, &mut inj).unwrap();
+        let mut inj4 = be.empty(vec![t, hc]).unwrap();
+        be.sigmoid_scale2(&inj, &mut inj4, 1.0 / hc as f32).unwrap();
+        let mut scat = be.empty(vec![t, width]).unwrap();
+        be.hc_scatter(&bt, &inj4, &mut scat).unwrap();
+        let mut out_ref = be.empty(vec![t, width]).unwrap();
+        be.add(&xt, &scat, &mut out_ref).unwrap();
+        close("real hc_inject_add", &be.to_cpu_f32(&out).unwrap(), &be.to_cpu_f32(&out_ref).unwrap(), 3e-4);
+    }
+    // silu_mul_fused vs silu+mul, реальные t=30 ffn=512.
+    {
+        let (t, ffn) = (30usize, 512usize);
+        let x = rnd(&mut seed, t * 2 * ffn, 1.0);
+        let xt = be.from_cpu_f32(&x, vec![t, 2 * ffn]).unwrap();
+        let mut out = be.empty(vec![t, ffn]).unwrap();
+        be.silu_mul_fused(&xt, &mut out, ffn).unwrap();
+        let mut g = be.empty(vec![t, ffn]).unwrap();
+        let mut u = be.empty(vec![t, ffn]).unwrap();
+        be.slice_last(&xt, &mut g, 0).unwrap();
+        be.slice_last(&xt, &mut u, ffn).unwrap();
+        let mut sg = be.empty(vec![t, ffn]).unwrap();
+        be.silu(&g, &mut sg).unwrap();
+        let mut ref_out = be.empty(vec![t, ffn]).unwrap();
+        be.mul(&sg, &u, &mut ref_out).unwrap();
+        close("real silu_mul_fused", &be.to_cpu_f32(&out).unwrap(), &be.to_cpu_f32(&ref_out).unwrap(), 1e-5);
+    }
+    // gdn_gates_row vs flat gdn_gates, hv=32, t=30.
+    {
+        let (t, hv) = (30usize, 32usize);
+        let a = rnd(&mut seed, t * hv, 1.0);
+        let b = rnd(&mut seed, t * hv, 1.0);
+        let dt = rnd(&mut seed, hv, 0.5);
+        let aneg = rnd(&mut seed, hv, 0.2);
+        let mut ba_row = Vec::with_capacity(2 * t * hv);
+        for tok in 0..t {
+            ba_row.extend_from_slice(&a[tok * hv..(tok + 1) * hv]);
+            ba_row.extend_from_slice(&b[tok * hv..(tok + 1) * hv]);
+        }
+        let mut ba_flat = Vec::with_capacity(2 * t * hv);
+        ba_flat.extend_from_slice(&a);
+        ba_flat.extend_from_slice(&b);
+        let brt = be.from_cpu_f32(&ba_row, vec![t, 2 * hv]).unwrap();
+        let bft = be.from_cpu_f32(&ba_flat, vec![t, 2 * hv]).unwrap();
+        let dtt = be.from_cpu_f32(&dt, vec![hv]).unwrap();
+        let angt = be.from_cpu_f32(&aneg, vec![hv]).unwrap();
+        let (gr, br) = be.gdn_gates_row(&brt, &dtt, &angt).unwrap();
+        let (gf, bf) = be.gdn_gates(&bft, &dtt, &angt).unwrap();
+        close("real gdn_gates_row g", &be.to_cpu_f32(&gr).unwrap(), &be.to_cpu_f32(&gf).unwrap(), 2e-5);
+        close("real gdn_gates_row b", &be.to_cpu_f32(&br).unwrap(), &be.to_cpu_f32(&bf).unwrap(), 2e-5);
+    }
+    // gdn_norm_gated_sigmoid rows=960 hd=128.
+    {
+        let (rows, hd) = (960usize, 128usize);
+        let x = rnd(&mut seed, rows * hd, 1.0);
+        let z = rnd(&mut seed, rows * hd, 1.0);
+        let w = rnd(&mut seed, hd, 0.5);
+        let xt = be.from_cpu_f32(&x, vec![rows, hd]).unwrap();
+        let zt = be.from_cpu_f32(&z, vec![rows, hd]).unwrap();
+        let wt = be.from_cpu_f32(&w, vec![hd]).unwrap();
+        let mut out = be.empty(vec![rows, hd]).unwrap();
+        assert!(be.gdn_norm_gated_sigmoid(&xt, &zt, &wt, &out, 1e-6).unwrap());
+        let mut nrm = be.empty(vec![rows, hd]).unwrap();
+        be.rmsnorm_grouped(&xt, &wt, &nrm, hd, 1e-6, false).unwrap();
+        let mut ref_out = be.empty(vec![rows, hd]).unwrap();
+        be.sigmoid_mul(&nrm, &zt, &mut ref_out).unwrap();
+        close("real gdn_norm_gated_sigmoid", &be.to_cpu_f32(&out).unwrap(), &be.to_cpu_f32(&ref_out).unwrap(), 1e-5);
+    }
+    // moe_shared_scale / moe_slots_combine_add / embed_hc реальные t=30.
+    {
+        let (t, h) = (30usize, 2048usize);
+        let x = rnd(&mut seed, t * h, 1.0);
+        let sd = rnd(&mut seed, t * h, 1.0);
+        let wb = bf_rowmajor(&rnd(&mut seed, h, 0.3));
+        let xt = be.from_cpu_f32(&x, vec![t, h]).unwrap();
+        let sdt = be.from_cpu_f32(&sd, vec![t, h]).unwrap();
+        let gt = be.from_cpu_bf16_rows(&wb, vec![1, h]).unwrap();
+        let mut out = be.empty(vec![t, h]).unwrap();
+        assert!(be.moe_shared_scale(&sdt, &xt, &gt, &out, t, h).unwrap());
+        let mut gtw = be.empty(vec![t, 1]).unwrap();
+        be.gemm_nt(&xt, &gt, &mut gtw).unwrap();
+        let mut gsig = be.empty(vec![t, 1]).unwrap();
+        be.sigmoid(&gtw, &mut gsig).unwrap();
+        let mut ref_out = be.empty(vec![t, h]).unwrap();
+        be.mul_rows(&sdt, &gsig.view(vec![t]), &mut ref_out).unwrap();
+        close("real moe_shared_scale", &be.to_cpu_f32(&out).unwrap(), &be.to_cpu_f32(&ref_out).unwrap(), 1e-4);
+
+        let top = 8usize;
+        let y = rnd(&mut seed, t * top * h, 1.0);
+        let wts = rnd(&mut seed, t * top, 1.0);
+        let shared = rnd(&mut seed, t * h, 1.0);
+        let yt = be.from_cpu_f32(&y, vec![t * top, h]).unwrap();
+        let wt = be.from_cpu_f32(&wts, vec![t, top]).unwrap();
+        let st = be.from_cpu_f32(&shared, vec![t, h]).unwrap();
+        let mut out = be.empty(vec![t, h]).unwrap();
+        assert!(be.moe_slots_combine_add(&yt, &wt, &st, &out, t, top, h).unwrap());
+        let mut routed = be.empty(vec![t, h]).unwrap();
+        be.moe_slots_combine(&yt, &wt, &mut routed, t, top, h).unwrap();
+        let mut ref_out = be.empty(vec![t, h]).unwrap();
+        be.add(&st, &routed, &mut ref_out).unwrap();
+        close("real moe_slots_combine_add", &be.to_cpu_f32(&out).unwrap(), &be.to_cpu_f32(&ref_out).unwrap(), 1e-5);
+
+        let d = 2048usize;
+        let hc = 4usize;
+        let rows = 30usize;
+        let table = rnd(&mut seed, 17 * d, 1.0);
+        let ids: Vec<u32> = (0..rows).map(|i| ((i * 7) % 17) as u32).collect();
+        let tt = be.from_cpu_f32(&table, vec![17, d]).unwrap();
+        let mut out = be.empty(vec![rows, hc * d]).unwrap();
+        assert!(be.embed_hc(&ids, &tt, &out, hc).unwrap());
+        let got = be.to_cpu_f32(&out).unwrap();
+        let mut want = vec![0f32; rows * hc * d];
+        for r in 0..rows {
+            for c in 0..hc {
+                for j in 0..d {
+                    want[r * hc * d + c * d + j] = table[ids[r] as usize * d + j];
+                }
+            }
+        }
+        close("real embed_hc", &got, &want, 1e-6);
     }
 }

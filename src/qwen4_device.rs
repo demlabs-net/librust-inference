@@ -207,6 +207,8 @@ pub struct DevMoe {
     pub experts: DevExperts,
     pub shared_gate: Tensor, // [si, h]
     pub shared_up: Tensor,
+    /// Совмещённые [gate; up] ([2·si, h]) — один GEMM + silu_mul_fused.
+    pub shared_gu: Option<Tensor>,
     pub shared_down: Tensor, // [h, si]
     pub shared_expert_gate: Tensor, // [1, h]
     pub top_k: usize,
@@ -1274,12 +1276,18 @@ impl DevModel {
         }
 
         // shared-эксперт — весь на устройстве
-        let mut sg_t = b.empty(vec![t, si])?;
-        gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
-        let mut su_t = b.empty(vec![t, si])?;
-        gemm_nt(b, x, &w.shared_up, &mut su_t)?;
         let mut sact = b.empty(vec![t, si])?;
-        b.silu_mul_tensors(&sg_t, &su_t, &mut sact)?;
+        if let Some(gu) = w.shared_gu.as_ref() {
+            let mut gou = b.empty(vec![t, 2 * si])?;
+            gemm_nt(b, x, gu, &mut gou)?;
+            b.silu_mul_fused(&gou, &mut sact, si)?;
+        } else {
+            let mut sg_t = b.empty(vec![t, si])?;
+            gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
+            let mut su_t = b.empty(vec![t, si])?;
+            gemm_nt(b, x, &w.shared_up, &mut su_t)?;
+            b.silu_mul_tensors(&sg_t, &su_t, &mut sact)?;
+        }
         let mut sdown = b.empty(vec![t, h])?;
         gemm_nt(b, &sact, &w.shared_down, &mut sdown)?;
         let mut shared = b.empty(vec![t, h])?;
@@ -1371,6 +1379,7 @@ impl DevModel {
                         )?;
                         let mut act = b.empty(vec![total, inter])?;
                         let mut down_y = b.empty(vec![total, h])?;
+                        let mut ok_gu = false;
                         if ok_g {
                             let ok_u = b.moe_experts_mv_nvfp4_grouped_small(
                                 x,
@@ -1388,23 +1397,26 @@ impl DevModel {
                             )?;
                             if ok_u {
                                 b.silu_mul_tensors(&gate_y, &up_y, &mut act)?;
-                                let ok_d = b.moe_experts_mv_nvfp4_grouped_small(
-                                    &act,
-                                    down,
-                                    down_gs,
-                                    &active_e,
-                                    &active_offs,
-                                    &active_cnt,
-                                    &slots_g,
-                                    &mut down_y,
-                                    h,
-                                    inter,
-                                    1,
-                                    total,
-                                )?;
-                                if ok_d {
-                                    small_done = Some((gate_y, up_y, act, down_y));
-                                }
+                                ok_gu = true;
+                            }
+                        }
+                        if ok_gu {
+                            let ok_d = b.moe_experts_mv_nvfp4_grouped_small(
+                                &act,
+                                down,
+                                down_gs,
+                                &active_e,
+                                &active_offs,
+                                &active_cnt,
+                                &slots_g,
+                                &mut down_y,
+                                h,
+                                inter,
+                                1,
+                                total,
+                            )?;
+                            if ok_d {
+                                small_done = Some((gate_y, up_y, act, down_y));
                             }
                         }
                     }

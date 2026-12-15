@@ -113,6 +113,7 @@ fn load_gemm_bf16(
     let qmode = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
     if qmode.contains("int8")
         && !(qmode.contains("nolm") && name.contains("lm_head"))
+        && !(qmode.contains("nohc") && name.contains("hyper_connection"))
         && shape.len() == 2
         && shape[1].is_multiple_of(32)
     {
@@ -412,6 +413,25 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             &format!("{moe_base}.shared_expert_gate.weight"),
             vec![1, h],
         )?;
+        let shared_gu = if std::env::var("QWEN4_QUANT_DENSE").is_ok_and(|v| v.contains("int8")) {
+            None
+        } else {
+            let (_, fg, bg) = dense_bytes(n, &format!("{moe_base}.shared_expert.gate_proj.weight"))?;
+            let (_, fu, bu) = dense_bytes(n, &format!("{moe_base}.shared_expert.up_proj.weight"))?;
+            let vg = to_bf16(&fg, &bg, "shared_gate")?;
+            let vu = to_bf16(&fu, &bu, "shared_up")?;
+            let (want, si) = (cfg.shared_inter * h, cfg.shared_inter);
+            if vg.len() != want || vu.len() != want {
+                return Err(format!("shared_expert gate/up: форма не [{si},{h}]"));
+            }
+            let mut all = Vec::with_capacity(2 * want);
+            all.extend_from_slice(&vg);
+            all.extend_from_slice(&vu);
+            Some(
+                b.from_cpu_bf16_rows(&all, vec![2 * si, h])
+                    .map_err(|e| be("shared_gu", e))?,
+            )
+        };
         let (eg, egg) = load_bank(
             b,
             n,
@@ -451,6 +471,7 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             },
             shared_gate,
             shared_up,
+            shared_gu,
             shared_down,
             shared_expert_gate,
             top_k: cfg.top_k,

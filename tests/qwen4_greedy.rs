@@ -113,6 +113,24 @@ fn greedy_short_cases_match_oracle() {
             }
             got.push(best as u32);
             let text = tok.decode(&[best as u32]);
+            if std::env::var("QWEN4_GREEDY_LOGPROBS").is_ok()
+                && (text != want_tokens[step] || std::env::var("QWEN4_GREEDY_TRACE").is_ok())
+            {
+                let mx = cur.iter().cloned().fold(f32::MIN, f32::max);
+                let lse: f32 = cur.iter().map(|&v| (v - mx).exp()).sum::<f32>().ln() + mx;
+                let mut top: Vec<(usize, f32)> = cur
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i, v))
+                    .collect();
+                top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                let shown: Vec<(String, f32)> = top
+                    .iter()
+                    .take(5)
+                    .map(|&(i, v)| (tok.decode(&[i as u32]), v - lse))
+                    .collect();
+                eprintln!("  наши top5 на шаге {step}: {shown:?}");
+            }
             if text != want_tokens[step] && first_mismatch.is_none() {
                 first_mismatch = Some((step, best as u32, text.clone(), want_tokens[step].clone()));
             }

@@ -808,7 +808,7 @@ fn fused_qwen4_real_shapes_match_reference() {
     };
     let mut seed = 0xfeed_faceu64;
     // GDN tail в реальных размерностях Qwen4 (hk=16, hv=32, kd=vd=128).
-    for t in [1usize, 8, 30] {
+    for t in [1usize, 8, 30, 33, 64] {
         let (hk, hv, kd, vd, conv_k) = (16usize, 32usize, 128usize, 128usize, 4usize);
         let conv_dim = 2 * hk * kd + hv * vd;
         let nk = hk * kd;

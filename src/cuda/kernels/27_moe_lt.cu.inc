@@ -85,6 +85,47 @@ extern "C" __global__ void nvfp4_quant_rows_f32(
     }
 }
 
+// То же для bf16-активаций (HC mixed в bf16 на prefill).
+extern "C" __global__ void nvfp4_quant_rows_bf16_f32(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ qout,
+    unsigned char* __restrict__ sout,
+    int nrows, int k, float input_scale)
+{
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const int bk = k >> 4;
+    const int hk = k >> 1;
+    const __nv_bfloat16* xr = x + (size_t)row * (size_t)k;
+    unsigned char* qr = qout + (size_t)row * (size_t)hk;
+    unsigned char* sr = sout + (size_t)row * (size_t)bk;
+    for (int b = threadIdx.x; b < bk; b += blockDim.x) {
+        float v[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) v[j] = __bfloat162float(xr[16 * b + j]);
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));
+        unsigned char sc = 0;
+        unsigned long long w8 = 0ull;
+        if (amax > 0.0f) {
+            sc = lt_e4m3_code((amax * (1.0f / 6.0f)) / input_scale);
+            const float sf = lt_e4m3_decode((unsigned)sc);
+            if (sf > 0.0f) {
+                const float inv = 1.0f / (sf * input_scale);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const unsigned lo = lt_e2m1_code(v[2 * i] * inv);
+                    const unsigned hi = lt_e2m1_code(v[2 * i + 1] * inv);
+                    w8 |= (unsigned long long)((lo & 0xFu) | ((hi & 0xFu) << 4)) << (8 * i);
+                }
+            }
+        }
+        sr[b] = sc;
+        *reinterpret_cast<unsigned long long*>(qr + 8 * b) = w8;
+    }
+}
+
 // Смещение байта скейла в тайловой раскладке cuBLASLt (VEC16_UE4M3):
 // outer row r (внутри эксперта), inner block b, bk кратен 4.
 __device__ __forceinline__ size_t lt_tiled_scale_off(int e, int r, int b, int bk,
@@ -210,4 +251,100 @@ extern "C" __global__ void moe_combine_grouped_add_f32(
         s += wb[k] * down[(size_t)pos * (size_t)h + (size_t)col];
     }
     out[idx] = s;
+}
+
+// silu(gate)*up с bf16-выходами cuBLASLt (prefill MoE: вчетверо меньше
+// трафика gate/up, чем f32).
+extern "C" __global__ void lt_silu_mul2_bf16_f32(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    float* __restrict__ out,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = __bfloat162float(gate[i]);
+    out[i] = (g / (1.0f + __expf(-g))) * __bfloat162float(up[i]);
+}
+
+// Combine с bf16 down-выходом экспертов (f32 accumulate в out).
+extern "C" __global__ void moe_combine_grouped_add_bf16down_f32(
+    const __nv_bfloat16* __restrict__ down,
+    const float* __restrict__ wts,
+    const float* __restrict__ inv,
+    const float* __restrict__ shared,
+    float* __restrict__ out,
+    int t, int top, int h)
+{
+    const size_t total = (size_t)t * (size_t)h;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int tok = (int)(idx / (size_t)h);
+    const int col = (int)(idx - (size_t)tok * (size_t)h);
+    const float* wb = wts + (size_t)tok * (size_t)top;
+    float s = shared[idx];
+    for (int k = 0; k < top; ++k) {
+        const int pos = (int)inv[(size_t)tok * (size_t)top + k];
+        s += wb[k] * __bfloat162float(down[(size_t)pos * (size_t)h + (size_t)col]);
+    }
+    out[idx] = s;
+}
+
+
+extern "C" __global__ void lt_silu_mul2_bf16_bf16out(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    __nv_bfloat16* __restrict__ out,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = __bfloat162float(gate[i]);
+    const float v = (g / (1.0f + __expf(-g))) * __bfloat162float(up[i]);
+    out[i] = __float2bfloat16(v);
+}
+
+// Квантизация строк bf16 [nrows,k] в групповом порядке (down): скейлы в
+// тайловый срез эксперта (act хранится bf16 — вдвое меньше трафика).
+extern "C" __global__ void nvfp4_quant_rows_tiled_bf16_f32(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ qout,
+    unsigned char* __restrict__ sout,
+    const float* __restrict__ offs_f,
+    const float* __restrict__ pad_off_f,
+    int nrows, int k, int e_count, float input_scale)
+{
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const int e = lt_find_expert(offs_f, e_count, row);
+    const int r = row - (int)offs_f[e];
+    const int bk = k >> 4;
+    const int hk = k >> 1;
+    const __nv_bfloat16* xr = x + (size_t)row * (size_t)k;
+    unsigned char* qr = qout + (size_t)row * (size_t)hk;
+    for (int b = threadIdx.x; b < bk; b += blockDim.x) {
+        float v[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) v[i] = __bfloat162float(xr[16 * b + i]);
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));
+        unsigned char sc = 0;
+        unsigned long long w8 = 0ull;
+        if (amax > 0.0f) {
+            sc = lt_e4m3_code((amax * (1.0f / 6.0f)) / input_scale);
+            const float sf = lt_e4m3_decode((unsigned)sc);
+            if (sf > 0.0f) {
+                const float inv = 1.0f / (sf * input_scale);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const unsigned lo = lt_e2m1_code(v[2 * i] * inv);
+                    const unsigned hi = lt_e2m1_code(v[2 * i + 1] * inv);
+                    w8 |= (unsigned long long)((lo & 0xFu) | ((hi & 0xFu) << 4)) << (8 * i);
+                }
+            }
+        }
+        sout[lt_tiled_scale_off(e, r, b, bk, pad_off_f)] = sc;
+        *reinterpret_cast<unsigned long long*>(qr + 8 * b) = w8;
+    }
 }

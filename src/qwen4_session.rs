@@ -130,6 +130,41 @@ impl DevSession {
         })
     }
 
+    /// Сброс последовательности с СОХРАНЕНИЕМ аллокаций (KV-буфера, GDN/QSA/PLE
+    /// состояния): новый запрос не пересоздаёт и не зануляет большие буферы
+    /// (ensure роста KV = десятки МБ H2D на каждый запрос). `Ok(false)` —
+    /// бэкенд не умеет zero_in_place, вызывающий создаёт сессию заново.
+    pub fn reset(&mut self, b: &dyn Backend) -> Result<bool, BackendError> {
+        for c in self.kv.iter_mut().flatten() {
+            c.reset();
+        }
+        for qs in self.qsa.iter_mut().flatten() {
+            qs.nblocks = 0;
+            qs.pending_rows = 0;
+            qs.last_idx_k = None;
+        }
+        for g in self.gdn.iter_mut().flatten() {
+            g.last_proj = None;
+            g.last_q = None;
+            g.last_k = None;
+            g.last_v = None;
+            g.last_g = None;
+            g.last_beta = None;
+            if !b.zero_in_place(&g.conv)? || !b.zero_in_place(&g.ssm)? {
+                return Ok(false);
+            }
+        }
+        if let Some(p) = self.ple.as_mut() {
+            p.last_normed = None;
+            if !b.zero_in_place(&p.ring)? {
+                return Ok(false);
+            }
+        }
+        self.tokens.clear();
+        self.pos = 0;
+        Ok(true)
+    }
+
     /// Добавить токены (префилл или один шаг декода) и вернуть логиты
     /// последней позиции.
     /// Префилл/декод с чанкованием длинного промпта (по умолчанию 2048
@@ -263,9 +298,13 @@ impl DevSession {
         let t_all = ids.len();
         let w = max_rows.max(1).min(t_all);
         let tail_start = t_all - w;
+        let t_ext = std::time::Instant::now();
         let mut extract: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
         for _ in tap_layers {
             extract.push(b.empty(vec![w, h])?);
+        }
+        if std::env::var("QWEN4_PROF2").is_ok() {
+            eprintln!("extract alloc {:.2} ms", t_ext.elapsed().as_secs_f64() * 1e3);
         }
         let mut last: Option<Tensor> = None;
         let mut start = 0usize;
@@ -526,13 +565,56 @@ impl DevSession {
         // ngram-id только новых позиций (хвост истории + ids; без пересчёта
         // всей последовательности — чанковый префилл).
         let nheads = model.ngram.ngram_heads;
-        let nids: Vec<u32> = model.ngram.ids_append(&self.tokens, ids);
-
-        // эмбеддинг токенов → потоки [t, hc·h]
         let dbg_emb = std::env::var("QWEN4_PROF2").is_ok();
+        if dbg_emb {
+            let tp = std::time::Instant::now();
+            b.synchronize()?;
+            eprintln!("pre-forward sync {:.2} ms", tp.elapsed().as_secs_f64() * 1e3);
+        }
         let mut te = std::time::Instant::now();
         let mut em_t: [f64; 4] = [0.0; 4];
-        let x = {
+        let nids: Vec<u32> = model.ngram.ids_append(&self.tokens, ids);
+        let ngram_ms = te.elapsed().as_secs_f64() * 1e3;
+        te = std::time::Instant::now();
+
+        // эмбеддинг токенов → потоки [t, hc·h]
+        // Prefill-остаток в bf16 (как у bf16-активаций): вдвое меньше трафика
+        // HC/inject; реальная модель (hidden>=512) и t>=32. QWEN4_RESIDUAL_BF16=0
+        // выключает (A/B и тесты малых фикстур).
+        let want_bf16_x = model.cfg.hidden >= 512
+            && t >= 32
+            && std::env::var("QWEN4_RESIDUAL_BF16")
+                .map(|v| v != "0" && v != "off")
+                .unwrap_or(true);
+        let mut x_bf16 = false;
+        let tx0 = std::time::Instant::now();
+        let x = if want_bf16_x {
+            match b.empty_bf16_rows(vec![t, width]) {
+                Ok(xx) if b.embed_hc_bf16(ids, &model.embed, &xx, hc)? => {
+                    x_bf16 = true;
+                    xx
+                }
+                _ => {
+                    let mut xx = b.empty(vec![t, width])?;
+                    if !b.embed_hc(ids, &model.embed, &xx, hc)? {
+                        let mut emb = b.empty(vec![t, h])?;
+                        b.embedding(ids, &model.embed, &mut emb)?;
+                        let row = b.to_cpu_f32(&emb)?;
+                        if dbg_emb { em_t[0] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
+                        let mut buf = vec![0.0f32; t * width];
+                        for r in 0..t {
+                            for s in 0..hc {
+                                buf[r * width + s * h..r * width + (s + 1) * h]
+                                    .copy_from_slice(&row[r * h..(r + 1) * h]);
+                            }
+                        }
+                        xx = b.from_cpu_f32(&buf, vec![t, width])?;
+                        if dbg_emb { em_t[1] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
+                    }
+                    xx
+                }
+            }
+        } else {
             let mut xx = b.empty(vec![t, width])?;
             if !b.embed_hc(ids, &model.embed, &xx, hc)? {
                 let mut emb = b.empty(vec![t, h])?;
@@ -551,6 +633,8 @@ impl DevSession {
             }
             xx
         };
+        let tx_ms = tx0.elapsed().as_secs_f64() * 1e3;
+        te = std::time::Instant::now();
 
         // PLE-эмбеддинги новых позиций: [t·nheads, hd] → [t, ple_dim]
         let hd = model.ngram.head_dim;
@@ -568,11 +652,31 @@ impl DevSession {
                 b.scale(&e, &mut e2, *scale)?;
                 e2
             }
+            DevPleTable::HostPread { scale, .. } => {
+                let mut pe_opt = None;
+                if let Some(raw) = model.ple_table.gather_emb_fp8(&model.ngram, &nids)? {
+                    if dbg_emb { em_t[2] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
+                    pe_opt = b.fp8_bytes_to_f32(&raw, t * nheads, hd, *scale)?;
+                    if dbg_emb { em_t[3] = te.elapsed().as_secs_f64() * 1e3; }
+                }
+                if let Some(pe) = pe_opt {
+                    pe
+                } else {
+                    let host = model
+                        .ple_table
+                        .gather_emb(&model.ngram, &nids)?
+                        .expect("host PLE gather");
+                    if dbg_emb { em_t[2] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
+                    let pe = b.from_cpu_f32(&host, vec![t * nheads, hd])?;
+                    if dbg_emb { em_t[3] = te.elapsed().as_secs_f64() * 1e3; }
+                    pe
+                }
+            }
             DevPleTable::HostMmap { .. } => {
                 let host = model
                     .ple_table
                     .gather_emb(&model.ngram, &nids)?
-                    .expect("HostMmap gather");
+                    .expect("host PLE gather");
                 if dbg_emb { em_t[2] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
                 let pe = b.from_cpu_f32(&host, vec![t * nheads, hd])?;
                 if dbg_emb { em_t[3] = te.elapsed().as_secs_f64() * 1e3; }
@@ -580,14 +684,30 @@ impl DevSession {
             }
         };
         let ple_emb = ple_emb.view(vec![t, ple_dim]);
-        if dbg_emb && matches!(model.ple_table, DevPleTable::HostMmap { .. }) {
+        if dbg_emb
+            && matches!(
+                model.ple_table,
+                DevPleTable::HostMmap { .. } | DevPleTable::HostPread { .. }
+            )
+        {
+            let _ = em_t[1];
             eprintln!(
-                "emb: to_cpu_emb {:.2} from_x {:.2} ple_gather {:.2} ple_up {:.2} ms",
-                em_t[0], em_t[1], em_t[2], em_t[3]
+                "emb: ngram {:.2} x {:.2} ple_gather {:.2} ple_up {:.2} ms",
+                ngram_ms, tx_ms, em_t[2], em_t[3]
             );
         }
 
-        stage!(0);
+        if prof {
+            let host_ms = mark.elapsed().as_secs_f64() * 1e3;
+            let ts = std::time::Instant::now();
+            b.synchronize()?;
+            let sync_ms = ts.elapsed().as_secs_f64() * 1e3;
+            if dbg_emb {
+                eprintln!("stage0: host {host_ms:.2} sync {sync_ms:.2} ms");
+            }
+            p[0] += (host_ms + sync_ms) / 1e3;
+            mark = std::time::Instant::now();
+        }
         // заранее вырастить KV под pos0+t (без цепочки переливов в слоях)
         for c in self.kv.iter_mut().flatten() {
             c.ensure(b, pos0 + t)?;
@@ -626,6 +746,9 @@ impl DevSession {
         let mut x = x;
         let mut tap_next = 0usize;
         let mut taps: Vec<Tensor> = Vec::with_capacity(tap_layers.len());
+        // pre_normed — RMSNorm следующего HC-блока, посчитанный fused-inject'ом
+        // (экономит отдельное ядро norm и чтение x 66 МБ/блок).
+        let mut pre_normed: Option<Tensor> = None;
         for (i, layer) in model.layers.iter().enumerate() {
             if let Some(ple) = layer.ple.as_ref() {
                 let ple_add = model.ple_forward_state(
@@ -640,14 +763,36 @@ impl DevSession {
                     eps,
                     self.ple.as_mut(),
                 )?;
-                let mut nx = b.empty(vec![t, width])?;
-                b.add(&x, &ple_add, &mut nx)?;
-                x = nx;
+                if x_bf16 {
+                    let nx = b.empty_bf16_rows(vec![t, width])?;
+                    if !b.add_f32_to_bf16(&x, &ple_add, &nx)? {
+                        return Err(BackendError::UnsupportedFormat(
+                            "add_f32_to_bf16: бэкенд не умеет".into(),
+                        ));
+                    }
+                    x = nx;
+                } else {
+                    let mut nx = b.empty(vec![t, width])?;
+                    b.add(&x, &ple_add, &mut nx)?;
+                    x = nx;
+                }
+                pre_normed = None;
                 stage!(1);
             }
-            let (mixed, hc_normed) =
-                model.hc_forward_fused(b, &layer.attn_hc, &x, t, h, hc, eps)?;
-            if tap_next < tap_layers.len() && tap_layers[tap_next] == i {
+            let want_tap = tap_next < tap_layers.len() && tap_layers[tap_next] == i;
+            let (mixed, hc_normed) = model.hc_forward_fused(
+                b,
+                &layer.attn_hc,
+                &x,
+                t,
+                h,
+                hc,
+                eps,
+                pre_normed.as_ref(),
+                t >= 32 && !want_tap,
+            )?;
+            pre_normed = None;
+            if want_tap {
                 taps.push(mixed.clone());
                 tap_next += 1;
             }
@@ -677,25 +822,77 @@ impl DevSession {
             if let (Some(iw), Some(normed)) =
                 (layer.attn_hc.inject.as_ref(), hc_normed.as_ref())
             {
-                x = model.inject_forward_fused(b, &x, &block, normed, iw, t, h, hc)?;
+                let (nx, pn) = model.inject_forward_fused(
+                    b,
+                    &x,
+                    &block,
+                    normed,
+                    iw,
+                    t,
+                    h,
+                    hc,
+                    Some(&layer.mlp_hc.norm),
+                    eps,
+                )?;
+                x = nx;
+                pre_normed = pn;
             }
             stage!(5);
-            let (mixed, hc_normed) =
-                model.hc_forward_fused(b, &layer.mlp_hc, &x, t, h, hc, eps)?;
+            let (mixed, hc_normed) = model.hc_forward_fused(
+                b,
+                &layer.mlp_hc,
+                &x,
+                t,
+                h,
+                hc,
+                eps,
+                pre_normed.as_ref(),
+                // Малые t в MoE идут slots_batch-путём (ждёт f32 x).
+                t >= 512,
+            )?;
+            pre_normed = None;
             stage!(6);
             let cls = model.moe_forward(b, &layer.moe, &mixed, t, h)?;
             stage!(7);
             if let (Some(iw), Some(normed)) =
                 (layer.mlp_hc.inject.as_ref(), hc_normed.as_ref())
             {
-                x = model.inject_forward_fused(b, &x, &cls, normed, iw, t, h, hc)?;
+                let next_norm = if i + 1 < model.layers.len() {
+                    &model.layers[i + 1].attn_hc.norm
+                } else {
+                    &model.final_hc.norm
+                };
+                let (nx, pn) = model.inject_forward_fused(
+                    b,
+                    &x,
+                    &cls,
+                    normed,
+                    iw,
+                    t,
+                    h,
+                    hc,
+                    Some(next_norm),
+                    eps,
+                )?;
+                x = nx;
+                pre_normed = pn;
             }
             stage!(8);
         }
         let mut logits: Option<Tensor> = None;
         let mut logits_all_opt: Option<Tensor> = None;
         if want_logits {
-            let (hidden, _) = model.hc_forward_fused(b, &model.final_hc, &x, t, h, hc, eps)?;
+            let (hidden, _) = model.hc_forward_fused(
+                b,
+                &model.final_hc,
+                &x,
+                t,
+                h,
+                hc,
+                eps,
+                pre_normed.as_ref(),
+                false,
+            )?;
             stage!(9);
             if all_logits {
                 let mut la = b.empty(vec![t, cfg.vocab])?;

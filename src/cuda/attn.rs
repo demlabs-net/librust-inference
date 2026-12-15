@@ -100,7 +100,7 @@ macro_rules! cuda_backend_attn {
                 crate::backend::TensorInner::CudaF16(k16),
                 crate::backend::TensorInner::CudaF16(v16),
             ) = (&k.inner, &v.inner)
-            && self.attn_prefill_blas(q, k16, v16, mask, y, tq, tkv, n_heads, kv_heads, hd)?
+            && self.attn_prefill_blas(q, k16, v16, mask, y, tq, tkv, n_heads, kv_heads, hd, None)?
         {
             return Ok(());
         }
@@ -290,6 +290,48 @@ macro_rules! cuda_backend_attn {
         // generations: every new tkv created a new bucket entry forever).
         push_capped(&self.pool, scratch, 4);
         Ok(())
+    }
+
+    fn attn_ar_prefill_causal(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        y: &Tensor,
+        n_heads: usize,
+        kv_heads: usize,
+        hd: usize,
+        q_pos0: usize,
+    ) -> Result<(), BackendError> {
+        let tq = q.shape()[1];
+        let tkv = k.shape()[1];
+        if tq >= 32
+            && !crate::flags::cuda_no_attn_blas()
+            && hd <= 256
+            && hd.is_multiple_of(8)
+            && n_heads.is_multiple_of(kv_heads)
+            && let (
+                crate::backend::TensorInner::CudaF16(k16),
+                crate::backend::TensorInner::CudaF16(v16),
+            ) = (&k.inner, &v.inner)
+            && self.attn_prefill_blas(
+                q,
+                k16,
+                v16,
+                mask,
+                y,
+                tq,
+                tkv,
+                n_heads,
+                kv_heads,
+                hd,
+                Some(q_pos0),
+            )?
+        {
+            return Ok(());
+        }
+        self.attn_ar(q, k, v, mask, y, n_heads, kv_heads, hd)
     }
 
     fn mhsa(

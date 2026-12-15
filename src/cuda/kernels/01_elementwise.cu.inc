@@ -158,5 +158,5 @@ extern "C" __global__ void silu_mul2_f32(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float g = gate[i];
-    out[i] = (g / (1.0f + expf(-g))) * up[i];
+    out[i] = (g / (1.0f + __expf(-g))) * up[i];
 }

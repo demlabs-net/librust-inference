@@ -29,6 +29,15 @@ impl CudaBackend {
         {
             return Ok(s);
         }
+        if std::env::var_os("QWEN35_POOL_MISS_LOG").is_some() && n * 2 > 1024 * 1024 {
+            let total: usize = pool.iter().map(|(k, v)| k * 2 * v.len()).sum();
+            eprintln!(
+                "POOL_BF16 MISS n={n} MB={:.1} pool_total_MB={:.0} buckets={}",
+                n as f64 * 2.0 / 1048576.0,
+                total as f64 / 1048576.0,
+                pool.len()
+            );
+        }
         unsafe { self.stream.alloc::<half::bf16>(n) }.map_err(map_err)
     }
 
@@ -468,6 +477,7 @@ impl CudaBackend {
         n_heads: usize,
         kv_heads: usize,
         hd: usize,
+        causal_qpos0: Option<usize>,
     ) -> Result<bool, BackendError> {
         if crate::flags::cuda_no_cublas() || crate::flags::cuda_no_attn_blas() {
             return Ok(false);
@@ -540,6 +550,15 @@ impl CudaBackend {
         let scale = 1.0f32 / (hd as f32).sqrt();
         for q0 in (0..tq).step_by(ch) {
             let c = (tq - q0).min(ch);
+            // Каузальная граница: запросы [q0, q0+c) видят ключи не дальше
+            // абсолютной позиции q_pos0+q0+c-1 (позиции ключей = индексы KV).
+            let klimit = match causal_qpos0 {
+                Some(p0) => (p0 + q0 + c).min(tkv),
+                None => tkv,
+            };
+            if klimit == 0 {
+                continue;
+            }
             // Q-чанк → f16 (одна голова за другой внутри цикла).
             {
                 let f = self.function("cast_f32_f16_slice")?;
@@ -564,7 +583,7 @@ impl CudaBackend {
                     q_stride32,
                     f32_base,
                     tkvpad32,
-                    tkv32,
+                    klimit as i32,
                     c32,
                     hd32,
                     scale,
@@ -582,16 +601,19 @@ impl CudaBackend {
                     let p_off = q16_len as i64;
                     let stride32 = tkvpad32;
                     let mask_row0 = q0 as i32;
+                    let mask_stride32 = tkv32;
+                    let klimit32 = klimit as i32;
                     let mut la = self.launcher(&f);
                     la.arg(&*f32buf);
                     la.arg(mslice);
                     la.arg(&mut *f16buf);
-                    la.arg(&tkv32);
+                    la.arg(&klimit32);
                     la.arg(&has_mask);
                     la.arg(&sc_off);
                     la.arg(&p_off);
                     la.arg(&stride32);
                     la.arg(&mask_row0);
+                    la.arg(&mask_stride32);
                     unsafe { la.launch(cfg) }.map_err(map_err)?;
                 }
                 self.gemm_ex_f16(
@@ -604,7 +626,7 @@ impl CudaBackend {
                     q_stride32,
                     hd32,
                     c32,
-                    tkv32,
+                    klimit as i32,
                     1.0,
                     false,
                     false,
@@ -745,6 +767,87 @@ impl CudaBackend {
             }
         };
         res.map_err(|e| BackendError::native(format!("cublas gemm_ex bf16 rows: {e}")))?;
+        Ok(())
+    }
+
+    /// bf16×bf16 → bf16 (row-major) для HC up-mix: без f32-буфера mix.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm_nt_bf16_out_impl(
+        &self,
+        a: &Tensor,
+        w: &cudarc::driver::CudaSlice<half::bf16>,
+        c_bf: &cudarc::driver::CudaSlice<half::bf16>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        if crate::flags::cuda_no_cublas() {
+            return Err(BackendError::UnsupportedFormat(
+                "gemm_nt_bf16_out: CUDA_NO_CUBLAS=1".into(),
+            ));
+        }
+        if !k.is_multiple_of(8) {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "gemm_nt_bf16_out: k={k} не кратно 8"
+            )));
+        }
+        let mut guard = lock_poison_resilient(&self.cublas);
+        if guard.is_none() {
+            match CudaBlas::new(self.stream.clone()) {
+                Ok(b) => *guard = Some(Arc::new(b)),
+                Err(e) => {
+                    return Err(BackendError::native(format!(
+                        "gemm_nt_bf16_out: cuBLAS unavailable: {e}"
+                    )));
+                }
+            }
+        }
+        let blas = guard.as_ref().expect("cuBLAS инициализирован").clone();
+        let mut a_tmp = if a.as_cuda_bf16_rows_opt().is_none() {
+            Some(self.cast_bf16(a)?)
+        } else {
+            None
+        };
+        let a_bf = if let Some(t) = a_tmp.as_ref() {
+            t
+        } else {
+            a.as_cuda_bf16_rows_opt().unwrap()
+        };
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        let res = {
+            let (wptr, _w_guard) = w.device_ptr(&self.stream);
+            let (aptr, _a_guard) = a_bf.device_ptr(&self.stream);
+            let (cptr, _c_guard) = c_bf.device_ptr(&self.stream);
+            unsafe {
+                cudarc::cublas::result::gemm_ex(
+                    *blas.handle(),
+                    cublasOperation_t::CUBLAS_OP_T,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha as *const f32 as *const std::ffi::c_void,
+                    wptr as *const std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    k as i32,
+                    aptr as *const std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    k as i32,
+                    &beta as *const f32 as *const std::ffi::c_void,
+                    cptr as *mut std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    n as i32,
+                    cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )
+            }
+        };
+        if let Some(t) = a_tmp.take() {
+            self.pool_a_scratch(KernA::BF16(t));
+        }
+        res.map_err(|e| BackendError::native(format!("cublas gemm_ex bf16 out: {e}")))?;
         Ok(())
     }
 

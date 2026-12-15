@@ -82,6 +82,9 @@ pub struct Range {
 pub struct Ninfer {
     /// Тома: [0] — сам контейнер, дальше `NINPRT`.
     maps: Vec<Arc<Mmap>>,
+    /// Пути файлов томов (для pread-доступа к большим host-таблицам без
+    /// mmap-фолтов на каждую случайную страницу).
+    volume_paths: Vec<std::path::PathBuf>,
     /// Границы payload томов в глобальных смещениях: начало каждого тома.
     starts: Vec<u64>,
     /// Смещение payload внутри файла тома (у контейнера > 0, у `NINPRT` 0).
@@ -188,6 +191,7 @@ impl Ninfer {
         // (выравнивание до 32, как в живом файле), дальше `files[]`.
         let base0 = align_up(json_end as u64, PAYLOAD_ALIGN);
         let mut maps = vec![Arc::new(map)];
+        let mut volume_paths = vec![path.to_path_buf()];
         let mut starts = vec![0u64];
         let mut bases = vec![base0];
         let files = manifest
@@ -224,10 +228,12 @@ impl Ninfer {
             starts.push(prev_end);
             bases.push(part_base);
             maps.push(Arc::new(m));
+            volume_paths.push(part_path);
         }
 
         Ok(Self {
             maps,
+            volume_paths,
             starts,
             bases,
             objects,
@@ -386,6 +392,70 @@ impl Ninfer {
     /// Сырые сегменты объекта в mmap-томах: (mmap, file_offset, len).
     /// Для host-таблиц (PLE) — прямой доступ к файлу без копии всей таблицы
     /// в RAM: страницы файла остаются page-cache (вытесняемыми) и не свопятся.
+    /// Сегменты объекта как (открытый файл тома, file_offset, len) — для
+    /// pread-сборки без mmap-фолтов (PLE: десятки тысяч случайных строк).
+    pub fn raw_segments_file(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(Arc<std::fs::File>, usize, usize)>, String> {
+        let obj = self
+            .object_by_name(name)
+            .ok_or_else(|| format!("bindings: нет {name}"))?;
+        let mut out = Vec::new();
+        let mut cached: HashMap<usize, Arc<std::fs::File>> = HashMap::new();
+        for r in self.slice_ranges(obj)? {
+            let f = if let Some(f) = cached.get(&r.volume) {
+                Arc::clone(f)
+            } else {
+                let p = self
+                    .volume_paths
+                    .get(r.volume)
+                    .ok_or_else(|| format!("том {} неизвестен", r.volume))?;
+                let f = Arc::new(
+                    std::fs::File::open(p)
+                        .map_err(|e| format!("{}: {e}", p.display()))?,
+                );
+                cached.insert(r.volume, Arc::clone(&f));
+                f
+            };
+            out.push((f, r.file_offset as usize, r.len as usize));
+        }
+        Ok(out)
+    }
+
+    /// Сегменты объекта как (том, file_offset, len) — без открытия файлов.
+    pub fn raw_segments_meta(
+        &self,
+        name: &str,
+    ) -> Result<Vec<(usize, u64, usize)>, String> {
+        let obj = self
+            .object_by_name(name)
+            .ok_or_else(|| format!("bindings: нет {name}"))?;
+        Ok(self
+            .slice_ranges(obj)?
+            .into_iter()
+            .map(|r| (r.volume, r.file_offset, r.len as usize))
+            .collect())
+    }
+
+    /// Открыть файл тома для pread (с POSIX_FADV_RANDOM: случайные строки
+    /// PLE не должны тянуть 128К readahead и забивать page cache).
+    pub fn open_volume_file(&self, volume: usize) -> Result<Arc<std::fs::File>, String> {
+        let p = self
+            .volume_paths
+            .get(volume)
+            .ok_or_else(|| format!("том {volume} неизвестен"))?;
+        let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let _ = unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM)
+            };
+        }
+        Ok(Arc::new(f))
+    }
+
     pub fn raw_segments(
         &self,
         name: &str,

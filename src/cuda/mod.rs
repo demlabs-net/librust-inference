@@ -140,15 +140,15 @@ impl Drop for CudaBuffer {
             // на каждый временный тензор (десятки секунд на префилл). Держим
             // большие буферы до общего бюджета 2 ГиБ (рядом с vLLM на 121 ГиБ
             // unified остаётся ~20 ГиБ; peek-активации в этот бюджет влезают).
-            const POOL_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+            const POOL_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
             let cap = if s.len() * 4 <= SMALL_BYTES {
                 256
             } else if s.len() * 4 <= MEDIUM_BYTES {
                 64
             } else if s.len() * 4 <= BIG_BYTES {
-                8
+                32
             } else {
-                4
+                16
             };
             let bytes = key * 4;
             let pool_total = |p: &HashMap<usize, Vec<CudaSlice<f32>>>| -> usize {
@@ -250,12 +250,12 @@ fn push_capped<T>(
     // на каждый GEMM слоя → префилл 2К токенов тормозил на секунды.
     const SMALL_BYTES: usize = 2 * 1024 * 1024;
     const HUGE_BYTES: usize = 512 * 1024 * 1024;
-    const BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    const BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
     let bytes = sl.len() * elem_bytes;
     if bytes > HUGE_BYTES {
         return;
     }
-    let cap = if bytes <= SMALL_BYTES { 16 } else if bytes <= 64 * 1024 * 1024 { 4 } else { 2 };
+    let cap = if bytes <= SMALL_BYTES { 16 } else if bytes <= 64 * 1024 * 1024 { 8 } else { 4 };
     let mut pool = lock_poison_resilient(pool);
     let cur_len = pool.get(&sl.len()).map(|v| v.len()).unwrap_or(0);
     let keep = if cur_len >= cap {
@@ -316,6 +316,8 @@ pub struct CudaBackend {
     activation: std::sync::atomic::AtomicU8,
     /// Состояние быстрого W4A4 MoE через cuBLASLt FP4 (лениво).
     lt: Mutex<Option<lt::LtState>>,
+    /// Состояние плотных NVFP4 GEMM через cuBLASLt FP4 (лениво).
+    dense_fp4: Mutex<Option<fp4_dense::DenseFp4State>>,
 }
 
 impl CudaBackend {
@@ -357,6 +359,7 @@ impl CudaBackend {
             activation: std::sync::atomic::AtomicU8::new(0),
             launches: std::sync::atomic::AtomicU64::new(0),
             lt: Mutex::new(None),
+            dense_fp4: Mutex::new(None),
         })
     }
 
@@ -405,6 +408,33 @@ impl CudaBackend {
             }
         }
         self.stream.alloc_zeros::<f32>(n).map_err(map_err)
+    }
+
+    /// То же, но на промахе БЕЗ memset (для fully-overwritten буферов:
+    /// `empty`, `from_cpu_f32`): `alloc_zeros` на 126 МБ-активациях стоил
+    /// десятки мс zero-ядер на каждый промах пула.
+    fn take_pooled_uninit(&self, n: usize) -> Result<CudaSlice<f32>, BackendError> {
+        let mut pool = lock_poison_resilient(&self.pool);
+        if let Some(bucket) = pool.get_mut(&n)
+            && let Some(s) = bucket.pop()
+        {
+            POOL_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(s);
+        }
+        POOL_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var_os("QWEN35_POOL_MISS_LOG").is_some() && n * 4 > 1024 * 1024 {
+            let total: usize = pool
+                .iter()
+                .map(|(k, v)| k * 4 * v.len())
+                .sum();
+            eprintln!(
+                "POOL MISS(uninit) n={n} MB={:.1} pool_total_MB={:.0} buckets={}",
+                n as f64 * 4.0 / 1048576.0,
+                total as f64 / 1048576.0,
+                pool.len()
+            );
+        }
+        unsafe { self.stream.alloc::<f32>(n) }.map_err(map_err)
     }
 
     /// Единственная точка создания launcher'а: считает запуски кернелов
@@ -497,6 +527,8 @@ mod q8rows;
 mod qwen4_fused;
 #[macro_use]
 mod lt;
+#[macro_use]
+mod fp4_dense;
 use qwen4_fused::is_cuda_f32;
 #[macro_use]
 mod nvfp4_gemm;
@@ -528,4 +560,5 @@ impl Backend for CudaBackend {
     cuda_backend_upload!();
     cuda_backend_vecops!();
     cuda_backend_lt!();
+    cuda_backend_dense_fp4!();
 }

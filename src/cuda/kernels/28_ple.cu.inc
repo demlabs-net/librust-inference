@@ -124,3 +124,73 @@ extern "C" __global__ void ple_conv_silu_add_res_f32(
                     * sig[(size_t)tok * (size_t)hc + (size_t)s];
     out[idx] = sil + res;
 }
+
+
+// То же с bf16 x (prefill residual в bf16).
+extern "C" __global__ void ple_gate_sigmoid_bf16x_f32(
+    const float* __restrict__ key,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ norm_key,
+    const float* __restrict__ norm_query,
+    float* __restrict__ sig,
+    int t, int width, int h, int hc, float eps)
+{
+    const int tok = blockIdx.x;
+    const int c = blockIdx.y;
+    if (tok >= t || c >= hc) return;
+    const int base = tok * width + c * h;
+    float sk = 0.0f, sx = 0.0f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) {
+        const float kv = key[base + i];
+        const float xv = __bfloat162float(x[base + i]);
+        sk += kv * kv;
+        sx += xv * xv;
+    }
+    __shared__ float shk[256];
+    __shared__ float shx[256];
+    shk[threadIdx.x] = sk;
+    shx[threadIdx.x] = sx;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if ((int)threadIdx.x < o) {
+            shk[threadIdx.x] += shk[threadIdx.x + o];
+            shx[threadIdx.x] += shx[threadIdx.x + o];
+        }
+        __syncthreads();
+    }
+    const float invk = rsqrtf(shk[0] / (float)h + eps);
+    const float invx = rsqrtf(shx[0] / (float)h + eps);
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) {
+        const float nk = key[base + i] * invk * (1.0f + norm_key[c * h + i]);
+        const float xv = __bfloat162float(x[base + i]);
+        const float nq = xv * invx * (1.0f + norm_query[c * h + i]);
+        dot += nk * nq;
+    }
+    __shared__ float shd[256];
+    shd[threadIdx.x] = dot;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if ((int)threadIdx.x < o) shd[threadIdx.x] += shd[threadIdx.x + o];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float g2 = shd[0] / sqrtf((float)h);
+        const float ac = fmaxf(fabsf(g2), 1e-6f);
+        const float gate = (g2 / ac) * sqrtf(ac);
+        sig[(size_t)tok * (size_t)hc + (size_t)c] = 1.0f / (1.0f + expf(-gate));
+    }
+}
+
+
+// Потоковая конверсия сырых FP8 E4M3 байт (PLE-строки, собранные pread'ом)
+// в f32 со скейлом — вместо CPU-декода десятков тысяч строк.
+extern "C" __global__ void ple_e4m3_bytes_scale_f32(
+    const unsigned char* __restrict__ src,
+    float* __restrict__ dst,
+    int n, float scale)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = fp8_e4m3_to_f32((unsigned int)src[i]) * scale;
+}

@@ -34,9 +34,10 @@ impl CudaBackend {
         n: usize,
         epilogue: Option<f32>,
     ) -> Result<(), BackendError> {
-        if !matches!(a.inner, crate::backend::TensorInner::Cuda(_)) {
+        let a_is_bf16 = a.as_cuda_bf16_rows_opt().is_some();
+        if !matches!(a.inner, crate::backend::TensorInner::Cuda(_)) && !a_is_bf16 {
             return Err(BackendError::UnsupportedFormat(
-                "CudaNvfp4Rows: активация должна быть f32 CUDA".into(),
+                "CudaNvfp4Rows: активация должна быть f32 или bf16 CUDA".into(),
             ));
         }
         if k == 0 || n == 0 || k % 32 != 0 || m == 0 {
@@ -45,6 +46,11 @@ impl CudaBackend {
             )));
         }
         if m <= 8 {
+            if a_is_bf16 {
+                return Err(BackendError::UnsupportedFormat(
+                    "CudaNvfp4Rows: bf16-активация только для prefill (m>8)".into(),
+                ));
+            }
             if n <= 1024 && k >= 1024 {
                 let nb = k >> 4;
                 let block = if nb <= 128 { 128u32 } else { 256u32 };
@@ -157,7 +163,13 @@ impl CudaBackend {
             la.arg(&rb32);
             unsafe { la.launch(cfg) }.map_err(map_err)?;
 
-            let a_bf = self.cast_bf16(a)?;
+            let a_is_bf16 = a.as_cuda_bf16_rows_opt().is_some();
+            let a_bf_tmp = if a_is_bf16 { None } else { Some(self.cast_bf16(a)?) };
+            let a_bf: &cudarc::driver::CudaSlice<half::bf16> = if let Some(t) = a_bf_tmp.as_ref() {
+                t
+            } else {
+                a.as_cuda_bf16_rows_opt().unwrap()
+            };
             let alpha = 1.0f32;
             let beta = 0.0f32;
             use cudarc::driver::{DevicePtr, DevicePtrMut};
@@ -190,7 +202,9 @@ impl CudaBackend {
                     )
                 }
             };
-            self.pool_a_scratch(KernA::BF16(a_bf));
+            if let Some(t) = a_bf_tmp {
+                self.pool_a_scratch(KernA::BF16(t));
+            }
             res.map_err(|e| BackendError::native(format!("cublas gemm_ex nvfp4 rows m={m} n={n} k={k} rb={}: {e}", p.row_bytes)))?;
         }
         Ok(())

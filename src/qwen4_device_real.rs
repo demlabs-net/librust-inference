@@ -109,7 +109,7 @@ fn e2m1_decode(n: u8) -> f32 {
 }
 
 /// Квантование f32 в код E2M1 (round-to-nearest по 8 уровням, знак — бит 3).
-fn e2m1_encode(v: f32) -> u8 {
+pub(crate) fn e2m1_encode(v: f32) -> u8 {
     let sign = if v < 0.0 { 8u8 } else { 0u8 };
     let a = v.abs();
     let idx = if a < 0.25 {
@@ -133,7 +133,7 @@ fn e2m1_encode(v: f32) -> u8 {
 }
 
 /// Декод E4M3 (FN, 0x7F/0xFF — NaN) в f32 — зеркало `fp8_e4m3_to_f32`.
-fn e4m3_decode(b: u8) -> f32 {
+pub(crate) fn e4m3_decode(b: u8) -> f32 {
     let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
     let exp = (b >> 3) & 0x0F;
     let man = (b & 7) as f32;
@@ -147,7 +147,7 @@ fn e4m3_decode(b: u8) -> f32 {
 }
 
 /// Ближайшее представимое E4M3 (0..448) для неотрицательного x.
-fn e4m3_encode(x: f32) -> u8 {
+pub(crate) fn e4m3_encode(x: f32) -> u8 {
     if !(x > 0.0) || x.is_nan() {
         return 0;
     }
@@ -409,6 +409,16 @@ fn load_gemm_bf16(
         return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
     }
     let v = to_bf16(&fmt, &bytes, name)?;
+    // Плотные веса → cuBLASLt FP4 (per-tensor scale + тайловые скейлы):
+    // только матрицы, кратные 128×64; lm_head остаётся старым (decode GEMV).
+    if !name.contains("lm_head") && shape.len() == 2 && shape[0] >= 128 {
+        if let Some(t) = b
+            .from_bf16_dense_fp4(&v, shape[0], shape[1])
+            .map_err(|e| be(name, e))?
+        {
+            return Ok(t);
+        }
+    }
     let qmode = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
     // lmrow: lm_head отдельно — int8 per-row (cuBLAS INT8 tensor cores;
     // draft-окно считает lm_head на 8 строках и NVFP4-GEMV там
@@ -648,13 +658,15 @@ fn load_ple_table(
     // NINFER-файла и собираем строки по ngram-id на хосте (page-cache
     // вытесняемый; co-run с vLLM на 121 ГиБ unified просто не влезает с
     // 20 ГиБ лишнего resident).
-    use crate::qwen4_device::HostPleShard;
+    use crate::qwen4_device::HostPleShardFile;
     let mut shards = Vec::with_capacity(ngram.shards);
+    let mut vol_files: std::collections::HashMap<usize, std::sync::Arc<std::fs::File>> =
+        std::collections::HashMap::new();
     for s in 0..ngram.shards {
         let name = format!("{base}.shard_{s}.weight");
         let rows = rows_per_shard[s] as usize;
         let segs = n
-            .raw_segments(&name)
+            .raw_segments_meta(&name)
             .map_err(|e| format!("{name}: {e}"))?;
         let seg_len: usize = segs.iter().map(|x| x.2).sum();
         if seg_len != rows * hd {
@@ -663,17 +675,28 @@ fn load_ple_table(
                 rows * hd
             ));
         }
-        // Все сегменты шарда в одном томе (иначе берём первый map — при
-        // разбиении по томам нужно расширить HostPleShard; в артефакте один).
-        let map = segs
+        // Все сегменты шарда в одном томе (в артефакте один файл).
+        let vol = segs
             .first()
-            .map(|x| x.0.clone())
+            .map(|x| x.0)
             .ok_or_else(|| format!("{name}: пустые сегменты"))?;
-        if segs.iter().any(|x| !std::sync::Arc::ptr_eq(&x.0, &map)) {
+        if segs.iter().any(|x| x.0 != vol) {
             return Err(format!("{name}: шард разбит между томами — не поддержано"));
         }
-        let segments = segs.into_iter().map(|(_, off, len)| (off, len)).collect();
-        shards.push(HostPleShard { map, segments });
+        let file = if let Some(f) = vol_files.get(&vol) {
+            f.clone()
+        } else {
+            let f = n
+                .open_volume_file(vol)
+                .map_err(|e| format!("{name}: том {vol}: {e}"))?;
+            vol_files.insert(vol, f.clone());
+            f
+        };
+        let segments = segs
+            .into_iter()
+            .map(|(_, off, len)| (off, len as u64))
+            .collect();
+        shards.push(HostPleShardFile { file, segments });
     }
     let scale_name = format!("{base}.weight_scale");
     let (ss, sf, sb) = dense_bytes(n, &scale_name)?;
@@ -681,7 +704,7 @@ fn load_ple_table(
         return Err(format!("{scale_name}: {ss:?} {sf}, ждали [1] fp32"));
     }
     let scale = f32::from_le_bytes(sb[0..4].try_into().unwrap());
-    Ok(DevPleTable::HostMmap {
+    Ok(DevPleTable::HostPread {
         shards,
         head_dim: hd,
         scale,
@@ -798,7 +821,12 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             all.extend_from_slice(&vg);
             all.extend_from_slice(&vu);
             let shape = vec![2 * si, h];
-            if qany && !qmode_skips(&shape, "shared_gu") {
+            if let Some(t) = b
+                .from_bf16_dense_fp4(&all, shape[0], shape[1])
+                .map_err(|e| be("shared_gu", e))?
+            {
+                Some(t)
+            } else if qany && !qmode_skips(&shape, "shared_gu") {
                 Some(quantize_dense(b, &all, &shape, "shared_gu")?)
             } else {
                 Some(
@@ -900,9 +928,12 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             }
             let q_shape = vec![nh * 2 * hd, h];
             let qmode_p = std::env::var("QWEN4_QUANT_DENSE").unwrap_or_default();
-            let q_proj = if qmode_quant(&qmode_p)
-                && !qmode_skips(&q_shape, "q_proj")
+            let q_proj = if let Some(t) = b
+                .from_bf16_dense_fp4(&qr, q_shape[0], q_shape[1])
+                .map_err(|e| be("q_proj", e))?
             {
+                t
+            } else if qmode_quant(&qmode_p) && !qmode_skips(&q_shape, "q_proj") {
                 quantize_dense(b, &qr, &q_shape, "q_proj")?
             } else {
                 b.from_cpu_bf16_rows(&qr, q_shape)

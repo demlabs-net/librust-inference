@@ -140,6 +140,30 @@ pub struct CudaPackedWeights {
     pub data: cudarc::driver::CudaSlice<u8>,
     pub fmt: u32,
     pub row_bytes: usize,
+    /// Метаданные плотного NVFP4-веса для прямого cuBLASLt FP4 GEMM:
+    /// тайловые E4M3-скейлы и per-tensor global scale веса.
+    pub dense_fp4: Option<std::sync::Arc<CudaDenseFp4Meta>>,
+}
+
+#[cfg(feature = "cuda")]
+pub struct CudaDenseFp4Meta {
+    pub scales: cudarc::driver::CudaSlice<u8>,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_bytes: usize,
+    pub w_gs: f32,
+}
+
+#[cfg(feature = "cuda")]
+impl std::fmt::Debug for CudaDenseFp4Meta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaDenseFp4Meta")
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .field("row_bytes", &self.row_bytes)
+            .field("w_gs", &self.w_gs)
+            .finish()
+    }
 }
 
 /// An opaque tensor handle owned by the backend. Shape/numel/dtype are always
@@ -557,8 +581,39 @@ impl Tensor {
                 data,
                 fmt,
                 row_bytes,
+                dense_fp4: None,
             })),
             shape,
+            dtype: Dtype::I8,
+        }
+    }
+
+    /// Упакованный плотный NVFP4-вес (fmt 0xFE) с тайловыми скейлами и
+    /// per-tensor scale для cuBLASLt FP4 GEMM.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_packed_dense_fp4(
+        data: cudarc::driver::CudaSlice<u8>,
+        scales: cudarc::driver::CudaSlice<u8>,
+        row_bytes: usize,
+        rows: usize,
+        cols: usize,
+        w_gs: f32,
+    ) -> Self {
+        let meta = std::sync::Arc::new(CudaDenseFp4Meta {
+            scales,
+            rows,
+            cols,
+            row_bytes,
+            w_gs,
+        });
+        Self {
+            inner: TensorInner::CudaPacked(Box::new(CudaPackedWeights {
+                data,
+                fmt: 0xFE,
+                row_bytes,
+                dense_fp4: Some(meta),
+            })),
+            shape: vec![rows, cols],
             dtype: Dtype::I8,
         }
     }
@@ -637,7 +692,10 @@ impl Tensor {
             | TensorInner::CudaIq4Nl(_)
             | TensorInner::CudaQ4KC(_)
             | TensorInner::CudaQ4K(_)
-            | TensorInner::CudaPacked(_) => panic!("as_cuda() on a half/int8/K-quant tensor"),
+            | TensorInner::CudaPacked(_) => panic!(
+                "as_cuda() on a half/int8/K-quant tensor: shape={:?} dtype={:?}",
+                self.shape, self.dtype
+            ),
             #[cfg(feature = "opencl")]
             TensorInner::Ocl(_) | TensorInner::OclPacked(_) => {
                 panic!("as_cuda() on an OpenCL tensor")
@@ -676,6 +734,18 @@ impl Tensor {
             TensorInner::CudaBF16Rows(b) => Some(b),
             TensorInner::CudaBF16RowsPooled(b) => Some(b.as_slice()),
             _ => None,
+        }
+    }
+
+    /// bf16 row-major тензор? (для выбора bf16-пути без привязки к CUDA API)
+    pub fn is_bf16_rows(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.as_cuda_bf16_rows_opt().is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
         }
     }
 
@@ -1217,6 +1287,33 @@ pub trait Backend: Send + Sync {
     /// Поддерживает ли бэкенд быстрый W4A4 MoE через cuBLASLt FP4.
     fn supports_nvfp4_lt(&self) -> bool {
         false
+    }
+
+    /// Плотный NVFP4-вес (per-tensor scale + тайловые скейлы) для cuBLASLt
+    /// FP4 GEMM; `Ok(None)` — бэкенд/форма не подходит (старый путь).
+    fn from_bf16_dense_fp4(
+        &self,
+        _v: &[half::bf16],
+        _rows: usize,
+        _cols: usize,
+    ) -> Result<Option<Tensor>, BackendError> {
+        Ok(None)
+    }
+
+    /// Помечен ли вес как плотный FP4 (для группировки GEMM с общей активацией).
+    fn dense_fp4_weight(&self, _w: &Tensor) -> bool {
+        false
+    }
+
+    /// Плотные NVFP4 GEMM подряд с ОДНОЙ квантизацией активации `a`.
+    /// `Ok(false)` — не поддержано/не все веса FP4 (вызывающий идёт gemm_nt).
+    fn gemm_nt_dense_fp4_group(
+        &self,
+        _a: &Tensor,
+        _weights: &[&Tensor],
+        _outs: &[&Tensor],
+    ) -> Result<bool, BackendError> {
+        Ok(false)
     }
 
     /// Быстрый prefill-MoE Qwen4 на cuBLASLt FP4 block-scaled (W4A4).
@@ -3604,6 +3701,18 @@ pub trait Backend: Send + Sync {
         Ok(false)
     }
 
+    /// То же, но сразу в bf16-строки (prefill: следующий GEMM читает bf16).
+    fn gdn_norm_gated_sigmoid_bf16(
+        &self,
+        _x: &Tensor,
+        _z: &Tensor,
+        _w: &Tensor,
+        _y: &Tensor,
+        _eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// `out = silu(scale · (a·wᵀ))` (Qwen4 HC: масштаб + активация одним ядром).
     fn scale_silu(&self, x: &Tensor, y: &Tensor, c: f32) -> Result<(), BackendError> {
         let t = self.zeros(x.shape().to_vec())?;
@@ -3618,6 +3727,21 @@ pub trait Backend: Send + Sync {
         self.scale(x, &t, pre)?;
         self.sigmoid(&t, &t2)?;
         self.scale(&t2, y, 2.0)
+    }
+
+    /// HC mix с bf16-выходом: mixed[t,h] = sum_c sigmoid(mix)*normed / hc,
+    /// mix/normed bf16, результат bf16.
+    fn hc_mix_sigmoid_sum_bf16_out(
+        &self,
+        _mix: &Tensor,
+        _normed: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _width: usize,
+        _h: usize,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
     }
 
     /// Row-wise scale: X (rows, D) · w (rows,) → Y (rows, D) (each row scaled
@@ -3845,6 +3969,121 @@ pub trait Backend: Send + Sync {
         _group: usize,
         _eps: f32,
         _one_plus: bool,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// RMSNorm по группам с bf16-входом и bf16-выходом (prefill-остаток bf16).
+    fn rmsnorm_grouped_bf16_in(
+        &self,
+        _x: &Tensor,
+        _w: &Tensor,
+        _y: &Tensor,
+        _group: usize,
+        _eps: f32,
+        _one_plus: bool,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Embedding сразу в bf16-остаток [t, hc*d].
+    fn embed_hc_bf16(
+        &self,
+        _ids: &[u32],
+        _table: &Tensor,
+        _out: &Tensor,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Сырые FP8 E4M3 байты [rows*hd] → f32-тензор [rows,hd] со скейлом (GPU).
+    fn fp8_bytes_to_f32(
+        &self,
+        _bytes: &[u8],
+        _rows: usize,
+        _hd: usize,
+        _scale: f32,
+    ) -> Result<Option<Tensor>, BackendError> {
+        Ok(None)
+    }
+
+    /// Привести активацию к bf16 row-major (`Some` — готовый или
+    /// закэшированный bf16-тензор) для переиспользования в нескольких GEMM.
+    fn cast_to_bf16(&self, _x: &Tensor) -> Result<Option<Tensor>, BackendError> {
+        Ok(None)
+    }
+
+    /// Занулить f32-тензор на месте (сброс состояния сессии без реаллокации).
+    fn zero_in_place(&self, _t: &Tensor) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// GEMM NT с выходом в bf16 row-major (A f32 или bf16, W bf16-rows).
+    fn gemm_nt_bf16_out(
+        &self,
+        _a: &Tensor,
+        _w: &Tensor,
+        _c: &Tensor,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// HC mix с bf16 mix и bf16 normed → f32 mixed.
+    fn hc_mix_sigmoid_sum_bf16mix(
+        &self,
+        _mix: &Tensor,
+        _normed: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _width: usize,
+        _h: usize,
+        _hc: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// x_bf16 += b_f32 (поэлементно, выход bf16).
+    fn add_f32_to_bf16(
+        &self,
+        _a: &Tensor,
+        _b: &Tensor,
+        _out: &Tensor,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Fused inject + RMSNorm следующего HC-блока (bf16 out + next_normed).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_inject_add_bf16_normnext(
+        &self,
+        _normed: &Tensor,
+        _inject_w: &Tensor,
+        _x: &Tensor,
+        _block: &Tensor,
+        _out: &Tensor,
+        _next_norm_w: &Tensor,
+        _next_normed: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _next_eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Fused inject с bf16-остатком: out_bf16 = x_bf16 + scatter(block, inj).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_inject_add_bf16(
+        &self,
+        _normed: &Tensor,
+        _inject_w: &Tensor,
+        _x: &Tensor,
+        _block: &Tensor,
+        _out: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
     ) -> Result<bool, BackendError> {
         Ok(false)
     }
@@ -4338,6 +4577,25 @@ pub trait Backend: Send + Sync {
         kv_heads: usize,
         hd: usize,
     ) -> Result<(), BackendError>;
+    /// Prefill-внимание с каузальной границей: запросы [0..tq) имеют
+    /// абсолютные позиции [q_pos0..q_pos0+tq), ключи за максимальной видимой
+    /// позицией чанка не читаются (точное сокращение работы для causal/QSA).
+    /// Дефолт — общий attn_ar (маска уже содержит -inf).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_ar_prefill_causal(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: Option<&Tensor>,
+        y: &Tensor,
+        n_heads: usize,
+        kv_heads: usize,
+        hd: usize,
+        _q_pos0: usize,
+    ) -> Result<(), BackendError> {
+        self.attn_ar(q, k, v, mask, y, n_heads, kv_heads, hd)
+    }
     /// Fused multi-head self-attention (STT Conformer): Q/K/V (B,T,D) with
     /// D = H·HD (H = sc.shape[1]). `sc` (B,H,T,T) is the scores workspace —
     /// the leader (mode 0) writes scores, non-leaders (mode 1) read them

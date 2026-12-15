@@ -84,6 +84,14 @@ impl CausalLm for Qwen4Llm {
         self.session.pos
     }
     fn reset_cache(&mut self, backend: &dyn Backend) -> Result<(), BackendError> {
+        let t = std::time::Instant::now();
+        let ok = self.session.reset(backend)?;
+        if std::env::var("QWEN4_PROF2").is_ok() {
+            eprintln!("reset_cache {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+        if ok {
+            return Ok(());
+        }
         self.session = DevSession::new(&self.model, backend)?;
         Ok(())
     }

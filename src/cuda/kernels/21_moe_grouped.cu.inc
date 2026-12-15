@@ -236,6 +236,36 @@ extern "C" __global__ void moe_shared_scale_bf16_f32(
     }
 }
 
+// То же со входом bf16 x (HC mixed отдаётся в bf16).
+extern "C" __global__ void moe_shared_scale_bf16x_f32(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate_w,
+    const float* __restrict__ sdown,
+    float* __restrict__ out,
+    int t, int h)
+{
+    __shared__ float sh[256];
+    const int tt = blockIdx.x;
+    if (tt >= t) return;
+    const __nv_bfloat16* xr = x + (size_t)tt * (size_t)h;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) {
+        acc += __bfloat162float(xr[i]) * __bfloat162float(gate_w[i]);
+    }
+    sh[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) sh[threadIdx.x] += sh[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float scale = 1.0f / (1.0f + expf(-sh[0]));
+    const float* sr = sdown + (size_t)tt * (size_t)h;
+    float* orow = out + (size_t)tt * (size_t)h;
+    for (int i = threadIdx.x; i < h; i += blockDim.x) {
+        orow[i] = sr[i] * scale;
+    }
+}
+
 // Combine слотов MoE + прибавление shared-эксперта одним ядром.
 extern "C" __global__ void moe_slots_combine_add_f32(
     const float* __restrict__ y,

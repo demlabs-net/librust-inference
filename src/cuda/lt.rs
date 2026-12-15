@@ -27,6 +27,7 @@ struct PlanKey {
     rows: u32,
     k: u32,
     m: u32,
+    bf16_out: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -174,7 +175,7 @@ pub(super) struct LtState {
     ready_ev: CudaEvent,
     done_ev: Vec<CudaEvent>,
     plans: HashMap<PlanKey, LtPlan>,
-    shape_algos: HashMap<(u32, u32), (ltsys::cublasLtMatmulAlgo_t, usize)>,
+    shape_algos: HashMap<(u32, u32, bool), (ltsys::cublasLtMatmulAlgo_t, usize)>,
     scratch: LtScratch,
 }
 
@@ -320,6 +321,11 @@ fn tensor_ptr_f32(t: &Tensor, stream: &Arc<CudaStream>) -> u64 {
     p as u64
 }
 
+fn tensor_ptr_bf16(t: &Tensor, stream: &Arc<CudaStream>) -> u64 {
+    let (p, _g) = t.as_cuda_bf16_rows().device_ptr(stream);
+    p as u64
+}
+
 impl CudaBackend {
     pub(super) fn lt_supported(&self) -> bool {
         if std::env::var("QWEN4_MOE_LT").is_ok_and(|v| v == "0" || v == "off") {
@@ -346,7 +352,12 @@ impl CudaBackend {
         } else {
             bk.next_power_of_two().clamp(32, 128)
         };
-        let f = self.function("nvfp4_quant_rows_f32")?;
+        let x_bf = x.as_cuda_bf16_rows_opt().is_some();
+        let f = self.function(if x_bf {
+            "nvfp4_quant_rows_bf16_f32"
+        } else {
+            "nvfp4_quant_rows_f32"
+        })?;
         let cfg = LaunchConfig {
             grid_dim: (nrows as u32, 1, 1),
             block_dim: (block as u32, 1, 1),
@@ -354,7 +365,11 @@ impl CudaBackend {
         };
         let (n32, k32) = (nrows as i32, k as i32);
         let mut la = self.launcher(&f);
-        la.arg(x.as_cuda());
+        if x_bf {
+            la.arg(x.as_cuda_bf16_rows());
+        } else {
+            la.arg(x.as_cuda());
+        }
         la.arg(q);
         la.arg(s);
         la.arg(&n32);
@@ -442,6 +457,84 @@ impl CudaBackend {
         Ok(())
     }
 
+    fn lt_silu_mul_bf16(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        out: &Tensor,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        let f = self.function("lt_silu_mul2_bf16_f32")?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let n32 = n as i32;
+        let mut la = self.launcher(&f);
+        la.arg(gate.as_cuda_bf16_rows());
+        la.arg(up.as_cuda_bf16_rows());
+        la.arg(out.as_cuda_mut());
+        la.arg(&n32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(())
+    }
+
+    fn lt_silu_mul_bf16_bf16out(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        out: &Tensor,
+        n: usize,
+    ) -> Result<(), BackendError> {
+        let f = self.function("lt_silu_mul2_bf16_bf16out")?;
+        let cfg = LaunchConfig::for_num_elems(n as u32);
+        let n32 = n as i32;
+        let mut la = self.launcher(&f);
+        la.arg(gate.as_cuda_bf16_rows());
+        la.arg(up.as_cuda_bf16_rows());
+        la.arg(out.as_cuda_bf16_rows());
+        la.arg(&n32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lt_quant_rows_tiled_bf16(
+        &self,
+        x: &Tensor,
+        qout: &CudaSlice<u8>,
+        sout: &CudaSlice<u8>,
+        offs: &Tensor,
+        pad: &CudaSlice<f32>,
+        nrows: usize,
+        k: usize,
+        e_count: usize,
+        input_scale: f32,
+    ) -> Result<(), BackendError> {
+        let bk = k / 16;
+        let block = if bk >= 128 {
+            128usize
+        } else {
+            bk.next_power_of_two().clamp(32, 128)
+        };
+        let f = self.function("nvfp4_quant_rows_tiled_bf16_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (nrows as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (n32, k32, e32) = (nrows as i32, k as i32, e_count as i32);
+        let mut la = self.launcher(&f);
+        la.arg(x.as_cuda_bf16_rows());
+        la.arg(qout);
+        la.arg(sout);
+        la.arg(offs.as_cuda());
+        la.arg(pad);
+        la.arg(&n32);
+        la.arg(&k32);
+        la.arg(&e32);
+        la.arg(&input_scale);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(())
+    }
+
     fn lt_combine(
         &self,
         down: &Tensor,
@@ -454,11 +547,20 @@ impl CudaBackend {
         h: usize,
     ) -> Result<(), BackendError> {
         let n = t * h;
-        let f = self.function("moe_combine_grouped_add_f32")?;
+        let bf16_down = down.as_cuda_bf16_rows_opt().is_some();
+        let f = self.function(if bf16_down {
+            "moe_combine_grouped_add_bf16down_f32"
+        } else {
+            "moe_combine_grouped_add_f32"
+        })?;
         let cfg = LaunchConfig::for_num_elems(n as u32);
         let (t32, top32, h32) = (t as i32, top as i32, h as i32);
         let mut la = self.launcher(&f);
-        la.arg(down.as_cuda());
+        if bf16_down {
+            la.arg(down.as_cuda_bf16_rows());
+        } else {
+            la.arg(down.as_cuda());
+        }
         la.arg(wts.as_cuda());
         la.arg(inv.as_cuda());
         la.arg(shared.as_cuda());
@@ -483,6 +585,7 @@ impl CudaBackend {
         rb: usize,
         wscale_ptr: u64,
         ascale_ptr: u64,
+        bf16_out: bool,
     ) -> Result<LtPlan, BackendError> {
         let desc = lt.descs[s];
         set_desc_ptr(
@@ -499,6 +602,7 @@ impl CudaBackend {
             rows: rows as u32,
             k: k as u32,
             m: m as u32,
+            bf16_out,
         };
         if let Some(p) = lt.plans.get(&key) {
             return Ok(*p);
@@ -518,7 +622,11 @@ impl CudaBackend {
         )
         .map_err(|e| BackendError::native(format!("cublasLt layout B: {e}")))?;
         let lc = ltres::create_matrix_layout(
-            ltsys::cudaDataType::CUDA_R_32F,
+            if bf16_out {
+                ltsys::cudaDataType::CUDA_R_16BF
+            } else {
+                ltsys::cudaDataType::CUDA_R_32F
+            },
             rows as u64,
             m as u64,
             rows as i64,
@@ -527,7 +635,7 @@ impl CudaBackend {
         // Алгоритм ищем ОДИН раз на форму (rows,k) с m=64: для остальных m
         // тот же tile-алгоритм валиден (проверено 16..1024), а сам heuristic
         // на каждый новый m стоил сотни мс холодного префилла.
-        let skey = (rows as u32, k as u32);
+        let skey = (rows as u32, k as u32, bf16_out);
         let (algo, ws) = if let Some(&v) = lt.shape_algos.get(&skey) {
             v
         } else {
@@ -547,7 +655,11 @@ impl CudaBackend {
                 lc
             } else {
                 ltres::create_matrix_layout(
-                    ltsys::cudaDataType::CUDA_R_32F,
+                    if bf16_out {
+                        ltsys::cudaDataType::CUDA_R_16BF
+                    } else {
+                        ltsys::cudaDataType::CUDA_R_32F
+                    },
                     rows as u64,
                     cand_m as u64,
                     rows as i64,
@@ -712,6 +824,15 @@ impl CudaBackend {
         let mut lt_guard = lock_poison_resilient(&self.lt);
         let lt = lt_guard.as_mut().unwrap();
         let ns = lt.streams.len();
+        let prof3 = std::env::var("QWEN4_PROF3").is_ok();
+        let mut pt = std::time::Instant::now();
+        let mut mark = |lt: &LtState, label: &str| {
+            if prof3 {
+                let _ = lt.streams[0].synchronize();
+                eprintln!("P3 {} {:.3}", label, pt.elapsed().as_secs_f64() * 1e3);
+                pt = std::time::Instant::now();
+            }
+        };
 
         // Паддинг-офсеты строк скейлов (device): [E+1] f32; persistent-буфер
         // в LtState, чтобы не делать alloc на каждый слой.
@@ -795,11 +916,32 @@ impl CudaBackend {
             }
         }
 
-        // 2) Выходы экспертов/активации (f32, групповой порядок строк).
-        let gate_y = <Self as Backend>::empty(self, vec![total, inter])?;
-        let up_y = <Self as Backend>::empty(self, vec![total, inter])?;
-        let act = <Self as Backend>::empty(self, vec![total, inter])?;
-        let down_y = <Self as Backend>::empty(self, vec![total, h])?;
+        mark(lt, "moelt_quant");
+        // 2) Выходы экспертов/активации (групповой порядок строк). bf16
+        // выходы cuBLASLt вдвое режут трафик gate/up/down (и silu/combine).
+        let bf16_out = std::env::var("QWEN4_MOE_LT_BF16OUT")
+            .map(|v| !(v == "0" || v == "off"))
+            .unwrap_or(true);
+        let gate_y = if bf16_out {
+            <Self as Backend>::empty_bf16_rows(self, vec![total, inter])?
+        } else {
+            <Self as Backend>::empty(self, vec![total, inter])?
+        };
+        let up_y = if bf16_out {
+            <Self as Backend>::empty_bf16_rows(self, vec![total, inter])?
+        } else {
+            <Self as Backend>::empty(self, vec![total, inter])?
+        };
+        let act = if bf16_out {
+            <Self as Backend>::empty_bf16_rows(self, vec![total, inter])?
+        } else {
+            <Self as Backend>::empty(self, vec![total, inter])?
+        };
+        let down_y = if bf16_out {
+            <Self as Backend>::empty_bf16_rows(self, vec![total, h])?
+        } else {
+            <Self as Backend>::empty(self, vec![total, h])?
+        };
 
         // Базовые указатели (память живёт до конца вызова; синхронизация
         // стримов — событиями ниже).
@@ -809,9 +951,21 @@ impl CudaBackend {
         let gate_s_ptr = slice_ptr_u8(&gsp.data, &self.stream);
         let up_s_ptr = slice_ptr_u8(&usp.data, &self.stream);
         let down_s_ptr = slice_ptr_u8(&dsp.data, &self.stream);
-        let gate_y_ptr = tensor_ptr_f32(&gate_y, &self.stream);
-        let up_y_ptr = tensor_ptr_f32(&up_y, &self.stream);
-        let down_y_ptr = tensor_ptr_f32(&down_y, &self.stream);
+        let gate_y_ptr = if bf16_out {
+            tensor_ptr_bf16(&gate_y, &self.stream)
+        } else {
+            tensor_ptr_f32(&gate_y, &self.stream)
+        };
+        let up_y_ptr = if bf16_out {
+            tensor_ptr_bf16(&up_y, &self.stream)
+        } else {
+            tensor_ptr_f32(&up_y, &self.stream)
+        };
+        let down_y_ptr = if bf16_out {
+            tensor_ptr_bf16(&down_y, &self.stream)
+        } else {
+            tensor_ptr_f32(&down_y, &self.stream)
+        };
         let (qg_ptr, qdown_ptr) = {
             let sc = &lt.scratch;
             (
@@ -855,11 +1009,11 @@ impl CudaBackend {
             // gate
             let wsc = gate_s_ptr + (e * inter * bk_g) as u64;
             let asc = sg_ptr + (req.pad_off[e] as usize * bk_g) as u64;
-            let plan = self.lt_get_plan(lt, s, inter, h, m, rb_g, wsc, asc)?;
+            let plan = self.lt_get_plan(lt, s, inter, h, m, rb_g, wsc, asc, bf16_out)?;
             any_ws |= plan.ws > 0;
             let a_data = gate_w_ptr + (e * inter * rb_g) as u64;
             let b_data = qg_ptr + (start * (h / 2)) as u64;
-            let c_data = gate_y_ptr + (start * inter * 4) as u64;
+            let c_data = gate_y_ptr + (start * inter * if bf16_out { 2 } else { 4 }) as u64;
             calls_gu.push(LtCall {
                 stream: s,
                 plan,
@@ -873,11 +1027,11 @@ impl CudaBackend {
             // up (те же layout/algo: rows=inter,k=h,m; свой scale-буфер)
             let usc = up_s_ptr + (e * inter * bk_g) as u64;
             let asc_u = sgu_ptr + (req.pad_off[e] as usize * bk_g) as u64;
-            let plan_u = self.lt_get_plan(lt, s, inter, h, m, rb_g, usc, asc_u)?;
+            let plan_u = self.lt_get_plan(lt, s, inter, h, m, rb_g, usc, asc_u, bf16_out)?;
             any_ws |= plan_u.ws > 0;
             let au_data = up_w_ptr + (e * inter * rb_g) as u64;
             let bu_data = qgu_ptr + (start * (h / 2)) as u64;
-            let cu_data = up_y_ptr + (start * inter * 4) as u64;
+            let cu_data = up_y_ptr + (start * inter * if bf16_out { 2 } else { 4 }) as u64;
             calls_gu.push(LtCall {
                 stream: s,
                 plan: plan_u,
@@ -911,25 +1065,46 @@ impl CudaBackend {
             lt.done_ev[s].record(&lt.streams[s]).map_err(map_err)?;
             self.stream.wait(&lt.done_ev[s]).map_err(map_err)?;
         }
+        mark(lt, if any_ws { "moelt_gu_ws" } else { "moelt_gu" });
 
         // 4) silu(gate)*up → act.
-        <Self as Backend>::silu_mul_tensors(self, &gate_y, &up_y, &act)?;
+        if bf16_out {
+            self.lt_silu_mul_bf16_bf16out(&gate_y, &up_y, &act, total * inter)?;
+        } else {
+            <Self as Backend>::silu_mul_tensors(self, &gate_y, &up_y, &act)?;
+        }
 
+        mark(lt, "moelt_silu");
         // 5) Квантизация act (групповой порядок) → down.
         {
             let sc = &lt.scratch;
-            self.lt_quant_rows_tiled(
-                &act,
-                sc.q_down.as_ref().unwrap(),
-                sc.s_down.as_ref().unwrap(),
-                req.offs,
-                sc.pad.as_ref().unwrap(),
-                total,
-                inter,
-                e_count,
-                req.down_input_scale,
-            )?;
+            if bf16_out {
+                self.lt_quant_rows_tiled_bf16(
+                    &act,
+                    sc.q_down.as_ref().unwrap(),
+                    sc.s_down.as_ref().unwrap(),
+                    req.offs,
+                    sc.pad.as_ref().unwrap(),
+                    total,
+                    inter,
+                    e_count,
+                    req.down_input_scale,
+                )?;
+            } else {
+                self.lt_quant_rows_tiled(
+                    &act,
+                    sc.q_down.as_ref().unwrap(),
+                    sc.s_down.as_ref().unwrap(),
+                    req.offs,
+                    sc.pad.as_ref().unwrap(),
+                    total,
+                    inter,
+                    e_count,
+                    req.down_input_scale,
+                )?;
+            }
         }
+        mark(lt, "moelt_quantd");
         lt.ready_ev.record(&self.stream).map_err(map_err)?;
         for st in &lt.streams {
             st.wait(&lt.ready_ev).map_err(map_err)?;
@@ -945,11 +1120,11 @@ impl CudaBackend {
             let s = e % ns;
             let wsc = down_s_ptr + (e * h * bk_d) as u64;
             let asc = sdown_ptr + (req.pad_off[e] as usize * bk_d) as u64;
-            let plan = self.lt_get_plan(lt, s, h, inter, m, rb_d, wsc, asc)?;
+            let plan = self.lt_get_plan(lt, s, h, inter, m, rb_d, wsc, asc, bf16_out)?;
             any_ws_d |= plan.ws > 0;
             let a_data = down_w_ptr + (e * h * rb_d) as u64;
             let b_data = qdown_ptr + (start * (inter / 2)) as u64;
-            let c_data = down_y_ptr + (start * h * 4) as u64;
+            let c_data = down_y_ptr + (start * h * if bf16_out { 2 } else { 4 }) as u64;
             calls_d.push(LtCall {
                 stream: s,
                 plan,
@@ -983,6 +1158,7 @@ impl CudaBackend {
             lt.done_ev[s].record(&lt.streams[s]).map_err(map_err)?;
             self.stream.wait(&lt.done_ev[s]).map_err(map_err)?;
         }
+        mark(lt, if any_ws_d { "moelt_down_ws" } else { "moelt_down" });
 
         // 6) Combine + shared → out.
         self.lt_combine(
@@ -995,6 +1171,7 @@ impl CudaBackend {
             req.top_k,
             h,
         )?;
+        mark(lt, "moelt_combine");
         Ok(true)    }
 }
 

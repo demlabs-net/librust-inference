@@ -87,6 +87,13 @@ pub enum DevPleTable {
         head_dim: usize,
         scale: f32,
     },
+    /// Пле-таблица читается pread'ом из файла (без mmap-фолтов на каждую
+    /// случайную страницу: 32k случайных строк на чанк = десятки мс фолтов).
+    HostPread {
+        shards: Vec<HostPleShardFile>,
+        head_dim: usize,
+        scale: f32,
+    },
 }
 
 pub struct HostPleShard {
@@ -95,7 +102,137 @@ pub struct HostPleShard {
     pub segments: Vec<(usize, usize)>,
 }
 
+pub struct HostPleShardFile {
+    pub file: std::sync::Arc<std::fs::File>,
+    pub segments: Vec<(u64, u64)>,
+}
+
+enum HostGatherKind<'a> {
+    Mmap(&'a [HostPleShard]),
+    Pread(&'a [HostPleShardFile]),
+}
+
 impl DevPleTable {
+    /// Сырые FP8-строки [len(ids), head_dim] из файла (HostPread) без
+    /// CPU-декода: конверсию делает GPU-ядро. `None` — таблица не HostPread.
+    pub fn gather_emb_fp8(
+        &self,
+        ngram: &Qwen4Ngram,
+        ids: &[u32],
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        let DevPleTable::HostPread { shards, head_dim, .. } = self else {
+            return Ok(None);
+        };
+        let hd = *head_dim;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let total = ids.len() * hd;
+            // Много повторяющихся ngram-id (особенно в длинном префилле):
+            // читаем каждую уникальную строку один раз, потом раскладываем.
+            let mut map: std::collections::HashMap<u32, u32> =
+                std::collections::HashMap::with_capacity(ids.len().min(1 << 16));
+            let mut uniq: Vec<u32> = Vec::with_capacity(ids.len().min(1 << 16));
+            let mut slots: Vec<u32> = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let slot = *map.entry(id).or_insert_with(|| {
+                    let s = uniq.len() as u32;
+                    uniq.push(id);
+                    s
+                });
+                slots.push(slot);
+            }
+            let nu = uniq.len();
+            if std::env::var("QWEN4_PROF2").is_ok() && ids.len() >= 64 {
+                eprintln!("ple_gather: ids {} unique {} shards {}", ids.len(), nu, shards.len());
+            }
+            let read_one = |id: u32, dst: &mut [u8]| -> Result<(), BackendError> {
+                let (si, row) = ngram.locate(id);
+                let sh = shards.get(si).ok_or_else(|| {
+                    BackendError::Shape(format!(
+                        "PLE: шард {si} вне {} шардов",
+                        shards.len()
+                    ))
+                })?;
+                let mut byte_off = row * hd as u64;
+                let mut copied = 0usize;
+                while copied < hd {
+                    let mut rem = byte_off;
+                    let mut seg = None;
+                    for &(off, len) in &sh.segments {
+                        if rem < len {
+                            seg = Some((off + rem, len - rem));
+                            break;
+                        }
+                        rem -= len;
+                    }
+                    let Some((start, avail)) = seg else {
+                        return Err(BackendError::Shape(format!(
+                            "PLE: строка {row} вне шарда {si} (offset {byte_off})"
+                        )));
+                    };
+                    let take = (hd - copied).min(avail as usize);
+                    sh.file
+                        .read_exact_at(&mut dst[copied..copied + take], start)
+                        .map_err(|e| {
+                            BackendError::Shape(format!(
+                                "PLE pread шард {si} offset {start}: {e}"
+                            ))
+                        })?;
+                    copied += take;
+                    byte_off += take as u64;
+                }
+                Ok(())
+            };
+            let nthreads = if nu >= 512 {
+                (nu / 256).clamp(2, 32)
+            } else if nu >= 2 {
+                nu.min(8)
+            } else {
+                1
+            };
+            let mut udata = vec![0u8; nu * hd];
+            if nthreads <= 1 {
+                for (i, &id) in uniq.iter().enumerate() {
+                    read_one(id, &mut udata[i * hd..(i + 1) * hd])?;
+                }
+            } else {
+                let per = nu.div_ceil(nthreads);
+                let mut err: Option<BackendError> = None;
+                std::thread::scope(|sc| {
+                    let mut handles = Vec::new();
+                    for (ic, oc) in uniq.chunks(per).zip(udata.chunks_mut(per * hd)) {
+                        handles.push(sc.spawn(move || -> Result<(), BackendError> {
+                            for (i, &id) in ic.iter().enumerate() {
+                                read_one(id, &mut oc[i * hd..(i + 1) * hd])?;
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        if let Err(e) = h.join().expect("PLE pread thread") {
+                            err = Some(e);
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            }
+            let mut out = vec![0u8; total];
+            for (i, &slot) in slots.iter().enumerate() {
+                let s = slot as usize * hd;
+                out[i * hd..(i + 1) * hd].copy_from_slice(&udata[s..s + hd]);
+            }
+            Ok(Some(out))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (shards, ids, hd);
+            Ok(None)
+        }
+    }
+
     /// Собрать PLE-эмбеддинги [len(ids), head_dim] f32 (с учётом scale).
     /// F32/Fp8 — через device-gather, HostMmap — чтение строк из mmap.
     pub fn gather_emb(
@@ -103,47 +240,126 @@ impl DevPleTable {
         ngram: &Qwen4Ngram,
         ids: &[u32],
     ) -> Result<Option<Vec<f32>>, BackendError> {
-        let DevPleTable::HostMmap {
-            shards,
-            head_dim,
-            scale,
-        } = self
-        else {
-            return Ok(None);
+        let (head_dim, scale, kind) = match self {
+            DevPleTable::HostMmap {
+                shards,
+                head_dim,
+                scale,
+            } => {
+                let k = HostGatherKind::Mmap(shards);
+                (*head_dim, *scale, k)
+            }
+            DevPleTable::HostPread {
+                shards,
+                head_dim,
+                scale,
+            } => {
+                let k = HostGatherKind::Pread(shards);
+                (*head_dim, *scale, k)
+            }
+            _ => return Ok(None),
         };
-        let hd = *head_dim;
-        let scale = *scale;
+        let hd = head_dim;
+        let scale = scale;
+        // FP8 E4M3 LUT: прежний e4m3_to_f32 звал powi на каждый элемент —
+        // 8M вызовов на чанк 4К (~40 мс CPU в gather_emb).
+        let mut e4lut = [0.0f32; 256];
+        for (i, v) in e4lut.iter_mut().enumerate() {
+            *v = crate::weights_map::e4m3_to_f32(i as u8);
+        }
         let decode = |ids: &[u32], out: &mut [f32]| -> Result<(), BackendError> {
-            for (i, &id) in ids.iter().enumerate() {
-                let (si, row) = ngram.locate(id);
-                let sh = shards.get(si).ok_or_else(|| {
-                    BackendError::Shape(format!("PLE: шард {si} вне {} шардов", shards.len()))
-                })?;
-                let mut byte_off = row * hd as u64;
-                let dst = i * hd;
-                let mut copied = 0usize;
-                while copied < hd {
-                    let mut rem = byte_off;
-                    let mut seg = None;
-                    for &(off, len) in &sh.segments {
-                        if rem < len as u64 {
-                            seg = Some((off + rem as usize, len - rem as usize));
-                            break;
+            match &kind {
+                HostGatherKind::Mmap(shards) => {
+                    for (i, &id) in ids.iter().enumerate() {
+                        let (si, row) = ngram.locate(id);
+                        let sh = shards.get(si).ok_or_else(|| {
+                            BackendError::Shape(format!(
+                                "PLE: шард {si} вне {} шардов",
+                                shards.len()
+                            ))
+                        })?;
+                        let mut byte_off = row * hd as u64;
+                        let dst = i * hd;
+                        let mut copied = 0usize;
+                        while copied < hd {
+                            let mut rem = byte_off;
+                            let mut seg = None;
+                            for &(off, len) in &sh.segments {
+                                if rem < len as u64 {
+                                    seg = Some((off + rem as usize, len - rem as usize));
+                                    break;
+                                }
+                                rem -= len as u64;
+                            }
+                            let Some((start, avail)) = seg else {
+                                return Err(BackendError::Shape(format!(
+                                    "PLE: строка {row} вне шарда {si} (offset {byte_off})"
+                                )));
+                            };
+                            let take = (hd - copied).min(avail);
+                            let bytes = &sh.map[start..start + take];
+                            for j in 0..take {
+                                out[dst + copied + j] = e4lut[bytes[j] as usize] * scale;
+                            }
+                            copied += take;
+                            byte_off += take as u64;
                         }
-                        rem -= len as u64;
                     }
-                    let Some((start, avail)) = seg else {
-                        return Err(BackendError::Shape(format!(
-                            "PLE: строка {row} вне шарда {si} (offset {byte_off})"
-                        )));
-                    };
-                    let take = (hd - copied).min(avail);
-                    let bytes = &sh.map[start..start + take];
-                    for j in 0..take {
-                        out[dst + copied + j] = crate::weights_map::e4m3_to_f32(bytes[j]) * scale;
+                }
+                HostGatherKind::Pread(shards) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileExt;
+                        let mut rowbuf = vec![0u8; hd];
+                        for (i, &id) in ids.iter().enumerate() {
+                            let (si, row) = ngram.locate(id);
+                            let sh = shards.get(si).ok_or_else(|| {
+                                BackendError::Shape(format!(
+                                    "PLE: шард {si} вне {} шардов",
+                                    shards.len()
+                                ))
+                            })?;
+                            let mut byte_off = row * hd as u64;
+                            let dst = i * hd;
+                            let mut copied = 0usize;
+                            while copied < hd {
+                                let mut rem = byte_off;
+                                let mut seg = None;
+                                for &(off, len) in &sh.segments {
+                                    if rem < len {
+                                        seg = Some((off + rem, len - rem));
+                                        break;
+                                    }
+                                    rem -= len;
+                                }
+                                let Some((start, avail)) = seg else {
+                                    return Err(BackendError::Shape(format!(
+                                        "PLE: строка {row} вне шарда {si} (offset {byte_off})"
+                                    )));
+                                };
+                                let take = (hd - copied).min(avail as usize);
+                                sh.file
+                                    .read_exact_at(&mut rowbuf[copied..copied + take], start)
+                                    .map_err(|e| {
+                                        BackendError::Shape(format!(
+                                            "PLE pread шард {si} offset {start}: {e}"
+                                        ))
+                                    })?;
+                                copied += take;
+                                byte_off += take as u64;
+                            }
+                            for j in 0..hd {
+                                out[dst + j] = e4lut[rowbuf[j] as usize] * scale;
+                            }
+                        }
                     }
-                    copied += take;
-                    byte_off += take as u64;
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (shards, ids);
+                        return Err(BackendError::UnsupportedFormat(
+                            "PLE HostPread: только unix".into(),
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -303,6 +519,52 @@ fn gemm_nt(b: &dyn Backend, x: &Tensor, w: &Tensor, out: &Tensor) -> Result<(), 
     b.gemm_nt(x, w, out)
 }
 
+/// Плотный GEMM: если вес помечен как NVFP4 (cuBLASLt FP4), идём быстрым
+/// путём, иначе — прежний gemm_nt.
+fn gemm_dense(
+    b: &dyn Backend,
+    x: &Tensor,
+    w: &Tensor,
+    out: &Tensor,
+) -> Result<(), BackendError> {
+    if b.dense_fp4_weight(w) && b.gemm_nt_dense_fp4_group(x, &[w], &[out])? {
+        return Ok(());
+    }
+    b.gemm_nt(x, w, out)
+}
+
+/// Несколько плотных проекций с ОДНОЙ квантизацией активации (FP4-веса
+/// группируются в один вызов; не-FP4 — обычным gemm_nt).
+fn gemm_dense_many(
+    b: &dyn Backend,
+    x: &Tensor,
+    items: &[(&Tensor, &Tensor)],
+) -> Result<(), BackendError> {
+    let mut fp4: Vec<(&Tensor, &Tensor)> = Vec::with_capacity(items.len());
+    for &(w, out) in items {
+        if b.dense_fp4_weight(w) {
+            fp4.push((w, out));
+        } else {
+            gemm_nt(b, x, w, out)?;
+        }
+    }
+    if !fp4.is_empty() {
+        let ws: Vec<&Tensor> = fp4.iter().map(|p| p.0).collect();
+        let outs: Vec<&Tensor> = fp4.iter().map(|p| p.1).collect();
+        if !b.gemm_nt_dense_fp4_group(x, &ws, &outs)? {
+            for (w, out) in fp4 {
+                gemm_nt(b, x, w, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prof3_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("QWEN4_PROF3").is_ok())
+}
+
 /// `y = silu(x·Wᵀ)` с 1-центрированным весом, группами `group`.
 fn norm_grouped(
     b: &dyn Backend,
@@ -358,11 +620,11 @@ impl DevModel {
                 b.scale(&e, &mut e2, *scale)?;
                 e2
             }
-            DevPleTable::HostMmap { .. } => {
+            DevPleTable::HostMmap { .. } | DevPleTable::HostPread { .. } => {
                 let host = self
                     .ple_table
                     .gather_emb(&self.ngram, &ngram_ids)?
-                    .expect("HostMmap gather");
+                    .expect("host PLE gather");
                 b.from_cpu_f32(&host, vec![t * nheads, hd])?
             }
         };
@@ -425,12 +687,12 @@ impl DevModel {
         let mut normed = b.empty(vec![t, width])?;
         norm_grouped(b, x, &w.norm, &mut normed, h, eps, true)?;
         let mut d = b.empty(vec![t, lowrank])?;
-        gemm_nt(b, &normed, &w.down, &mut d)?;
+        gemm_dense(b, &normed, &w.down, &mut d)?;
         // d/hc → silu (одним ядром)
         let mut ds = b.empty(vec![t, lowrank])?;
         b.scale_silu(&d, &mut ds, 1.0 / hc as f32)?;
         let mut mix = b.empty(vec![t, width])?;
-        gemm_nt(b, &ds, &w.up, &mut mix)?;
+        gemm_dense(b, &ds, &w.up, &mut mix)?;
         // sigmoid(mix)·normed одним ядром
         let mut prod = b.empty(vec![t, width])?;
         b.sigmoid_mul(&normed, &mix, &mut prod)?;
@@ -445,7 +707,7 @@ impl DevModel {
             return Ok((mixed, b.zeros_clean(vec![t, hc])?));
         };
         let mut inj = b.empty(vec![t, hc])?;
-        gemm_nt(b, &normed, inject_w, &mut inj)?;
+        gemm_dense(b, &normed, inject_w, &mut inj)?;
         let mut inj4 = b.empty(vec![t, hc])?;
         b.sigmoid_scale2(&inj, &mut inj4, 1.0 / hc as f32)?;
         Ok((mixed, inj4))
@@ -480,7 +742,17 @@ impl DevModel {
         h: usize,
         hc: usize,
         eps: f32,
+        pre_normed: Option<&Tensor>,
+        out_bf16: bool,
     ) -> Result<(Tensor, Option<Tensor>), BackendError> {
+        let mut __pt = std::time::Instant::now();
+        let mut __p3 = |b: &dyn Backend, label: &str| {
+            if prof3_on() {
+                let _ = b.synchronize();
+                eprintln!("P3 {} {:.3}", label, __pt.elapsed().as_secs_f64() * 1e3);
+                __pt = std::time::Instant::now();
+            }
+        };
         let width = hc * h;
         let lowrank = self.cfg.hc_lowrank;
         let scale = 1.0 / hc as f32;
@@ -488,10 +760,24 @@ impl DevModel {
         // и inject; без отдельного cast-ядра под cuBLAS). Decode остаётся f32.
         let mut normed_bf: Option<Tensor> = None;
         let mut normed_f32: Option<Tensor> = None;
-        if t >= 32 {
+        if let Some(p) = pre_normed {
+            if p.is_bf16_rows() {
+                normed_bf = Some(p.clone());
+            }
+        }
+        if normed_bf.is_none() && t >= 32 {
             if let Ok(tb) = b.empty_bf16_rows(vec![t, width]) {
-                if b.rmsnorm_grouped_bf16(x, &w.norm, &tb, h, eps, true)? {
+                let ok = if x.is_bf16_rows() {
+                    b.rmsnorm_grouped_bf16_in(x, &w.norm, &tb, h, eps, true)?
+                } else {
+                    b.rmsnorm_grouped_bf16(x, &w.norm, &tb, h, eps, true)?
+                };
+                if ok {
                     normed_bf = Some(tb);
+                } else if x.is_bf16_rows() {
+                    return Err(BackendError::UnsupportedFormat(
+                        "rmsnorm_grouped_bf16_in: бэкенд не умеет".into(),
+                    ));
                 }
             }
         }
@@ -501,32 +787,95 @@ impl DevModel {
             normed_f32 = Some(normed);
         }
         let normed_ref: &Tensor = normed_bf.as_ref().or(normed_f32.as_ref()).unwrap();
+        __p3(b, "hc_norm");
         let mut ds = b.empty(vec![t, lowrank])?;
         if normed_bf.is_some() {
             let mut d = b.empty(vec![t, lowrank])?;
-            gemm_nt(b, normed_ref, &w.down, &mut d)?;
+            gemm_dense(b, normed_ref, &w.down, &mut d)?;
             b.scale_silu(&d, &mut ds, scale)?;
         } else if !b.gemm_nt_scale_silu(normed_ref, &w.down, &mut ds, scale)? {
             let mut d = b.empty(vec![t, lowrank])?;
-            gemm_nt(b, normed_ref, &w.down, &mut d)?;
+            gemm_dense(b, normed_ref, &w.down, &mut d)?;
             b.scale_silu(&d, &mut ds, scale)?;
         }
-        let mut mixed = b.empty(vec![t, h])?;
-        if !b.hc_up_mix(&ds, &w.up, normed_ref, &mut mixed, t, width, h, hc)? {
-            let mut mix = b.empty(vec![t, width])?;
-            gemm_nt(b, &ds, &w.up, &mut mix)?;
-            if !b.hc_mix_sigmoid_sum(&mix, normed_ref, &mut mixed, t, width, h, hc)? {
-                if normed_bf.is_some() {
-                    return Err(BackendError::UnsupportedFormat(
-                        "hc_mix_sigmoid_sum(bf16 normed): бэкенд не умеет".into(),
-                    ));
+        __p3(b, "hc_down");
+        let mut mixed_bf: Option<Tensor> = if out_bf16 {
+            Some(b.empty_bf16_rows(vec![t, h])?)
+        } else {
+            None
+        };
+        let mut mixed_f32: Option<Tensor> = if out_bf16 {
+            None
+        } else {
+            Some(b.empty(vec![t, h])?)
+        };
+        // bf16 mix: up-выход в bf16 вдвое меньше пишется и читается.
+        let mut up_mix_done = false;
+        if normed_bf.is_some() {
+            if let Ok(mix_bf) = b.empty_bf16_rows(vec![t, width]) {
+                let up_ok = if b.dense_fp4_weight(&w.up) {
+                    b.gemm_nt_dense_fp4_group(&ds, &[&w.up], &[&mix_bf])?
+                } else {
+                    b.gemm_nt_bf16_out(&ds, &w.up, &mix_bf)?
+                };
+                if up_ok {
+                    if let Some(mb) = mixed_bf.as_ref() {
+                        if b.hc_mix_sigmoid_sum_bf16_out(
+                            &mix_bf,
+                            normed_ref,
+                            mb,
+                            t,
+                            width,
+                            h,
+                            hc,
+                        )? {
+                            up_mix_done = true;
+                        }
+                    } else if let Some(mf) = mixed_f32.as_mut() {
+                        if b.hc_mix_sigmoid_sum_bf16mix(
+                            &mix_bf,
+                            normed_ref,
+                            mf,
+                            t,
+                            width,
+                            h,
+                            hc,
+                        )? {
+                            up_mix_done = true;
+                        }
+                    }
                 }
-                let mut prod = b.empty(vec![t, width])?;
-                b.sigmoid_mul(normed_ref, &mix, &mut prod)?;
-                let prod2 = prod.view_offset(vec![t * hc, h], 0);
-                b.sum_rows_grouped_scaled(&prod2, &mut mixed, hc, scale)?;
             }
         }
+        __p3(b, "hc_up");
+        if !up_mix_done {
+            // Фолбэк всегда в f32-выход (если просили bf16 — вернём f32).
+            mixed_bf = None;
+            if mixed_f32.is_none() {
+                mixed_f32 = Some(b.empty(vec![t, h])?);
+            }
+            let mixed = mixed_f32.as_mut().unwrap();
+            if !b.hc_up_mix(&ds, &w.up, normed_ref, mixed, t, width, h, hc)? {
+                let mut mix = b.empty(vec![t, width])?;
+                gemm_dense(b, &ds, &w.up, &mut mix)?;
+                if !b.hc_mix_sigmoid_sum(&mix, normed_ref, mixed, t, width, h, hc)? {
+                    if normed_bf.is_some() {
+                        return Err(BackendError::UnsupportedFormat(
+                            "hc_mix_sigmoid_sum(bf16 normed): бэкенд не умеет".into(),
+                        ));
+                    }
+                    let mut prod = b.empty(vec![t, width])?;
+                    b.sigmoid_mul(normed_ref, &mix, &mut prod)?;
+                    let prod2 = prod.view_offset(vec![t * hc, h], 0);
+                    b.sum_rows_grouped_scaled(&prod2, mixed, hc, scale)?;
+                }
+            }
+        }
+        __p3(b, "hc_mix");
+        let mixed = match mixed_bf {
+            Some(mb) => mb,
+            None => mixed_f32.unwrap(),
+        };
         if w.inject.is_none() {
             return Ok((mixed, None));
         }
@@ -534,6 +883,7 @@ impl DevModel {
     }
 
     /// Fused inject: x + hc_scatter(block, 2·sigmoid((normed·inject_wᵀ)/hc)).
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn inject_forward_fused(
         &self,
@@ -545,19 +895,48 @@ impl DevModel {
         t: usize,
         h: usize,
         hc: usize,
-    ) -> Result<Tensor, BackendError> {
+        next_norm_w: Option<&Tensor>,
+        next_eps: f32,
+    ) -> Result<(Tensor, Option<Tensor>), BackendError> {
+        let mut __pt = std::time::Instant::now();
+        let mut __p3 = |b: &dyn Backend, label: &str| {
+            if prof3_on() {
+                let _ = b.synchronize();
+                eprintln!("P3 {} {:.3}", label, __pt.elapsed().as_secs_f64() * 1e3);
+                __pt = std::time::Instant::now();
+            }
+        };
+        if x.is_bf16_rows() {
+            let out = b.empty_bf16_rows(vec![t, hc * h])?;
+            if let Some(nw) = next_norm_w {
+                if let Ok(nn) = b.empty_bf16_rows(vec![t, hc * h]) {
+                    if b.hc_inject_add_bf16_normnext(
+                        normed, inject_w, x, block, &out, nw, &nn, t, h, hc, next_eps,
+                    )? {
+                        __p3(b, "inj_kernel");
+                        return Ok((out, Some(nn)));
+                    }
+                }
+            }
+            if b.hc_inject_add_bf16(normed, inject_w, x, block, &out, t, h, hc)? {
+                return Ok((out, None));
+            }
+            return Err(BackendError::UnsupportedFormat(
+                "hc_inject_add_bf16: бэкенд не умеет (bf16-остаток)".into(),
+            ));
+        }
         let mut out = b.empty(vec![t, hc * h])?;
         if b.hc_inject_add(normed, inject_w, x, block, &mut out, t, h, hc)? {
-            return Ok(out);
+            return Ok((out, None));
         }
         let mut inj = b.empty(vec![t, hc])?;
-        gemm_nt(b, normed, inject_w, &mut inj)?;
+        gemm_dense(b, normed, inject_w, &mut inj)?;
         let mut inj4 = b.empty(vec![t, hc])?;
         b.sigmoid_scale2(&inj, &mut inj4, 1.0 / hc as f32)?;
         let mut scat = b.empty(vec![t, hc * h])?;
         b.hc_scatter(block, &inj4, &mut scat)?;
         b.add(x, &scat, &mut out)?;
-        Ok(out)
+        Ok((out, None))
     }
 
     pub fn ple_forward(
@@ -592,7 +971,7 @@ impl DevModel {
         let width = hc * h;
         // key = norm_key(Wk·emb); q = norm_query(x)
         let mut key = b.empty(vec![t, width])?;
-        gemm_nt(b, emb, &w.key_proj, &mut key)?;
+        gemm_dense(b, emb, &w.key_proj, &mut key)?;
         if t >= 32 && st.is_some() {
             let mut sig = b.empty(vec![t, hc])?;
             if b.ple_gate_sigmoid(
@@ -608,7 +987,7 @@ impl DevModel {
                 eps,
             )? {
                 let mut val = b.empty(vec![t, h])?;
-                gemm_nt(b, emb, &w.value_proj, &mut val)?;
+                gemm_dense(b, emb, &w.value_proj, &mut val)?;
                 let mut normed = b.empty(vec![t, width])?;
                 if !b.ple_scatter_norm(
                     &val,
@@ -661,7 +1040,7 @@ impl DevModel {
         let mut key_n = b.empty(vec![t, width])?;
         norm_grouped(b, &key, &w.norm_key, &mut key_n, h, eps, true)?;
         let mut val = b.empty(vec![t, h])?;
-        gemm_nt(b, emb, &w.value_proj, &mut val)?;
+        gemm_dense(b, emb, &w.value_proj, &mut val)?;
         let mut q = b.empty(vec![t, width])?;
         norm_grouped(b, x, &w.norm_query, &mut q, h, eps, true)?;
         let mut prod = b.empty(vec![t, width])?;
@@ -742,26 +1121,45 @@ impl DevModel {
         let key_dim = w.k_heads * w.k_dim;
         let value_dim = w.v_heads * w.v_dim;
         let conv_dim = 2 * key_dim + value_dim;
+        let mut __pt = std::time::Instant::now();
+        let mut __p3 = |b: &dyn Backend, label: &str| {
+            if prof3_on() {
+                let _ = b.synchronize();
+                eprintln!("P3 {} {:.3}", label, __pt.elapsed().as_secs_f64() * 1e3);
+                __pt = std::time::Instant::now();
+            }
+        };
+        // Один bf16-каст входа на qkv/z/ab (NVFP4-путь принимает bf16 A).
+        let x_bf = b.cast_to_bf16(x)?;
+        __p3(b, "gdn_cast");
+        let xr: &Tensor = x_bf.as_ref().unwrap_or(x);
         // mixed = conv(x·Wqkv) с переносом conv-хвоста
         let mut proj = b.empty(vec![t, conv_dim])?;
-        gemm_nt(b, x, &w.qkv, &mut proj)?;
         if let Some(s) = st.as_deref_mut() {
             s.last_proj = Some(proj.clone());
         }
         // z [t, value_dim]; a/b [t, Hv]
         let mut z = b.empty(vec![t, value_dim])?;
-        gemm_nt(b, x, &w.z, &mut z)?;
         let hv = w.v_heads;
         let (g, beta) = if let Some(ab) = w.ab.as_ref() {
             // Совмещённая проекция: один GEMM [t, 2·Hv] и row-гейты.
             let mut bar = b.empty(vec![t, 2 * hv])?;
-            gemm_nt(b, x, ab, &mut bar)?;
+            gemm_dense_many(b, xr, &[(&w.qkv, &proj), (&w.z, &z), (ab, &bar)])?;
+            __p3(b, "gdn_proj");
             b.gdn_gates_row(&bar, &w.dt_bias, &w.a_neg)?
         } else {
             let mut a = b.empty(vec![t, hv])?;
-            gemm_nt(b, x, &w.aproj, &mut a)?;
             let mut bb = b.empty(vec![t, hv])?;
-            gemm_nt(b, x, &w.bproj, &mut bb)?;
+            gemm_dense_many(
+                b,
+                xr,
+                &[
+                    (&w.qkv, &proj),
+                    (&w.z, &z),
+                    (&w.aproj, &a),
+                    (&w.bproj, &bb),
+                ],
+            )?;
             // ba: CUDA-ядро gdn_gates ждёт ПЛОСКУЮ раскладку [a_all | b_all]
             // (первая половина буфера — a, вторая — b), а не построчное [a|b].
             let mut ba = b.empty(vec![t, 2 * hv])?;
@@ -889,12 +1287,25 @@ impl DevModel {
             }
             out3
         };
+        __p3(b, "gdn_tail");
         // norm_gated: те же буферы в форме [t·hv, vd] (zero-copy view)
         let flat = out3.view(vec![t * w.v_heads, w.v_dim]);
         let zflat = z.view(vec![t * w.v_heads, w.v_dim]);
         // RMSNormGated Qwen4 = RMSNorm(вес БЕЗ 1+; одна группа = vd) ⊙ sigmoid(z).
         // Опа `gdn_norm_gated` не используем: его ядро/дефолт считают
         // z·σ(z) (гейт qwen35), а в Qwen4 reference — просто σ(z).
+        if t >= 32 {
+            if let Ok(mut gb) = b.empty_bf16_rows(vec![t * w.v_heads, w.v_dim]) {
+                if b.gdn_norm_gated_sigmoid_bf16(&flat, &zflat, &w.norm, &gb, eps)? {
+                    __p3(b, "gdn_norm");
+                    let gn2b = gb.view_offset(vec![t, value_dim], 0);
+                    let mut yb = b.empty(vec![t, h])?;
+                    gemm_dense(b, &gn2b, &w.out_proj, &mut yb)?;
+                    __p3(b, "gdn_out");
+                    return Ok(yb);
+                }
+            }
+        }
         let mut gn = b.empty(vec![t * w.v_heads, w.v_dim])?;
         if !b.gdn_norm_gated_sigmoid(&flat, &zflat, &w.norm, &mut gn, eps)? {
             let mut nrm = b.empty(vec![t * w.v_heads, w.v_dim])?;
@@ -903,9 +1314,11 @@ impl DevModel {
         }
         // out_proj ждёт [t, hv·vd] (головы подряд в строке), а norm_gated дал
         // [t·hv, vd]: тот же буфер, другая форма.
+        __p3(b, "gdn_norm");
         let gn2 = gn.view_offset(vec![t, value_dim], 0);
         let mut y = b.empty(vec![t, h])?;
-        gemm_nt(b, &gn2, &w.out_proj, &mut y)?;
+        gemm_dense(b, &gn2, &w.out_proj, &mut y)?;
+        __p3(b, "gdn_out");
         Ok(y)
     }
 
@@ -952,17 +1365,34 @@ impl DevModel {
     ) -> Result<Tensor, BackendError> {
         let nh = w.n_heads;
         let hd = w.hd;
+        let mut __pt = std::time::Instant::now();
+        let mut __p3 = |b: &dyn Backend, label: &str| {
+            if prof3_on() {
+                let _ = b.synchronize();
+                eprintln!("P3 {} {:.3}", label, __pt.elapsed().as_secs_f64() * 1e3);
+                __pt = std::time::Instant::now();
+            }
+        };
         let kindex = kv.as_deref().map(|c| c.pos).unwrap_or(0);
+        let x_bf = b.cast_to_bf16(x)?;
+        let xr: &Tensor = x_bf.as_ref().unwrap_or(x);
         let mut qg = b.empty(vec![t, nh * 2 * hd])?;
-        gemm_nt(b, x, &w.q_proj, &mut qg)?;
+        let mut kk = b.empty(vec![t, w.n_kv * hd])?;
+        let mut vv = b.empty(vec![t, w.n_kv * hd])?;
+        gemm_dense_many(
+            b,
+            xr,
+            &[
+                (&w.q_proj, &qg),
+                (&w.k_proj, &kk),
+                (&w.v_proj, &vv),
+            ],
+        )?;
+        __p3(b, "attn_proj");
         let mut q = b.empty(vec![t, nh * hd])?;
         let mut gate = b.empty(vec![t, nh * hd])?;
         b.slice_last(&qg, &mut q, 0)?;
         b.slice_last(&qg, &mut gate, nh * hd)?;
-        let mut kk = b.empty(vec![t, w.n_kv * hd])?;
-        gemm_nt(b, x, &w.k_proj, &mut kk)?;
-        let mut vv = b.empty(vec![t, w.n_kv * hd])?;
-        gemm_nt(b, x, &w.v_proj, &mut vv)?;
         // Нормы голов: вес в чекпойнте — [hd] и ОДИН на все головы (reference:
         // RMSNorm(head_dim)), а групповая норма индексирует w[g*group+i] —
         // поэтому реплицируем вес по головам.
@@ -1045,6 +1475,7 @@ impl DevModel {
             let kn3 = kn.view_offset(vec![1, t, w.n_kv * hd], 0);
             b.rope_head(&kt3, &ct, &st, &kn3, w.n_kv, rot)?;
         }
+        __p3(b, "attn_norm");
         if let Some(cache) = kv {
             let block_topk = self.cfg.idx_budget / self.cfg.idx_ratio;
             let causal_limit = (block_topk + 1) * self.cfg.idx_ratio - 1;
@@ -1055,7 +1486,7 @@ impl DevModel {
             let mut idx_opt: Option<Tensor> = None;
             if let Some(qs) = qsa.as_deref_mut() {
                 let mut idx = b.empty(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
-                gemm_nt(b, x, &w.idx_qk, &mut idx)?;
+                gemm_dense(b, xr, &w.idx_qk, &mut idx)?;
                 let mut ik = b.empty(vec![t, w.idx_dim])?;
                 b.slice_last(&idx, &mut ik, w.idx_heads * w.idx_dim)?;
                 qs.last_idx_k = Some(ik.clone());
@@ -1072,6 +1503,7 @@ impl DevModel {
                     w.theta,
                 )?;
                 idx_opt = Some(idx);
+                __p3(b, "attn_idx");
             }
             let force_sparse = qsa.as_deref().is_some_and(|q| q.force_sparse);
             let force_dense = qsa.as_deref().is_some_and(|q| q.force_dense);
@@ -1094,6 +1526,7 @@ impl DevModel {
             let k3 = kn.view(vec![1, t, w.n_kv * hd]);
             let v3 = vv.view(vec![1, t, w.n_kv * hd]);
             cache.update(b, &k3, &v3)?;
+            __p3(b, "attn_kv");
             let o2: Tensor = if sparse_mode {
                 let qs = qsa.as_deref().unwrap();
                 let idx = idx_opt.expect("idx в sparse-режиме");
@@ -1135,6 +1568,7 @@ impl DevModel {
                     b.rope_head(&iqn3, &ct, &st, &iqr3, w.idx_heads, rot)?;
                 }
                 let q_idx = iqr;
+                __p3(b, "attn_iqn");
                 let qw = w.idx_heads * idx_dim;
                 let nb_total = qs.nblocks;
                 let chunk = 256usize.min(t.max(1));
@@ -1209,9 +1643,10 @@ impl DevModel {
                             )?;
                         }
                     }
+                    __p3(b, "attn_mask");
                     let q3 = qn.view(vec![1, t, nh * hd]);
                     let mut o = b.empty(vec![1, t, nh * hd])?;
-                    b.attn_ar(
+                    b.attn_ar_prefill_causal(
                         &q3,
                         &cache.view(),
                         &cache.view_v(),
@@ -1220,7 +1655,9 @@ impl DevModel {
                         nh,
                         w.n_kv,
                         hd,
+                        kindex,
                     )?;
+                    __p3(b, "attn_core");
                     o.view(vec![t, nh * hd])
                 } else {
                 // выбор блоков и разреженное внимание по чанкам запросов
@@ -1300,7 +1737,7 @@ impl DevModel {
                     None
                 };
                 let mut o = b.empty(vec![1, t, nh * hd])?;
-                b.attn_ar(
+                b.attn_ar_prefill_causal(
                     &q3,
                     &cache.view(),
                     &cache.view_v(),
@@ -1309,18 +1746,21 @@ impl DevModel {
                     nh,
                     w.n_kv,
                     hd,
+                    kindex,
                 )?;
                 o.view(vec![t, nh * hd])
             };
             let mut gated = b.empty(vec![t, nh * hd])?;
             b.sigmoid_mul(&o2, &gate, &mut gated)?;
+            __p3(b, "attn_gate");
             let mut y = b.empty(vec![t, h])?;
-            gemm_nt(b, &gated, &w.o_proj, &mut y)?;
+            gemm_dense(b, &gated, &w.o_proj, &mut y)?;
+            __p3(b, "attn_out");
             return Ok(y);
         }
         // индексные q/k
         let mut idx = b.empty(vec![t, (w.idx_heads + 1) * w.idx_dim])?;
-        gemm_nt(b, x, &w.idx_qk, &mut idx)?;
+        gemm_dense(b, xr, &w.idx_qk, &mut idx)?;
         let mut iq = b.empty(vec![t, w.idx_heads * w.idx_dim])?;
         b.slice_last(&idx, &mut iq, 0)?;
         let mut iqn = b.empty(vec![t, w.idx_heads * w.idx_dim])?;
@@ -1378,7 +1818,7 @@ impl DevModel {
         let mut gated = b.empty(vec![t, nh * hd])?;
         b.sigmoid_mul(&ov, &gate, &mut gated)?;
         let mut y = b.empty(vec![t, h])?;
-        gemm_nt(b, &gated, &w.o_proj, &mut y)?;
+        gemm_dense(b, &gated, &w.o_proj, &mut y)?;
         Ok(y)
     }
 
@@ -1440,12 +1880,21 @@ impl DevModel {
         t: usize,
         h: usize,
     ) -> Result<Tensor, BackendError> {
+        let mut __pt = std::time::Instant::now();
+        let mut __p3 = |b: &dyn Backend, label: &str| {
+            if prof3_on() {
+                let _ = b.synchronize();
+                eprintln!("P3 {} {:.3}", label, __pt.elapsed().as_secs_f64() * 1e3);
+                __pt = std::time::Instant::now();
+            }
+        };
         let e_count = w.gate.shape()[0];
         let inter = w.inter;
         let si = w.shared_inter;
+        let x_bf = b.cast_to_bf16(x)?;
+        let xr: &Tensor = x_bf.as_ref().unwrap_or(x);
         // роутер: логиты на устройстве, разбор строк — на хосте
         let mut logits = b.empty(vec![t, e_count])?;
-        gemm_nt(b, x, &w.gate, &mut logits)?;
         let lv = match &w.experts {
             DevExperts::F32 { .. } => Some(b.to_cpu_f32(&logits)?),
             DevExperts::Nvfp4 { .. } => None,
@@ -1477,29 +1926,38 @@ impl DevModel {
         }
         }
 
-        // shared-эксперт — весь на устройстве
+        // shared-эксперт — весь на устройстве (роутер + shared_gu — одной
+        // квантизацией активации в FP4-группе)
         let mut sact = b.empty(vec![t, si])?;
         if let Some(gu) = w.shared_gu.as_ref() {
             let mut gou = b.empty(vec![t, 2 * si])?;
-            gemm_nt(b, x, gu, &mut gou)?;
+            gemm_dense_many(b, xr, &[(&w.gate, &logits), (gu, &gou)])?;
             b.silu_mul_fused(&gou, &mut sact, si)?;
         } else {
             let mut sg_t = b.empty(vec![t, si])?;
-            gemm_nt(b, x, &w.shared_gate, &mut sg_t)?;
             let mut su_t = b.empty(vec![t, si])?;
-            gemm_nt(b, x, &w.shared_up, &mut su_t)?;
+            gemm_dense_many(
+                b,
+                xr,
+                &[
+                    (&w.gate, &logits),
+                    (&w.shared_gate, &sg_t),
+                    (&w.shared_up, &su_t),
+                ],
+            )?;
             b.silu_mul_tensors(&sg_t, &su_t, &mut sact)?;
         }
         let mut sdown = b.empty(vec![t, h])?;
-        gemm_nt(b, &sact, &w.shared_down, &mut sdown)?;
+        gemm_dense(b, &sact, &w.shared_down, &mut sdown)?;
         let mut shared = b.empty(vec![t, h])?;
         if !b.moe_shared_scale(&sdown, x, &w.shared_expert_gate, &mut shared, t, h)? {
             let mut gtw = b.empty(vec![t, 1])?;
-            gemm_nt(b, x, &w.shared_expert_gate, &mut gtw)?;
+            gemm_dense(b, xr, &w.shared_expert_gate, &mut gtw)?;
             let mut gsig = b.empty(vec![t, 1])?;
             b.sigmoid(&gtw, &mut gsig)?;
             b.mul_rows(&sdown, &gsig.view(vec![t]), &mut shared)?;
         }
+        __p3(b, "moe_shared");
 
         // маршрутизированные эксперты → [1, t, h]
         let mut routed = b.empty(vec![1, t, h])?;
@@ -1547,6 +2005,7 @@ impl DevModel {
                 let mut ids = b.empty(vec![t, w.top_k])?;
                 let mut wts = b.empty(vec![t, w.top_k])?;
                 b.moe_route(&logits, &ids, &wts, w.top_k, true, 1.0)?;
+                __p3(b, "moe_route");
                 let total = t * w.top_k;
                 let mut small_done: Option<(Tensor, Tensor, Tensor, Tensor)> = None;
                 if t >= 2 && t <= 8 && total <= e_count {
@@ -1631,6 +2090,7 @@ impl DevModel {
                     // слотов, а не на каждый токен (прежний путь читал
                     // ~14 МБ/токен → 1.2 ТБ на 2100 токенов).
                     let ids_v = b.to_cpu_f32(&ids)?;
+                    __p3(b, "moe_d2h");
                     let mut counts = vec![0usize; e_count];
                     for &id in &ids_v {
                         let e = id as usize;
@@ -1666,6 +2126,7 @@ impl DevModel {
                     let max_tiles = max_n.div_ceil(64).max(1);
                     let offs_t = b.from_cpu_f32(&offs_f, vec![e_count + 1])?;
                     let slots_t = b.from_cpu_f32(&slots_f, vec![total])?;
+                    __p3(b, "moe_hostprep");
                     // Быстрый prefill-путь W4A4 (cuBLASLt FP4 block-scaled):
                     // результат сразу включает shared-эксперта.
                     if let Some(lt) = w.lt.as_ref() {
@@ -1675,6 +2136,7 @@ impl DevModel {
                             pad_off[e + 1] = pad_off[e] + np as u64;
                         }
                         let inv_t = b.from_cpu_f32(&inv_f, vec![total])?;
+                        __p3(b, "moe_upload");
                         let out = b.empty(vec![t, h])?;
                         let req = crate::backend::MoeLtRequest {
                             x,
@@ -1706,6 +2168,7 @@ impl DevModel {
                             pad_off: &pad_off,
                         };
                         if b.moe_experts_nvfp4_lt(&req)? {
+                            __p3(b, "moe_lt");
                             return Ok(out);
                         }
                     }

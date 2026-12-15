@@ -257,20 +257,21 @@ ATTN_AR_V4_COMBINE(attn_ar_v4_combine)
 extern "C" __global__ void attn_softmax_mask_f16(const float* __restrict__ sc,
                                                  const float* __restrict__ mask,
                                                  __half* __restrict__ p,
-                                                 int tkv, int has_mask,
+                                                 int cols, int has_mask,
                                                  long long sc_off, long long p_off,
-                                                 int stride, int mask_row0) {
+                                                 int stride, int mask_row0,
+                                                 int mask_stride) {
     extern __shared__ float red[];
     const int row = blockIdx.x;          // строка = запрос (одна голова)
-    // stride — ведущая размерность буфера (tkv, выровненный до 8 под cuBLAS);
-    // значимых столбцов — tkv.
+    // stride — ведущая размерность буфера score/P (tkv, выровненный до 8);
+    // значимых столбцов — cols (каузальная граница чанка).
     const float* r = sc + sc_off + (size_t)row * stride;
     __half* o = p + p_off + (size_t)row * stride;
-    // Маска [tq, tkv]: строка маски — номер запроса (= blockIdx.x).
+    // Маска [tq, mask_stride]: строка маски — номер запроса (= blockIdx.x).
     const int qrow = (int)blockIdx.x;
-    const float* mk = has_mask ? mask + (size_t)(mask_row0 + qrow) * tkv : nullptr;
+    const float* mk = has_mask ? mask + (size_t)(mask_row0 + qrow) * mask_stride : nullptr;
     float mx = -INFINITY;
-    for (int i = threadIdx.x; i < tkv; i += blockDim.x) {
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
         float s = r[i];
         if (s > -INFINITY && mk) s += mk[i];
         mx = fmaxf(mx, (s > -INFINITY) ? s : -INFINITY);
@@ -283,7 +284,7 @@ extern "C" __global__ void attn_softmax_mask_f16(const float* __restrict__ sc,
     }
     mx = red[0];
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < tkv; i += blockDim.x) {
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
         float s = r[i];
         if (mk) s += mk[i];
         sum += (s > -INFINITY) ? __expf(s - mx) : 0.0f;
@@ -295,7 +296,7 @@ extern "C" __global__ void attn_softmax_mask_f16(const float* __restrict__ sc,
         __syncthreads();
     }
     const float inv = (red[0] > 0.0f) ? 1.0f / red[0] : 0.0f;
-    for (int i = threadIdx.x; i < tkv; i += blockDim.x) {
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
         float s = r[i];
         if (mk) s += mk[i];
         o[i] = __float2half((s > -INFINITY) ? __expf(s - mx) * inv : 0.0f);

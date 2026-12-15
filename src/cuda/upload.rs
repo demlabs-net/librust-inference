@@ -30,7 +30,7 @@ macro_rules! cuda_backend_upload {
 
     fn empty(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
-        let s = self.take_pooled(n)?;
+        let s = self.take_pooled_uninit(n)?;
         Ok(Tensor::from_cuda(self.wrap_pooled(s), shape))
     }
 
@@ -46,7 +46,7 @@ macro_rules! cuda_backend_upload {
                 data.len()
             )));
         }
-        let mut s = self.take_pooled(n)?;
+        let mut s = self.take_pooled_uninit(n)?;
         self.stream.memcpy_htod(data, &mut s).map_err(map_err)?;
         Ok(Tensor::from_cuda(self.wrap_pooled(s), shape))
     }

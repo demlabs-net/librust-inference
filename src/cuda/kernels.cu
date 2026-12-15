@@ -44,3 +44,5 @@
 #include "kernels/26_i8row.cu.inc"
 #include "kernels/27_moe_lt.cu.inc"
 #include "kernels/28_ple.cu.inc"
+
+#include "kernels/29_fp4_dense.cu.inc"

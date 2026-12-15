@@ -56,7 +56,21 @@ pub fn opts_override() -> String {
     // MoE-ядра (ROWS/NT). Через деплой проброс строки с пробелами не выживает
     // (env KEY=VAL собирается без кавычек), а отдельные переменные — да.
     let slot = OPTS_OVERRIDE.get_or_init(|| {
-        let mut s = std::env::var("INFER_OCL_OPTS").unwrap_or_default();
+        // 15.12: базовые опции — без них кернелы в движке были медленнее
+        // бенчевых (там всегда был -cl-fast-relaxed-math): +4% декода и +11%
+        // префилла на кластере. Берём БЕЗОПАСНОЕ подмножество: без
+        // -cl-finite-math-only, потому что аттеншн-ядра используют -INFINITY
+        // как маску (SC[idx] = -INFINITY; m = -INFINITY).
+        let mut s = String::from(
+            "-cl-unsafe-math-optimizations -cl-mad-enable -cl-no-signed-zeros",
+        );
+        if let Ok(extra) = std::env::var("INFER_OCL_OPTS") {
+            let extra = extra.trim();
+            if !extra.is_empty() {
+                s.push(' ');
+                s.push_str(extra);
+            }
+        }
         for (env, flag) in [
             ("INKLING_MOE_ROWS", "-DROWS="),
             ("INKLING_MOE_ROWS_IQ4", "-DROWS_IQ4="),

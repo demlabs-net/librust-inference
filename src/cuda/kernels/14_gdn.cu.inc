@@ -532,7 +532,37 @@ extern "C" __global__ void gdn_norm_sigmoid_f32(
     const float inv = rsqrtf(ssum[0] / (float)hd + eps);
     for (int i = threadIdx.x; i < hd; i += blockDim.x) {
         const float zz = z[base + i];
-        y[base + i] = x[base + i] * inv * w[i] * (1.0f / (1.0f + expf(-zz)));
+        y[base + i] = x[base + i] * inv * w[i] * (1.0f / (1.0f + __expf(-zz)));
+    }
+}
+
+// RMSNorm(x)·w·sigmoid(z) сразу в bf16 (Qwen4 prefill: out_proj идёт
+// bf16-GEMM, отдельный cast не нужен — вдвое меньше трафика).
+extern "C" __global__ void gdn_norm_sigmoid_bf16_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ z,
+    const float* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int hd, float eps)
+{
+    extern __shared__ float ssum[];
+    const size_t base = (size_t)blockIdx.x * (size_t)hd;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float v = x[base + i];
+        acc += v * v;
+    }
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(ssum[0] / (float)hd + eps);
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        const float zz = z[base + i];
+        const float v = x[base + i] * inv * w[i] * (1.0f / (1.0f + __expf(-zz)));
+        y[base + i] = __float2bfloat16_rn(v);
     }
 }
 
@@ -561,7 +591,7 @@ extern "C" __global__ void gdn_qwen4_conv_silu_state_f32(
                                         : x[(size_t)(p - (k - 1)) * (size_t)c + (size_t)ch];
             acc += wch[j] * v;
         }
-        y[idx] = acc / (1.0f + expf(-acc));
+        y[idx] = acc / (1.0f + __expf(-acc));
     } else {
         const int j = idx - nconv;
         const int ch = j / (k - 1);
@@ -731,6 +761,129 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_f32(
             out_state[(size_t)h * (size_t)s * (size_t)s + (size_t)j * (size_t)s
                       + (size_t)(lane + 32 * k)] = st[r][k];
         }
+    }
+}
+
+// Qwen4 delta rule v2 с тайлом токенов (CH=16): q/k всех 16 токенов грузятся
+// в shared одним кооперативным проходом, внутри тайла нет __syncthreads на
+// каждый токен (было 2 барьера/токен — главный латентностный сток).
+extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
+    const float* __restrict__ qkv,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const float* __restrict__ state,
+    float* __restrict__ out_state,
+    float* __restrict__ out,
+    int t, int hk, int hv, int s,
+    int q_off, int k_off, int v_off, int in_stride)
+{
+    const int CH = 16;
+    extern __shared__ float sqk[];
+    float* seg = sqk + CH * 2 * s;
+    float* sbeta = seg + CH;
+    const int h = blockIdx.x;
+    if (h >= hv) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int grp = lane >> 3;          // 0..3 — строка j внутри варпа
+    const int l = lane & 7;             // 0..7 — срез из 16 измерений k
+    const int jbase = blockIdx.y * 32 + warp * 4 + grp;
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const float qscale = rsqrtf((float)s);
+    // 8 потоков на строку состояния: каждому 16 последовательных измерений
+    // (векторные float4 при загрузке/выгрузке). Раньше строка была размазана
+    // по 32 lane → 10 shfl/строку/токен; теперь 3 shfl и broadcast.
+    float st[16];
+    if (jbase < s) {
+        const float* src = state + ((size_t)h * (size_t)s + (size_t)jbase) * (size_t)s
+                         + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = src[kk];
+    } else {
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = 0.0f;
+    }
+    // shared-раскладка q/k: [tt][kk][8] — поток l читает kk*8+l без конфликтов.
+    for (int t0 = 0; t0 < t; t0 += CH) {
+        const int c = (t - t0 < CH) ? (t - t0) : CH;
+        for (int tt = warp; tt < c; tt += 8) {
+            const float* row = qkv + (size_t)(t0 + tt) * (size_t)in_stride;
+            const float* qr = row + q_off + hq * s;
+            const float* kr = row + k_off + hq * s;
+            float qv[4], kv[4];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                qv[kk] = (d < s) ? qr[d] : 0.0f;
+                kv[kk] = (d < s) ? kr[d] : 0.0f;
+            }
+            float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+            float kss = kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                qss += __shfl_xor_sync(0xffffffffu, qss, off);
+                kss += __shfl_xor_sync(0xffffffffu, kss, off);
+            }
+            const float qinv = 1.0f / sqrtf(qss + 1e-6f);
+            const float kinv = 1.0f / sqrtf(kss + 1e-6f);
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                if (d < s) {
+                    const int ll = d >> 4;
+                    const int kk2 = d & 15;
+                    sqk[tt * 2 * s + kk2 * 8 + ll] = (qv[kk] * qinv) * qscale;
+                    sqk[tt * 2 * s + s + kk2 * 8 + ll] = kv[kk] * kinv;
+                }
+            }
+        }
+        if (threadIdx.x < c) {
+            const int gtt = t0 + threadIdx.x;
+            seg[threadIdx.x] = expf(g[(size_t)gtt * (size_t)hv + (size_t)h]);
+            sbeta[threadIdx.x] = beta[(size_t)gtt * (size_t)hv + (size_t)h];
+        }
+        __syncthreads();
+        for (int tt = 0; tt < c; ++tt) {
+            const int gtt = t0 + tt;
+            const float* row = qkv + (size_t)gtt * (size_t)in_stride;
+            const float* sp = sqk + tt * 2 * s;
+            float kvv[16], qvv[16];
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                qvv[kk] = sp[kk * 8 + l];
+                kvv[kk] = sp[s + kk * 8 + l];
+            }
+            float dot = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) dot += st[kk] * kvv[kk];
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            const float eg = seg[tt];
+            const float b = sbeta[tt];
+            const float vv = (jbase < s) ? row[v_off + (size_t)h * (size_t)s + (size_t)jbase] : 0.0f;
+            const float delta = (vv - dot * eg) * b;
+            float o = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                st[kk] = st[kk] * eg + delta * kvv[kk];
+                o += st[kk] * qvv[kk];
+            }
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+            o += __shfl_xor_sync(0xffffffffu, o, 4);
+            if (l == 0 && jbase < s) {
+                out[((size_t)gtt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)jbase] = o;
+            }
+        }
+        __syncthreads();
+    }
+    if (jbase < s) {
+        float* dst = out_state + ((size_t)h * (size_t)s + (size_t)jbase) * (size_t)s
+                   + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) dst[kk] = st[kk];
     }
 }
 

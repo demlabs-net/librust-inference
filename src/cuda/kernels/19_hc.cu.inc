@@ -90,8 +90,53 @@ extern "C" __global__ void rmsnorm_grouped_bf16_f32(
 {
     const int r = blockIdx.x;
     const int g = blockIdx.y;
-    extern __shared__ float sh[];
     const int base = r * width + g * group;
+    // Горячий путь HC: group=2048, 256 потоков → 2 float4 на поток.
+    // x читается ОДИН раз (раньше дважды), редукция по варпам через shfl,
+    // запись bf16 упакованными парами. Значения держим в регистрах.
+    if (group == 2048 && blockDim.x == 256) {
+        const int q = (int)threadIdx.x * 4;
+        const float4 a0 = *reinterpret_cast<const float4*>(x + base + q);
+        const float4 a1 = *reinterpret_cast<const float4*>(x + base + q + 1024);
+        float ss = a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w
+                 + a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            ss += __shfl_down_sync(0xffffffffu, ss, off);
+        __shared__ float wsum[8];
+        const int warp = (int)threadIdx.x >> 5;
+        const int lane = (int)threadIdx.x & 31;
+        if (lane == 0) wsum[warp] = ss;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float v = (threadIdx.x < 8) ? wsum[threadIdx.x] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            if (threadIdx.x == 0) wsum[0] = v;
+        }
+        __syncthreads();
+        const float inv = rsqrtf(wsum[0] / 2048.0f + eps);
+        const float* wp = w + g * 2048;
+        const float4 w0 = *reinterpret_cast<const float4*>(wp + q);
+        const float4 w1 = *reinterpret_cast<const float4*>(wp + q + 1024);
+        const float s0 = one_plus ? 1.0f : 0.0f;
+        const float k = inv;
+        __nv_bfloat16* yp = y + base + q;
+        uint2 p0, p1;
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(a0.x * k * (s0 + w0.x), a0.y * k * (s0 + w0.y));
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(a0.z * k * (s0 + w0.z), a0.w * k * (s0 + w0.w));
+        __nv_bfloat162 h2 = __floats2bfloat162_rn(a1.x * k * (s0 + w1.x), a1.y * k * (s0 + w1.y));
+        __nv_bfloat162 h3 = __floats2bfloat162_rn(a1.z * k * (s0 + w1.z), a1.w * k * (s0 + w1.w));
+        p0.x = *reinterpret_cast<unsigned*>(&h0);
+        p0.y = *reinterpret_cast<unsigned*>(&h1);
+        p1.x = *reinterpret_cast<unsigned*>(&h2);
+        p1.y = *reinterpret_cast<unsigned*>(&h3);
+        *reinterpret_cast<uint2*>(yp) = p0;
+        *reinterpret_cast<uint2*>(yp + 1024) = p1;
+        return;
+    }
+    extern __shared__ float sh[];
     float ss = 0.0f;
     for (int i = threadIdx.x; i < group; i += blockDim.x) {
         const float v = x[base + i];
@@ -217,7 +262,7 @@ __device__ __forceinline__ void hc_up_mix_impl_bf16(
             }
             if (lane == 0) {
                 const float nn = normed[(size_t)tt * (size_t)width + (size_t)c * (size_t)h + (size_t)j];
-                total += (1.0f / (1.0f + expf(-a))) * nn;
+                total += (1.0f / (1.0f + __expf(-a))) * nn;
             }
         }
         if (lane == 0) {
@@ -248,6 +293,28 @@ extern "C" __global__ void hc_mix_sigmoid_sum_f32(
     int t, int width, int h, int hc)
 {
     const size_t total = (size_t)t * (size_t)h;
+    if ((h & 3) == 0) {
+        const size_t total4 = total >> 2;
+        const size_t i4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= total4) return;
+        const size_t idx = i4 << 2;
+        const int tok = (int)(idx / (size_t)h);
+        const int col = (int)(idx - (size_t)tok * (size_t)h);
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int c = 0; c < hc; ++c) {
+            const size_t off = (size_t)tok * (size_t)width + (size_t)c * (size_t)h + (size_t)col;
+            const float4 m = *reinterpret_cast<const float4*>(mix + off);
+            const float4 n = *reinterpret_cast<const float4*>(normed + off);
+            s.x += (1.0f / (1.0f + __expf(-m.x))) * n.x;
+            s.y += (1.0f / (1.0f + __expf(-m.y))) * n.y;
+            s.z += (1.0f / (1.0f + __expf(-m.z))) * n.z;
+            s.w += (1.0f / (1.0f + __expf(-m.w))) * n.w;
+        }
+        const float inv = 1.0f / (float)hc;
+        s.x *= inv; s.y *= inv; s.z *= inv; s.w *= inv;
+        *reinterpret_cast<float4*>(mixed + idx) = s;
+        return;
+    }
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const int tok = (int)(idx / (size_t)h);
@@ -257,7 +324,7 @@ extern "C" __global__ void hc_mix_sigmoid_sum_f32(
     float s = 0.0f;
     for (int c = 0; c < hc; ++c) {
         const size_t off = (size_t)c * (size_t)h;
-        s += (1.0f / (1.0f + expf(-mb[off]))) * nb[off];
+        s += (1.0f / (1.0f + __expf(-mb[off]))) * nb[off];
     }
     mixed[idx] = s / (float)hc;
 }
@@ -270,6 +337,29 @@ extern "C" __global__ void hc_mix_sigmoid_sum_normbf16_f32(
     int t, int width, int h, int hc)
 {
     const size_t total = (size_t)t * (size_t)h;
+    if ((h & 3) == 0) {
+        const size_t total4 = total >> 2;
+        const size_t i4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= total4) return;
+        const size_t idx = i4 << 2;
+        const int tok = (int)(idx / (size_t)h);
+        const int col = (int)(idx - (size_t)tok * (size_t)h);
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int c = 0; c < hc; ++c) {
+            const size_t off = (size_t)tok * (size_t)width + (size_t)c * (size_t)h + (size_t)col;
+            const float4 m = *reinterpret_cast<const float4*>(mix + off);
+            const uint2 nv = *reinterpret_cast<const uint2*>(normed + off);
+            const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+            s.x += (1.0f / (1.0f + __expf(-m.x))) * __bfloat162float(nh[0]);
+            s.y += (1.0f / (1.0f + __expf(-m.y))) * __bfloat162float(nh[1]);
+            s.z += (1.0f / (1.0f + __expf(-m.z))) * __bfloat162float(nh[2]);
+            s.w += (1.0f / (1.0f + __expf(-m.w))) * __bfloat162float(nh[3]);
+        }
+        const float inv = 1.0f / (float)hc;
+        s.x *= inv; s.y *= inv; s.z *= inv; s.w *= inv;
+        *reinterpret_cast<float4*>(mixed + idx) = s;
+        return;
+    }
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const int tok = (int)(idx / (size_t)h);
@@ -279,7 +369,7 @@ extern "C" __global__ void hc_mix_sigmoid_sum_normbf16_f32(
     float s = 0.0f;
     for (int c = 0; c < hc; ++c) {
         const size_t off = (size_t)c * (size_t)h;
-        s += (1.0f / (1.0f + expf(-mb[off]))) * __bfloat162float(nb[off]);
+        s += (1.0f / (1.0f + __expf(-mb[off]))) * __bfloat162float(nb[off]);
     }
     mixed[idx] = s / (float)hc;
 }
@@ -335,7 +425,7 @@ extern "C" __global__ void hc_inject_add_f32(
     if ((int)threadIdx.x < hc) {
         const int c = threadIdx.x;
         const float s = sh[2 * c] + sh[2 * c + 1];
-        sinj[c] = 2.0f / (1.0f + expf(-(s / (float)hc)));
+        sinj[c] = 2.0f / (1.0f + __expf(-(s / (float)hc)));
     }
     __syncthreads();
     for (int i = (int)threadIdx.x * 4; i < width; i += (int)blockDim.x * 4) {
@@ -402,7 +492,7 @@ extern "C" __global__ void hc_inject_add_normbf16_f32(
     if ((int)threadIdx.x < hc) {
         const int c = threadIdx.x;
         const float s = sh[2 * c] + sh[2 * c + 1];
-        sinj[c] = 2.0f / (1.0f + expf(-(s / (float)hc)));
+        sinj[c] = 2.0f / (1.0f + __expf(-(s / (float)hc)));
     }
     __syncthreads();
     for (int i = (int)threadIdx.x * 4; i < width; i += (int)blockDim.x * 4) {
@@ -417,5 +507,407 @@ extern "C" __global__ void hc_inject_add_normbf16_f32(
         ov.z = xf[2] + brow[j + 2] * sc;
         ov.w = xf[3] + brow[j + 3] * sc;
         *reinterpret_cast<float4*>(orow + i) = ov;
+    }
+}
+
+
+// ── bf16-остаток (prefill): x хранится bf16, вдвое меньше трафика HC/inject ──
+extern "C" __global__ void embedding_hc_bf16(
+    const unsigned int* __restrict__ idx,
+    const float* __restrict__ table,
+    __nv_bfloat16* __restrict__ y,
+    int n, int d, int hc)
+{
+    const int tt = blockIdx.x;
+    const int j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (tt >= n || j >= d) return;
+    const int id = (int)idx[tt];
+    const __nv_bfloat16 v = __float2bfloat16(table[(size_t)id * (size_t)d + (size_t)j]);
+    const int width = hc * d;
+    for (int c = 0; c < hc; ++c) {
+        y[(size_t)tt * (size_t)width + (size_t)c * (size_t)d + (size_t)j] = v;
+    }
+}
+
+extern "C" __global__ void add_f32_to_bf16_f32(
+    const __nv_bfloat16* __restrict__ a,
+    const float* __restrict__ b,
+    __nv_bfloat16* __restrict__ out,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = __float2bfloat16(__bfloat162float(a[i]) + b[i]);
+}
+
+extern "C" __global__ void rmsnorm_grouped_bf16in_f32(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int rows, int width, int group, float eps, int one_plus)
+{
+    const int r = blockIdx.x;
+    const int g = blockIdx.y;
+    const int base = r * width + g * group;
+    if (group == 2048 && blockDim.x == 256) {
+        const int q = (int)threadIdx.x * 4;
+        const uint2 b0 = *reinterpret_cast<const uint2*>(x + base + q);
+        const uint2 b1 = *reinterpret_cast<const uint2*>(x + base + q + 1024);
+        const __nv_bfloat16* p0 = reinterpret_cast<const __nv_bfloat16*>(&b0);
+        const __nv_bfloat16* p1 = reinterpret_cast<const __nv_bfloat16*>(&b1);
+        const float a0x = __bfloat162float(p0[0]), a0y = __bfloat162float(p0[1]);
+        const float a0z = __bfloat162float(p0[2]), a0w = __bfloat162float(p0[3]);
+        const float a1x = __bfloat162float(p1[0]), a1y = __bfloat162float(p1[1]);
+        const float a1z = __bfloat162float(p1[2]), a1w = __bfloat162float(p1[3]);
+        float ss = a0x * a0x + a0y * a0y + a0z * a0z + a0w * a0w
+                 + a1x * a1x + a1y * a1y + a1z * a1z + a1w * a1w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            ss += __shfl_down_sync(0xffffffffu, ss, off);
+        __shared__ float wsum[8];
+        const int warp = (int)threadIdx.x >> 5;
+        const int lane = (int)threadIdx.x & 31;
+        if (lane == 0) wsum[warp] = ss;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float v = (threadIdx.x < 8) ? wsum[threadIdx.x] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            if (threadIdx.x == 0) wsum[0] = v;
+        }
+        __syncthreads();
+        const float inv = rsqrtf(wsum[0] / 2048.0f + eps);
+        const float* wp = w + g * 2048;
+        const float4 w0 = *reinterpret_cast<const float4*>(wp + q);
+        const float4 w1 = *reinterpret_cast<const float4*>(wp + q + 1024);
+        const float s0 = one_plus ? 1.0f : 0.0f;
+        __nv_bfloat16* yp = y + base + q;
+        uint2 o0, o1;
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(a0x * inv * (s0 + w0.x), a0y * inv * (s0 + w0.y));
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(a0z * inv * (s0 + w0.z), a0w * inv * (s0 + w0.w));
+        __nv_bfloat162 h2 = __floats2bfloat162_rn(a1x * inv * (s0 + w1.x), a1y * inv * (s0 + w1.y));
+        __nv_bfloat162 h3 = __floats2bfloat162_rn(a1z * inv * (s0 + w1.z), a1w * inv * (s0 + w1.w));
+        o0.x = *reinterpret_cast<unsigned*>(&h0);
+        o0.y = *reinterpret_cast<unsigned*>(&h1);
+        o1.x = *reinterpret_cast<unsigned*>(&h2);
+        o1.y = *reinterpret_cast<unsigned*>(&h3);
+        *reinterpret_cast<uint2*>(yp) = o0;
+        *reinterpret_cast<uint2*>(yp + 1024) = o1;
+        return;
+    }
+    extern __shared__ float sh[];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const float v = __bfloat162float(x[base + i]);
+        ss += v * v;
+    }
+    sh[threadIdx.x] = ss;
+    __syncthreads();
+    for (int o = blockDim.x / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) sh[threadIdx.x] += sh[threadIdx.x + o];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sh[0] / (float)group + eps);
+    for (int i = threadIdx.x; i < group; i += blockDim.x) {
+        const float wi = w[g * group + i];
+        const float ww = one_plus ? (1.0f + wi) : wi;
+        y[base + i] = __float2bfloat16(__bfloat162float(x[base + i]) * inv * ww);
+    }
+}
+
+extern "C" __global__ void hc_inject_add_bf16res_f32(
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ inject_w,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ block,
+    __nv_bfloat16* __restrict__ out,
+    int t, int h, int hc)
+{
+    __shared__ float sh[8];
+    __shared__ float sinj[4];
+    const int tt = blockIdx.x;
+    if (tt >= t) return;
+    const int width = hc * h;
+    const __nv_bfloat16* nrow = normed + (size_t)tt * (size_t)width;
+    const __nv_bfloat16* xrow = x + (size_t)tt * (size_t)width;
+    const float* brow = block + (size_t)tt * (size_t)h;
+    __nv_bfloat16* orow = out + (size_t)tt * (size_t)width;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp < 2 * hc) {
+        const int c = warp >> 1;
+        const int half = warp & 1;
+        const int seg = width >> 1;
+        const int lo = half * seg;
+        const int hi = lo + seg;
+        const __nv_bfloat16* wrow = inject_w + (size_t)c * (size_t)width;
+        float acc = 0.0f;
+        for (int i = lo + lane * 4; i < hi; i += 128) {
+            const uint2 nv = *reinterpret_cast<const uint2*>(nrow + i);
+            const uint2 wv = *reinterpret_cast<const uint2*>(wrow + i);
+            const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+            const __nv_bfloat16* wh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            acc += __bfloat162float(nh[0]) * __bfloat162float(wh[0]) +
+                   __bfloat162float(nh[1]) * __bfloat162float(wh[1]) +
+                   __bfloat162float(nh[2]) * __bfloat162float(wh[2]) +
+                   __bfloat162float(nh[3]) * __bfloat162float(wh[3]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) sh[warp] = acc;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < hc) {
+        const int c = threadIdx.x;
+        const float s = sh[2 * c] + sh[2 * c + 1];
+        sinj[c] = 2.0f / (1.0f + __expf(-(s / (float)hc)));
+    }
+    __syncthreads();
+    for (int i = (int)threadIdx.x * 4; i < width; i += (int)blockDim.x * 4) {
+        const int c = i / h;
+        const int j = i - c * h;
+        const uint2 xv = *reinterpret_cast<const uint2*>(xrow + i);
+        const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(&xv);
+        const float sc = sinj[c];
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(
+            __bfloat162float(xh[0]) + brow[j] * sc,
+            __bfloat162float(xh[1]) + brow[j + 1] * sc);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(
+            __bfloat162float(xh[2]) + brow[j + 2] * sc,
+            __bfloat162float(xh[3]) + brow[j + 3] * sc);
+        uint2 ov;
+        ov.x = *reinterpret_cast<unsigned*>(&h0);
+        ov.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(orow + i) = ov;
+    }
+}
+
+
+// HC mix: bf16 mix (up-GEMM выход в bf16) + bf16 normed → f32 mixed.
+extern "C" __global__ void hc_mix_sigmoid_sum_bf16mix_f32(
+    const __nv_bfloat16* __restrict__ mix,
+    const __nv_bfloat16* __restrict__ normed,
+    float* __restrict__ mixed,
+    int t, int width, int h, int hc)
+{
+    const size_t total = (size_t)t * (size_t)h;
+    if ((h & 3) == 0) {
+        const size_t total4 = total >> 2;
+        const size_t i4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= total4) return;
+        const size_t idx = i4 << 2;
+        const int tok = (int)(idx / (size_t)h);
+        const int col = (int)(idx - (size_t)tok * (size_t)h);
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int c = 0; c < hc; ++c) {
+            const size_t off = (size_t)tok * (size_t)width + (size_t)c * (size_t)h + (size_t)col;
+            const uint2 mv = *reinterpret_cast<const uint2*>(mix + off);
+            const uint2 nv = *reinterpret_cast<const uint2*>(normed + off);
+            const __nv_bfloat16* mh = reinterpret_cast<const __nv_bfloat16*>(&mv);
+            const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+            s.x += (1.0f / (1.0f + __expf(-__bfloat162float(mh[0])))) * __bfloat162float(nh[0]);
+            s.y += (1.0f / (1.0f + __expf(-__bfloat162float(mh[1])))) * __bfloat162float(nh[1]);
+            s.z += (1.0f / (1.0f + __expf(-__bfloat162float(mh[2])))) * __bfloat162float(nh[2]);
+            s.w += (1.0f / (1.0f + __expf(-__bfloat162float(mh[3])))) * __bfloat162float(nh[3]);
+        }
+        const float inv = 1.0f / (float)hc;
+        s.x *= inv; s.y *= inv; s.z *= inv; s.w *= inv;
+        *reinterpret_cast<float4*>(mixed + idx) = s;
+        return;
+    }
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int tok = (int)(idx / (size_t)h);
+    const int col = (int)(idx - (size_t)tok * (size_t)h);
+    const __nv_bfloat16* mb = mix + (size_t)tok * (size_t)width + (size_t)col;
+    const __nv_bfloat16* nb = normed + (size_t)tok * (size_t)width + (size_t)col;
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t off = (size_t)c * (size_t)h;
+        s += (1.0f / (1.0f + __expf(-__bfloat162float(mb[off])))) * __bfloat162float(nb[off]);
+    }
+    mixed[idx] = s / (float)hc;
+}
+
+
+// HC mix с bf16-выходом: up-выход и normed — bf16, сумма в f32, выход
+// bf16 [t,h] (следующие GDN/attn/MoE-проекции всё равно кастуют mixed в
+// bf16 — убираем f32-буфер и cast-ядро).
+extern "C" __global__ void hc_mix_sigmoid_sum_bf16out_f32(
+    const __nv_bfloat16* __restrict__ mix,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ mixed,
+    int t, int width, int h, int hc)
+{
+    const size_t total = (size_t)t * (size_t)h;
+    if ((h & 3) == 0) {
+        const size_t total4 = total >> 2;
+        const size_t i4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (i4 >= total4) return;
+        const size_t idx = i4 << 2;
+        const int tok = (int)(idx / (size_t)h);
+        const int col = (int)(idx - (size_t)tok * (size_t)h);
+        float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int c = 0; c < hc; ++c) {
+            const size_t off = (size_t)tok * (size_t)width + (size_t)c * (size_t)h + (size_t)col;
+            const uint2 mv = *reinterpret_cast<const uint2*>(mix + off);
+            const uint2 nv = *reinterpret_cast<const uint2*>(normed + off);
+            const __nv_bfloat16* mh = reinterpret_cast<const __nv_bfloat16*>(&mv);
+            const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+            s.x += (1.0f / (1.0f + __expf(-__bfloat162float(mh[0])))) * __bfloat162float(nh[0]);
+            s.y += (1.0f / (1.0f + __expf(-__bfloat162float(mh[1])))) * __bfloat162float(nh[1]);
+            s.z += (1.0f / (1.0f + __expf(-__bfloat162float(mh[2])))) * __bfloat162float(nh[2]);
+            s.w += (1.0f / (1.0f + __expf(-__bfloat162float(mh[3])))) * __bfloat162float(nh[3]);
+        }
+        const float inv = 1.0f / (float)hc;
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(s.x * inv, s.y * inv);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(s.z * inv, s.w * inv);
+        uint2 ov;
+        ov.x = *reinterpret_cast<unsigned*>(&o0);
+        ov.y = *reinterpret_cast<unsigned*>(&o1);
+        *reinterpret_cast<uint2*>(mixed + idx) = ov;
+        return;
+    }
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int tok = (int)(idx / (size_t)h);
+    const int col = (int)(idx - (size_t)tok * (size_t)h);
+    const __nv_bfloat16* mb = mix + (size_t)tok * (size_t)width + (size_t)col;
+    const __nv_bfloat16* nb = normed + (size_t)tok * (size_t)width + (size_t)col;
+    float s = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t off = (size_t)c * (size_t)h;
+        s += (1.0f / (1.0f + __expf(-__bfloat162float(mb[off])))) * __bfloat162float(nb[off]);
+    }
+    mixed[idx] = __float2bfloat16_rn(s / (float)hc);
+}
+
+// Fused inject + RMSNorm следующего HC-блока: пишет bf16 out и сразу
+// next_normed = RMSNorm_h(out-bf16)*(1+next_norm_w) — без отдельного ядра
+// rmsnorm (экономит чтение x 66 МБ/блок). Только width=8192 (Qwen4: h=2048,
+// hc=4), blockDim=256.
+extern "C" __global__ void hc_inject_add_bf16res_norm_f32(
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ inject_w,
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ block,
+    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ next_norm_w,
+    __nv_bfloat16* __restrict__ next_normed,
+    int t, int h, int hc, float next_eps)
+{
+    __shared__ float sh[8];
+    __shared__ float sinj[4];
+    __shared__ float swsum[8][4];
+    __shared__ float sinv[4];
+    const int tt = blockIdx.x;
+    if (tt >= t) return;
+    const int width = hc * h;
+    const __nv_bfloat16* nrow = normed + (size_t)tt * (size_t)width;
+    const __nv_bfloat16* xrow = x + (size_t)tt * (size_t)width;
+    const float* brow = block + (size_t)tt * (size_t)h;
+    __nv_bfloat16* orow = out + (size_t)tt * (size_t)width;
+    __nv_bfloat16* nrow_out = next_normed + (size_t)tt * (size_t)width;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp < 2 * hc) {
+        const int c = warp >> 1;
+        const int half = warp & 1;
+        const int seg = width >> 1;
+        const int lo = half * seg;
+        const int hi = lo + seg;
+        const __nv_bfloat16* wrow = inject_w + (size_t)c * (size_t)width;
+        float acc = 0.0f;
+        for (int i = lo + lane * 4; i < hi; i += 128) {
+            const uint2 nv = *reinterpret_cast<const uint2*>(nrow + i);
+            const uint2 wv = *reinterpret_cast<const uint2*>(wrow + i);
+            const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+            const __nv_bfloat16* wh = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            acc += __bfloat162float(nh[0]) * __bfloat162float(wh[0]) +
+                   __bfloat162float(nh[1]) * __bfloat162float(wh[1]) +
+                   __bfloat162float(nh[2]) * __bfloat162float(wh[2]) +
+                   __bfloat162float(nh[3]) * __bfloat162float(wh[3]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sh[warp] = acc;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < hc) {
+        const int c = threadIdx.x;
+        const float s = sh[2 * c] + sh[2 * c + 1];
+        sinj[c] = 2.0f / (1.0f + __expf(-(s / (float)hc)));
+    }
+    __syncthreads();
+    uint2 saved[8];
+    float ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int step = (int)blockDim.x * 4;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = (int)threadIdx.x * 4 + k * step;
+        if (i >= width) break;
+        const int c = i / h;
+        const int j = i - c * h;
+        const uint2 xv = *reinterpret_cast<const uint2*>(xrow + i);
+        const __nv_bfloat16* xh = reinterpret_cast<const __nv_bfloat16*>(&xv);
+        const float sc = sinj[c];
+        const float v0 = __bfloat162float(xh[0]) + brow[j] * sc;
+        const float v1 = __bfloat162float(xh[1]) + brow[j + 1] * sc;
+        const float v2 = __bfloat162float(xh[2]) + brow[j + 2] * sc;
+        const float v3 = __bfloat162float(xh[3]) + brow[j + 3] * sc;
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(v0, v1);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(v2, v3);
+        uint2 ov;
+        ov.x = *reinterpret_cast<unsigned*>(&h0);
+        ov.y = *reinterpret_cast<unsigned*>(&h1);
+        saved[k] = ov;
+        *reinterpret_cast<uint2*>(orow + i) = ov;
+        const float r0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(ov.x & 0xffffu)));
+        const float r1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(ov.x >> 16)));
+        const float r2 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(ov.y & 0xffffu)));
+        const float r3 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(ov.y >> 16)));
+        ss[c] += r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float v = ss[c];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) swsum[warp][c] = v;
+    }
+    __syncthreads();
+    if ((int)threadIdx.x < 4) {
+        const int c = threadIdx.x;
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += swsum[w][c];
+        sinv[c] = rsqrtf(tot / (float)h + next_eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i = (int)threadIdx.x * 4 + k * step;
+        if (i >= width) break;
+        const int c = i / h;
+        const uint2 sv = saved[k];
+        const float r0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(sv.x & 0xffffu)));
+        const float r1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(sv.x >> 16)));
+        const float r2 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(sv.y & 0xffffu)));
+        const float r3 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(sv.y >> 16)));
+        const float4 wv = *reinterpret_cast<const float4*>(next_norm_w + i);
+        const float inv = sinv[c];
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(
+            r0 * inv * (1.0f + wv.x), r1 * inv * (1.0f + wv.y));
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(
+            r2 * inv * (1.0f + wv.z), r3 * inv * (1.0f + wv.w));
+        uint2 nv;
+        nv.x = *reinterpret_cast<unsigned*>(&h0);
+        nv.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(nrow_out + i) = nv;
     }
 }

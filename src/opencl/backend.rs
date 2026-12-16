@@ -31,6 +31,58 @@ impl OclBackend {
     fn kerr(e: String) -> BackendError {
         BackendError::DeviceInit(e)
     }
+
+    /// Ядро свёртки: окно входа `[xoff, xoff+c)` при шаге строки `xstride`
+    /// и опциональный остаток ПОСЛЕ нормировки (fuse conv+add).
+    #[allow(clippy::too_many_arguments)]
+    fn conv_core(
+        &self,
+        x: &Tensor,
+        xoff: usize,
+        xstride: usize,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (t, c) = (x.shape()[0], w.shape()[0]);
+        let k = w.shape()[1];
+        let (hkv, has_dyn, dv) = match dyn_taps {
+            Some(d) => (d.numel() / (k * t), true, Some(d.as_ocl())),
+            None => (0usize, false, None),
+        };
+        let dummy = if dv.is_none() {
+            Some(self.ocl.alloc(1, 4).map_err(Self::kerr)?)
+        } else {
+            None
+        };
+        let dbuf = match (dv, &dummy) {
+            (Some(d), None) => d,
+            (None, Some(d)) => d,
+            _ => unreachable!(),
+        };
+        let y = self.zeros(vec![t, c])?;
+        let ns = self.zeros(vec![c, k.saturating_sub(1).max(1)])?;
+        super::inkling_ops::conv_dev(
+            &self.ocl,
+            x.as_ocl(),
+            w.as_ocl(),
+            dbuf,
+            state.as_ocl(),
+            y.as_ocl(),
+            ns.as_ocl(),
+            t,
+            c,
+            k,
+            hkv,
+            has_dyn,
+            xstride,
+            xoff,
+            add.map(|a| a.as_ocl()),
+        )
+        .map_err(Self::kerr)?;
+        Ok((y, ns))
+    }
 }
 
 // Отказы намеренно игнорируют аргументы: подпись фиксирована трейтом, а
@@ -592,42 +644,47 @@ impl Backend for OclBackend {
         dyn_taps: Option<&Tensor>,
         state: &Tensor,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        let (t, c) = (x.shape()[0], x.shape()[1]);
-        let k = w.shape()[1];
-        // hkv выводим как в CPU-дефолте: len(d) / (k·t); при отсутствии кранов
-        // ядро их не читает, поэтому буфер подставляем пустой
-        let (hkv, has_dyn, dv) = match dyn_taps {
-            Some(d) => (d.numel() / (k * t), true, Some(d.as_ocl())),
-            None => (0usize, false, None),
-        };
-        let dummy = if dv.is_none() {
-            Some(self.ocl.alloc(1, 4).map_err(Self::kerr)?)
-        } else {
-            None
-        };
-        let dbuf = match (dv, &dummy) {
-            (Some(d), None) => d,
-            (None, Some(d)) => d,
-            _ => unreachable!(),
-        };
-        let y = self.zeros(x.shape().to_vec())?;
-        let ns = self.zeros(vec![c, k.saturating_sub(1).max(1)])?;
-        super::inkling_ops::conv_dev(
-            &self.ocl,
-            x.as_ocl(),
-            w.as_ocl(),
-            dbuf,
-            state.as_ocl(),
-            y.as_ocl(),
-            ns.as_ocl(),
-            t,
-            c,
-            k,
-            hkv,
-            has_dyn,
-        )
-        .map_err(Self::kerr)?;
-        Ok((y, ns))
+        self.conv_core(x, 0, x.shape()[1], w, dyn_taps, state, None)
+    }
+
+    fn inkling_conv_off(
+        &self,
+        x: &Tensor,
+        xoff: usize,
+        xstride: usize,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let c = w.shape()[0];
+        let row = x.shape()[1];
+        if xstride != row || xoff + c > row {
+            return Err(BackendError::Shape(format!(
+                "inkling_conv_off: окно [{xoff}, {xoff}+{c}) при xstride={xstride}, ширина x={row}"
+            )));
+        }
+        self.conv_core(x, xoff, xstride, w, dyn_taps, state, None)
+    }
+
+    fn inkling_conv_add(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let c = w.shape()[0];
+        if let Some(a) = add {
+            if a.shape() != x.shape() || x.shape()[1] != c {
+                return Err(BackendError::Shape(format!(
+                    "inkling_conv_add: add {:?} / x {:?} не совпадают с c={c}",
+                    a.shape(),
+                    x.shape()
+                )));
+            }
+        }
+        self.conv_core(x, 0, x.shape()[1], w, dyn_taps, state, add)
     }
 
     fn inkling_control(
@@ -873,6 +930,46 @@ impl Backend for OclBackend {
         )
         .map_err(Self::kerr)?;
         Ok(y)
+    }
+
+    fn inkling_clip_qr(
+        &self,
+        x: &Tensor,
+        q_scale: &Tensor,
+        rel_scale: &Tensor,
+        h: usize,
+        d: usize,
+        nr: usize,
+        tq: f32,
+        tr: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let rows = x.shape()[0];
+        let xstride = *x.shape().last().unwrap_or(&0);
+        if xstride < h * d + h * nr {
+            return Err(BackendError::Shape(format!(
+                "inkling_clip_qr: ширина входа {xstride} < h·d + h·nr = {}",
+                h * d + h * nr
+            )));
+        }
+        let q = self.zeros(vec![rows, h * d])?;
+        let r = self.zeros(vec![rows, h * nr])?;
+        super::ops::clip_heads_pair_dev(
+            &self.ocl,
+            x.as_ocl(),
+            q_scale.as_ocl(),
+            rel_scale.as_ocl(),
+            q.as_ocl(),
+            r.as_ocl(),
+            rows,
+            h,
+            d,
+            nr,
+            tq,
+            tr,
+            xstride,
+        )
+        .map_err(Self::kerr)?;
+        Ok((q, r))
     }
 
     fn inkling_route(

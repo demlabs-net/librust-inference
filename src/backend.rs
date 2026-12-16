@@ -2193,6 +2193,62 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Свёртка по ОКНУ входа: `x` [T, xstride], берём столбцы
+    /// `[xoff, xoff + c)`, где `c = w.shape()[0]`. Нужна слитным проекциям
+    /// k‖v (без вид-тензоров со смещением). Дефолт — вырезать окно через хост
+    /// (CPU/CUDA; OpenCL считает окно прямо в ядре).
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_conv_off(
+        &self,
+        x: &Tensor,
+        xoff: usize,
+        xstride: usize,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (t, c) = (x.shape()[0], w.shape()[0]);
+        let row = x.shape()[1];
+        if xstride != row || xoff + c > row {
+            return Err(BackendError::Shape(format!(
+                "inkling_conv_off: окно [{xoff}, {xoff}+{c}) при xstride={xstride}, ширина x={row}"
+            )));
+        }
+        if xoff == 0 && c == row {
+            return self.inkling_conv(x, w, dyn_taps, state);
+        }
+        let xv = self.to_cpu_f32(x)?;
+        let mut win = vec![0.0f32; t * c];
+        for tt in 0..t {
+            for ch in 0..c {
+                win[tt * c + ch] = xv[tt * row + xoff + ch];
+            }
+        }
+        let sl = self.from_cpu_f32(&win, vec![t, c])?;
+        self.inkling_conv(&sl, w, dyn_taps, state)
+    }
+
+    /// Свёртка с опциональным остатком ПОСЛЕ нормировки: `y = conv(x) + add`.
+    /// Дефолт — conv + отдельный add; OpenCL склеивает в одно ядро.
+    fn inkling_conv_add(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        dyn_taps: Option<&Tensor>,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (y, ns) = self.inkling_conv(x, w, dyn_taps, state)?;
+        match add {
+            Some(a) => {
+                let out = self.zeros(y.shape().to_vec())?;
+                self.add(&y, a, &out)?;
+                Ok((out, ns))
+            }
+            None => Ok((y, ns)),
+        }
+    }
+
     /// Cross-pass управление (гейты цикла): z = W_down · [rms(cur); rms(msg)]
     /// (eps 1e-6, без веса), `out = cur − tanh(W_forget·z)⊙cur +
     /// tanh(W_gain·z)⊙msg`. Формы: cur/msg [T, e], down [rank, 2e],
@@ -4216,6 +4272,26 @@ pub trait Backend: Send + Sync {
         Err(BackendError::UnsupportedFormat(
             "moe_route: бэкенд не умеет роутер на устройстве".into(),
         ))
+    }
+
+    /// Парный клип q и rel из слитной проекции q‖rel одним запуском:
+    /// q — столбцы `[0, h·d)`, rel — `[h·d, h·d + h·nr)`. Дефолт — два
+    /// вызова `inkling_clip_heads_off`; OpenCL переопределяет одним ядром.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_clip_qr(
+        &self,
+        x: &Tensor,
+        q_scale: &Tensor,
+        rel_scale: &Tensor,
+        h: usize,
+        d: usize,
+        nr: usize,
+        tq: f32,
+        tr: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let q = self.inkling_clip_heads_off(x, Some(q_scale), h, d, tq, 0)?;
+        let r = self.inkling_clip_heads_off(x, Some(rel_scale), h, nr, tr, h * d)?;
+        Ok((q, r))
     }
 
     /// L2-клип по головам (QK-клип Inkling): v = x·scale (по каналу, если

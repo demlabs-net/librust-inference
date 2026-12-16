@@ -15,11 +15,16 @@ pub(crate) const SRC: &str = r#"
 // ── свёртка: y[tt,ch] = (x[tt,ch] + Σ_j w[ch,j]·at(ch,tt+j)
 //                        + Σ_lag d[tt, head·k+lag]·at(ch, tt+k−1−lag)) / √(k+k_dyn+1)
 // at(ch,p) = state[ch·k1+p] при p < k1, иначе x[(p−k1)·c+ch]
+// Вход X может быть ШИРЕ строкой (xstride) и со смещением столбца (xoff) —
+// для слитных проекций k‖v (у OpenCL нет вид-тензоров со смещением).
+// RES/has_res — опциональный остаток, прибавляемый ПОСЛЕ нормировки (fuse conv+add).
 __kernel void conv(__global const float* X, __global const float* W,
                    __global const float* D, __global const float* S,
                    __global float* Y, __global float* NS,
+                   __global const float* RES,
                    const int t, const int c, const int k, const int hkv,
-                   const float inv, const int has_dyn)
+                   const float inv, const int has_dyn,
+                   const int xstride, const int xoff, const int has_res)
 {
     const int ch = (int)get_global_id(0) % c;
     const int tt = (int)get_global_id(0) / c;
@@ -29,22 +34,24 @@ __kernel void conv(__global const float* X, __global const float* W,
     float acc = 0.0f;
     for (int j = 0; j < k; ++j) {
         const int p = tt + j;
-        const float a = (p < k1) ? S[ch * k1 + p] : X[(p - k1) * c + ch];
+        const float a = (p < k1) ? S[ch * k1 + p] : X[(p - k1) * xstride + xoff + ch];
         acc += W[ch * k + j] * a;
     }
     if (has_dyn != 0) {
         for (int lag = 0; lag < k; ++lag) {
             const int p = tt + k - 1 - lag;
-            const float a = (p < k1) ? S[ch * k1 + p] : X[(p - k1) * c + ch];
+            const float a = (p < k1) ? S[ch * k1 + p] : X[(p - k1) * xstride + xoff + ch];
             acc += D[tt * (k * hkv) + head * k + lag] * a;
         }
     }
-    Y[tt * c + ch] = (X[tt * c + ch] + acc) * inv;
+    float yv = (X[tt * xstride + xoff + ch] + acc) * inv;
+    if (has_res != 0) yv += RES[tt * c + ch];
+    Y[tt * c + ch] = yv;
     // новое состояние: последние k1 позиций — только если это «хвостовой» поток
     if (tt == t - 1) {
         for (int j = 0; j < k1; ++j) {
             const int p = tt + 1 + j;
-            NS[ch * k1 + j] = (p < k1) ? S[ch * k1 + p] : X[(p - k1) * c + ch];
+            NS[ch * k1 + j] = (p < k1) ? S[ch * k1 + p] : X[(p - k1) * xstride + xoff + ch];
         }
     }
 }
@@ -306,6 +313,7 @@ fn ceil(a: usize, b: usize) -> usize {
 // ── device→device версии (буферы VRAM, без подъёма на хост) ─────────────
 
 /// Свёртка по буферам: `y` и `ns` (новое состояние) уже аллоцированы.
+/// `xstride`/`xoff` — окно входа `X`; `res` — опциональный остаток (fuse conv+add).
 #[allow(clippy::too_many_arguments)]
 pub fn conv_dev(
     o: &Ocl,
@@ -320,27 +328,37 @@ pub fn conv_dev(
     k: usize,
     hkv: usize,
     has_dyn: bool,
+    xstride: usize,
+    xoff: usize,
+    res: Option<&super::tensor::OclTensor>,
 ) -> Result<(), String> {
     let prog = o.program(SRC)?;
     let kern = o.kernel(prog, "conv")?;
     let (ti, ci, ki, hkvi) = (t as i32, c as i32, k as i32, hkv as i32);
     let dynf = i32::from(has_dyn);
+    let (xsi, xoi) = (xstride as i32, xoff as i32);
+    let has_res = i32::from(res.is_some());
+    let rb = res.unwrap_or(y);
     let denom = (k + if has_dyn { k } else { 0 } + 1) as f32;
     let inv = 1.0 / denom.sqrt();
     let sz = std::mem::size_of::<super::ClMem>();
-    let args: [(usize, *const c_void); 12] = [
+    let args: [(usize, *const c_void); 16] = [
         (sz, &x.buf as *const _ as *const _),
         (sz, &w.buf as *const _ as *const _),
         (sz, &d.buf as *const _ as *const _),
         (sz, &s.buf as *const _ as *const _),
         (sz, &y.buf as *const _ as *const _),
         (sz, &ns.buf as *const _ as *const _),
+        (sz, &rb.buf as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ci as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ki as *const _ as *const _),
         (std::mem::size_of::<i32>(), &hkvi as *const _ as *const _),
         (std::mem::size_of::<f32>(), &inv as *const _ as *const _),
         (std::mem::size_of::<i32>(), &dynf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xsi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xoi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     o.run(kern, ceil(t * c, 256) * 256, 256)
@@ -627,22 +645,27 @@ pub fn conv(
     let nsb = o.buffer_out::<f32>((c * k1).max(1))?;
     let (ti, ci, ki, hkvi) = (t as i32, c as i32, k as i32, hkv as i32);
     let dynf = i32::from(has_dyn);
+    let zero_i: i32 = 0;
     let denom = (k + if has_dyn { k } else { 0 } + 1) as f32;
     let inv = 1.0 / denom.sqrt();
     let sz = std::mem::size_of::<super::ClMem>();
-    let args: [(usize, *const c_void); 12] = [
+    let args: [(usize, *const c_void); 16] = [
         (sz, &xb as *const _ as *const _),
         (sz, &wb as *const _ as *const _),
         (sz, &db as *const _ as *const _),
         (sz, &sb as *const _ as *const _),
         (sz, &yb as *const _ as *const _),
         (sz, &nsb as *const _ as *const _),
+        (sz, &yb as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ci as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ki as *const _ as *const _),
         (std::mem::size_of::<i32>(), &hkvi as *const _ as *const _),
         (std::mem::size_of::<f32>(), &inv as *const _ as *const _),
         (std::mem::size_of::<i32>(), &dynf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &zero_i as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &zero_i as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     o.run(kern, ceil(t * c, 256) * 256, 256)?;
@@ -1119,5 +1142,58 @@ mod tests {
         }
         eprintln!("rel_table: max|Δ|={:.3e}", max_abs(&got, &want));
         assert!(max_abs(&got, &want) < 1e-6);
+    }
+
+    #[test]
+    fn opencl_conv_window_and_residual_match() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (t, c, k, hkv) = (2usize, 8usize, 4usize, 2usize);
+        let stride = 2 * c;
+        let xw = lcg(t * stride, 0x71A1);
+        let w = lcg(c * k, 0x72B2);
+        let st = lcg(c * (k - 1), 0x73C3);
+        let res = lcg(t * c, 0x74D4);
+        let win: Vec<f32> = (0..t)
+            .flat_map(|tt| xw[tt * stride + c..tt * stride + 2 * c].to_vec())
+            .collect();
+        let (yw, nsw) = conv(&o, &win, &w, None, &st, t, c, k, hkv).expect("host conv");
+        let want_y: Vec<f32> = yw.iter().zip(&res).map(|(a, b)| a + b).collect();
+        let xb = o.upload_f32(&xw).expect("x");
+        let wb = o.upload_f32(&w).expect("w");
+        let sb = o.upload_f32(&st).expect("state");
+        let rb = o.upload_f32(&res).expect("res");
+        let db = o.alloc(1, 4).expect("d");
+        let yb = o.alloc(t * c, 4).expect("y");
+        let nsb = o.alloc(c * (k - 1), 4).expect("ns");
+        conv_dev(
+            &o,
+            &xb,
+            &wb,
+            &db,
+            &sb,
+            &yb,
+            &nsb,
+            t,
+            c,
+            k,
+            hkv,
+            false,
+            stride,
+            c,
+            Some(&rb),
+        )
+        .expect("conv window+res");
+        let got_y = o.download_f32(&yb).expect("read y");
+        let got_ns = o.download_f32(&nsb).expect("read ns");
+        let my = max_abs(&got_y, &want_y);
+        let mn = max_abs(&got_ns, &nsw);
+        eprintln!("conv window+res: max|Δ| y={my:.3e} ns={mn:.3e}");
+        assert!(my < 1e-6 && mn < 1e-6, "conv window+res: y={my} ns={mn}");
     }
 }

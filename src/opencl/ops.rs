@@ -142,6 +142,47 @@ void clip_heads(__global const float* X, __global const float* S, __global float
     }
 }
 
+// Парный QK-клип q и rel из слитной проекции q‖rel одним запуском:
+// группы 0..h-1 — q (dim d, scale SQ, порог tq, столбцы [0, h·d));
+// группы h..2h-1 — rel (dim nr, scale SR, порог tr, столбцы [offr, offr+h·nr)).
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void clip_heads_pair(__global const float* X, __global const float* SQ,
+                     __global const float* SR, __global float* YQ, __global float* YR,
+                     const int h, const int d, const int nr,
+                     const float tq, const float tr, const int xstride, const int offr)
+{
+    __local float red[NT];
+    const int r = (int)get_group_id(0);
+    const int g = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int is_r = (g >= h) ? 1 : 0;
+    const int hh = is_r ? (g - h) : g;
+    const int dim = is_r ? nr : d;
+    const float thr = is_r ? tr : tq;
+    __global const float* S = is_r ? SR : SQ;
+    __global float* Y = is_r ? YR : YQ;
+    const int xoff = is_r ? offr : 0;
+    const int ystride = is_r ? h * nr : h * d;
+    const size_t ibase = (size_t)r * (size_t)xstride + (size_t)xoff + (size_t)hh * (size_t)dim;
+    const size_t obase = (size_t)r * (size_t)ystride + (size_t)hh * (size_t)dim;
+    float s = 0.0f;
+    for (int i = lid; i < dim; i += NT) {
+        const float v = X[ibase + i] * S[hh * dim + i];
+        s += v * v;
+    }
+    red[lid] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NT / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float nrm = sqrt(red[0]);
+    const float f = thr / fmax(nrm, thr);
+    for (int i = lid; i < dim; i += NT) {
+        Y[obase + i] = X[ibase + i] * S[hh * dim + i] * f;
+    }
+}
+
 // embedding: y[r,:] = table[idx[r],:]
 __kernel void gather_rows(__global const int* IDX, __global const float* T,
                           __global float* Y, const int rows, const int cols)
@@ -494,6 +535,47 @@ pub fn clip_heads_dev(
     o.run2d(kern, rows * 64, heads, &[64, 1])
 }
 
+/// Парный клип q и rel из слитной проекции q‖rel ОДНИМ запуском.
+/// `qscale`/`rscale` — per-channel множители [h·d]/[h·nr] (в боевом пути всегда есть).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_heads_pair_dev(
+    o: &Ocl,
+    x: &OclTensor,
+    qscale: &OclTensor,
+    rscale: &OclTensor,
+    yq: &OclTensor,
+    yr: &OclTensor,
+    rows: usize,
+    h: usize,
+    d: usize,
+    nr: usize,
+    tq: f32,
+    tr: f32,
+    xstride: usize,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "clip_heads_pair")?;
+    let (hi, di, nri) = (h as i32, d as i32, nr as i32);
+    let (xs, offr) = (xstride as i32, (h * d) as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 12] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &qscale.buf as *const _ as *const _),
+        (sz, &rscale.buf as *const _ as *const _),
+        (sz, &yq.buf as *const _ as *const _),
+        (sz, &yr.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &di as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nri as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &tq as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &tr as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xs as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &offr as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run2d(kern, rows * 64, 2 * h, &[64, 1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +737,47 @@ mod tests {
             .fold(0f32, f32::max);
         eprintln!("clip_heads offset: max|Δ|={max:.3e}");
         assert_eq!(max, 0.0, "окно клипа расходится с отдельным срезом: {max}");
+    }
+
+    #[test]
+    fn opencl_clip_qr_matches_separate() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (rows, h, d, nr) = (3usize, 4usize, 8usize, 4usize);
+        let stride = h * d + h * nr;
+        let xw = lcg(rows * stride, 0x0A11);
+        let sq = lcg(h * d, 0x0B22);
+        let sr = lcg(h * nr, 0x0C33);
+        let (tq, tr) = (22.63f32, 8.0f32);
+        let want_q = clip_heads(&o, &xw, rows, h, d, Some(&sq), tq, stride, 0).expect("host q");
+        let want_r =
+            clip_heads(&o, &xw, rows, h, nr, Some(&sr), tr, stride, h * d).expect("host r");
+        let xb = o.upload_f32(&xw).expect("x");
+        let sqb = o.upload_f32(&sq).expect("sq");
+        let srb = o.upload_f32(&sr).expect("sr");
+        let qb = o.alloc(rows * h * d, 4).expect("q");
+        let rb = o.alloc(rows * h * nr, 4).expect("r");
+        clip_heads_pair_dev(
+            &o, &xb, &sqb, &srb, &qb, &rb, rows, h, d, nr, tq, tr, stride,
+        )
+        .expect("clip pair");
+        let got_q = o.download_f32(&qb).expect("q out");
+        let got_r = o.download_f32(&rb).expect("r out");
+        let mdiff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+        };
+        let mq = mdiff(&got_q, &want_q);
+        let mr = mdiff(&got_r, &want_r);
+        eprintln!("clip_qr: max|Δ| q={mq:.3e} r={mr:.3e}");
+        assert!(mq < 1e-6 && mr < 1e-6, "clip_qr: q={mq} r={mr}");
     }
 
     #[test]

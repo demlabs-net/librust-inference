@@ -31,6 +31,11 @@ use crate::error::BackendError;
 /// The CPU variant uses `Arc<RwLock<Vec<f32>>>` — interior mutability, since
 /// the [`Backend`] contract passes every tensor as `&Tensor` (outputs are
 /// mutated in place; the Metal engine does the same through its buffers).
+mod gdn_host;
+mod inkling_host;
+mod rope_host;
+mod util;
+
 #[derive(Debug, Clone)]
 pub(crate) enum TensorInner {
     #[cfg(feature = "metal")]
@@ -980,142 +985,9 @@ impl Tensor {
 // the backend; implementations are responsible for allocation and
 // synchronization semantics. Errors cross the boundary as [`BackendError`].
 
-/// erf(x) — аппроксимация Abramowitz & Stegun 7.1.26 (max |ε| ≈ 1.5e-7),
-/// та же формула, что в Metal-кернеле gelu_erf (CPU=Metal согласованы).
-pub fn erf_approx(x: f32) -> f32 {
-    const P: f32 = 0.3275911;
-    const A1: f32 = 0.254_829_6;
-    const A2: f32 = -0.284_496_72;
-    const A3: f32 = 1.421_413_8;
-    const A4: f32 = -1.453_152_1;
-    const A5: f32 = 1.061_405_4;
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + P * ax);
-    let poly = A1 * t + A2 * t * t + A3 * t * t * t + A4 * t * t * t * t + A5 * t * t * t * t * t;
-    sign * (1.0 - poly * (-ax * ax).exp())
-}
-
-/// Create the platform-default backend (env `BACKEND` can override:
-/// `cpu`/`cuda`/`metal` — the feature must be compiled in; the GPU-only rule
-/// keeps CPU behind an explicit opt-in).
-pub fn default_backend() -> Result<std::sync::Arc<dyn Backend>, BackendError> {
-    // Переменная используется только при включённых фичах GPU-бэкендов;
-    // без фич сборка обязана упасть в BackendUnavailable (GPU-only правило).
-    #[cfg_attr(
-        not(any(feature = "metal", feature = "cuda", feature = "cpu")),
-        allow(unused_variables)
-    )]
-    let requested = std::env::var("BACKEND").ok();
-    #[cfg(feature = "metal")]
-    if requested.as_deref().map(|r| r == "metal").unwrap_or(true) {
-        return Ok(std::sync::Arc::new(crate::metal::MetalBackend::new()?));
-    }
-    #[cfg(feature = "cuda")]
-    if requested.as_deref().map(|r| r == "cuda").unwrap_or(true) {
-        return Ok(std::sync::Arc::new(crate::cuda::CudaBackend::new(0)?));
-    }
-    #[cfg(feature = "cpu")]
-    // K30 promised that `cpu` in the default feature set would run the CPU
-    // reference integration tests, but this branch required an explicit
-    // `BACKEND=cpu`: a bare `cargo test` fell through to BackendUnavailable and
-    // the tests that skip on `None` silently did not run (which is how the
-    // CPU re-rotation defect survived). GPU backends are still checked first,
-    // so a build that also enables metal/cuda keeps its priority.
-    if requested.as_deref().map(|r| r == "cpu").unwrap_or(true) {
-        return Ok(std::sync::Arc::new(crate::cpu::CpuBackend));
-    }
-    #[allow(unreachable_code)]
-    Err(BackendError::BackendUnavailable(
-        "no backend feature enabled; set BACKEND=cpu|cuda|metal and enable the feature",
-    ))
-}
-
-/// Методы `from_*` принимают `&self` намеренно: контракт диспатчится через
-/// `&dyn Backend`, а реализации аллоцируют в своём рантайме (входной массив
-/// не конвертируется в Self). Отключаем педантичный wrong_self_convention.
-#[allow(clippy::wrong_self_convention)]
-/// Re-upload host f32 data into the SAME storage dtype as `src` (the
-/// kv_shifted/kv_rerotated defaults must preserve the KV storage format).
-/// Generic over `B: ?Sized` so the trait defaults can pass `&Self`.
-fn reupload_in_dtype<B: Backend + ?Sized>(
-    backend: &B,
-    src: &Tensor,
-    data: &[f32],
-) -> Result<Tensor, BackendError> {
-    use crate::dtype::Dtype;
-    match src.dtype {
-        Dtype::F32 => backend.from_cpu_f32(data, src.shape().to_vec()),
-        Dtype::F16 => {
-            let h: Vec<half::f16> = data.iter().map(|&v| half::f16::from_f32(v)).collect();
-            backend.from_cpu_f16(&h, src.shape().to_vec())
-        }
-        // q8_0 KV: re-quantize per 32-element block (the format make_kv_tensor
-        // creates: i8 data + one f32 scale per 32-block).
-        Dtype::I8 => {
-            let d = src.shape()[2];
-            if !d.is_multiple_of(32) {
-                return Err(BackendError::Shape(format!(
-                    "reupload_same_dtype: q8_0 requires d % 32 == 0, got d={d}"
-                )));
-            }
-            let blocks = d / 32;
-            let rows = src.shape()[0] * src.shape()[1];
-            let mut i8 = vec![0i8; data.len()];
-            let mut sc = vec![1.0f32; rows * blocks];
-            for r in 0..rows {
-                for blk in 0..blocks {
-                    let base = r * d + blk * 32;
-                    let mut mx = 0.0f32;
-                    for j in 0..32 {
-                        mx = mx.max(data[base + j].abs());
-                    }
-                    let s = (mx / 127.0).max(1e-8);
-                    sc[r * blocks + blk] = s;
-                    for j in 0..32 {
-                        i8[base + j] = (data[base + j] / s).round() as i8;
-                    }
-                }
-            }
-            backend.from_cpu_i8(&i8, &sc, src.shape().to_vec())
-        }
-        _ => Err(BackendError::Shape(format!(
-            "reupload_same_dtype: unsupported storage dtype {:?}",
-            src.dtype
-        ))),
-    }
-}
-
-/// Download KV storage to the host as f32 — the read side of
-/// [`reupload_in_dtype`], dtype-dispatched the same way.
-///
-/// f16 goes through [`Backend::to_cpu_f16`]: `to_cpu_f32` REFUSES f16 storage
-/// by design, so the KV-roll defaults used to error out ("to_cpu_f32 on a
-/// quantized (f16/bf16) tensor") on every f16 KV — and Qwen3/Draft models
-/// build their caches as f16 — on any backend without a native
-/// `kv_shifted`/`kv_rerotated` (Metal). Backends whose f16 uploads are
-/// f32-backed (the `from_cpu_f16` default) report `F32` tensors and take the
-/// exact f32 branch.
-pub(crate) fn download_in_dtype<B: Backend + ?Sized>(
-    backend: &B,
-    src: &Tensor,
-) -> Result<Vec<f32>, BackendError> {
-    use crate::dtype::Dtype;
-    match src.dtype {
-        Dtype::F32 => backend.to_cpu_f32(src),
-        Dtype::F16 => Ok(backend
-            .to_cpu_f16(src)?
-            .into_iter()
-            .map(f32::from)
-            .collect()),
-        // q8_0 KV (Dtype::I8) has no reader here: its per-32-block scales are
-        // not part of the tensor. No cache is constructed with Q8_0 (see
-        // make_kv_tensor) — a loud error the day one is, never wrong data.
-        other => Err(BackendError::UnsupportedFormat(format!(
-            "download_in_dtype: unsupported KV storage {other:?}"
-        ))),
-    }
-}
+pub use util::{default_backend, erf_approx};
+pub(crate) use util::download_in_dtype;
+use util::reupload_in_dtype;
 
 /// Парность компонент в RoPE (см. [`Backend::rope_partial`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1507,30 +1379,7 @@ pub trait Backend: Send + Sync {
         theta: f32,
         yarn: Option<&crate::rope::RopeYarn>,
     ) -> Result<Tensor, BackendError> {
-        let (tq, d) = (x.shape()[1], x.shape()[2]);
-        let xd = self.to_cpu_f32(x)?;
-        let mut yd = vec![0.0f32; xd.len()];
-        let half = hd / 2;
-        for tt in 0..tq {
-            let p = (pos + tt) as f32;
-            for h in 0..d / hd {
-                for i in 0..half {
-                    let (c, s) = match yarn {
-                        Some(y) if !y.is_identity() => y.cos_sin(p, i),
-                        _ => {
-                            let inv = 1.0 / theta.powf(2.0 * i as f32 / hd as f32);
-                            ((p * inv).cos(), (p * inv).sin())
-                        }
-                    };
-                    // NEOX/halves (HF rotate-half): пары (i, i + hd/2)
-                    let idx = tt * d + h * hd + i;
-                    let (x0, x1) = (xd[idx], xd[idx + hd / 2]);
-                    yd[idx] = x0 * c - x1 * s;
-                    yd[idx + hd / 2] = x1 * c + x0 * s;
-                }
-            }
-        }
-        self.from_cpu_f32(&yd, x.shape().to_vec())
+        crate::backend::rope_host::rope_standard(self, x, pos, hd, theta, yarn)
     }
     /// Частичный RoPE с выбором парности: вращаются первые `n_rot` компонент
     /// каждой головы (частоты theta^(-2k/n_rot), k — индекс пары), хвост
@@ -1552,41 +1401,7 @@ pub trait Backend: Send + Sync {
         theta: f32,
         pairing: RopePairing,
     ) -> Result<Tensor, BackendError> {
-        if pairing == RopePairing::Halves && (n_rot == 0 || n_rot == hd) {
-            return self.rope_standard(x, pos, hd, theta, None);
-        }
-        if n_rot > hd || !n_rot.is_multiple_of(2) {
-            return Err(BackendError::Shape(format!(
-                "rope_partial: n_rot={n_rot} не согласован с hd={hd}"
-            )));
-        }
-        let (tq, d) = (x.shape()[1], x.shape()[2]);
-        if d % hd != 0 {
-            return Err(BackendError::Shape(format!(
-                "rope_partial: hd={hd} не делит d={d}"
-            )));
-        }
-        let xd = self.to_cpu_f32(x)?;
-        let mut yd = xd.clone();
-        let half = n_rot / 2;
-        for tt in 0..tq {
-            let p = (pos + tt) as f32;
-            for h in 0..d / hd {
-                let base = tt * d + h * hd;
-                for k in 0..half {
-                    let inv = 1.0 / theta.powf(2.0 * k as f32 / n_rot as f32);
-                    let (c, s) = ((p * inv).cos(), (p * inv).sin());
-                    let (i0, i1) = match pairing {
-                        RopePairing::Halves => (k, k + half),
-                        RopePairing::Adjacent => (2 * k, 2 * k + 1),
-                    };
-                    let (x0, x1) = (xd[base + i0], xd[base + i1]);
-                    yd[base + i0] = x0 * c - x1 * s;
-                    yd[base + i1] = x0 * s + x1 * c;
-                }
-            }
-        }
-        self.from_cpu_f32(&yd, x.shape().to_vec())
+        crate::backend::rope_host::rope_partial(self, x, pos, hd, n_rot, theta, pairing)
     }
 
     /// M-RoPE text (Qwen3-VL IMROPE, ТОЛЬКО текст): пары HALVES (i, i+hd/2),
@@ -1731,36 +1546,7 @@ pub trait Backend: Send + Sync {
         w: &Tensor,
         state: &Tensor,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        let (c, k) = (w.shape()[0], w.shape()[1]);
-        let t = x.numel() / c;
-        let (xv, wv, sv) = (
-            self.to_cpu_f32(x)?,
-            self.to_cpu_f32(w)?,
-            self.to_cpu_f32(state)?,
-        );
-        let at = |ch: usize, p: usize| -> f32 {
-            if p < k - 1 {
-                sv[ch * (k - 1) + p]
-            } else {
-                xv[(p - (k - 1)) * c + ch]
-            }
-        };
-        let mut y = vec![0.0f32; t * c];
-        for tt in 0..t {
-            for ch in 0..c {
-                y[tt * c + ch] = (0..k).map(|j| wv[ch * k + j] * at(ch, tt + j)).sum();
-            }
-        }
-        let mut ns = vec![0.0f32; c * (k - 1)];
-        for ch in 0..c {
-            for j in 0..k - 1 {
-                ns[ch * (k - 1) + j] = at(ch, t + j);
-            }
-        }
-        Ok((
-            self.from_cpu_f32(&y, x.shape().to_vec())?,
-            self.from_cpu_f32(&ns, vec![c, k - 1])?,
-        ))
+        crate::backend::gdn_host::conv(self, x, w, state)
     }
 
     /// L2-нормировка голов (build_gdn_l2_norm): y = x / sqrt(Σx² + eps) по
@@ -1794,43 +1580,7 @@ pub trait Backend: Send + Sync {
         qk: usize,
         eps: f32,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        let (xv, wv, sv) = (
-            self.to_cpu_f32(x)?,
-            self.to_cpu_f32(w)?,
-            self.to_cpu_f32(state)?,
-        );
-        let mut y = vec![0.0f32; c];
-        let mut ns = vec![0.0f32; c * (k - 1)];
-        for ch in 0..c {
-            let mut acc = 0.0f32;
-            for j in 0..k {
-                let v = if j < k - 1 {
-                    sv[ch * (k - 1) + j]
-                } else {
-                    xv[ch]
-                };
-                acc += wv[ch * k + j] * v;
-            }
-            y[ch] = acc / (1.0 + (-acc).exp());
-            for j in 0..k - 1 {
-                ns[ch * (k - 1) + j] = if j + 1 < k - 1 {
-                    sv[ch * (k - 1) + j + 1]
-                } else {
-                    xv[ch]
-                };
-            }
-        }
-        for hbase in (0..2 * qk).step_by(hd) {
-            let row = &y[hbase..hbase + hd];
-            let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
-            for i in 0..hd {
-                y[hbase + i] *= inv;
-            }
-        }
-        Ok((
-            self.from_cpu_f32(&y, vec![c])?,
-            self.from_cpu_f32(&ns, vec![c, k - 1])?,
-        ))
+        crate::backend::gdn_host::conv_silu_split_norm(self, x, w, state, c, k, hd, qk, eps)
     }
 
     /// Гейты GDN: BA [T, 2Hv] — склеенный выход одной GEMM (alpha = BA[t·2H+h],
@@ -1917,9 +1667,7 @@ pub trait Backend: Send + Sync {
         _beta: &Tensor,
         _state: &Tensor,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        Err(BackendError::UnsupportedFormat(
-            "gdn_delta_rule_rpt: бэкенд не умеет".into(),
-        ))
+        crate::backend::gdn_host::delta_rule_rpt(self, _q, _k, _v, _g, _beta, _state)
     }
 
     /// Рекуррентный gated delta rule (ggml_gated_delta_net). q/k [T, Hk, S],
@@ -1936,47 +1684,7 @@ pub trait Backend: Send + Sync {
         state: &Tensor,
         hk: usize,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        let (hv, s) = (state.shape()[0], state.shape()[1]);
-        let t = v.numel() / (hv * s);
-        let (qv, kv, vv) = (
-            self.to_cpu_f32(q)?,
-            self.to_cpu_f32(k)?,
-            self.to_cpu_f32(v)?,
-        );
-        let (gv, bv) = (self.to_cpu_f32(g)?, self.to_cpu_f32(b)?);
-        let mut st = self.to_cpu_f32(state)?;
-        let mut out = vec![0.0f32; t * hv * s];
-        let scale = 1.0 / (s as f32).sqrt();
-        let mut delta = vec![0.0f32; s];
-        for h in 0..hv {
-            let hq = h % hk;
-            let m = &mut st[h * s * s..(h + 1) * s * s];
-            for tt in 0..t {
-                let qd = &qv[(tt * hk + hq) * s..(tt * hk + hq + 1) * s];
-                let kd = &kv[(tt * hk + hq) * s..(tt * hk + hq + 1) * s];
-                let vd = &vv[(tt * hv + h) * s..(tt * hv + h + 1) * s];
-                let eg = gv[tt * hv + h].exp();
-                let beta = bv[tt * hv + h];
-                m.iter_mut().for_each(|x| *x *= eg);
-                for j in 0..s {
-                    let dot: f32 = (0..s).map(|i| m[j * s + i] * kd[i]).sum();
-                    delta[j] = (vd[j] - dot) * beta;
-                }
-                for j in 0..s {
-                    for i in 0..s {
-                        m[j * s + i] += kd[i] * delta[j];
-                    }
-                }
-                for j in 0..s {
-                    let dot: f32 = (0..s).map(|i| m[j * s + i] * qd[i]).sum();
-                    out[(tt * hv + h) * s + j] = dot * scale;
-                }
-            }
-        }
-        Ok((
-            self.from_cpu_f32(&out, vec![t, hv, s])?,
-            self.from_cpu_f32(&st, state.shape().to_vec())?,
-        ))
+        crate::backend::gdn_host::delta_rule(self, q, k, v, g, b, state, hk)
     }
 
     /// Bulk-хвост GDN на B слотов (`t=1`, декод): conv+silu со стейтами
@@ -2097,28 +1805,7 @@ pub trait Backend: Send + Sync {
         nr: usize,
         x_ext: usize,
     ) -> Result<Tensor, BackendError> {
-        let (t, hnr) = (r.shape()[0], r.shape()[1]);
-        let h = hnr / nr;
-        let (rv, bv, sv) = (
-            self.to_cpu_f32(r)?,
-            self.to_cpu_f32(bias)?,
-            self.to_cpu_f32(sink)?,
-        );
-        let mut table = vec![0.0f32; (x_ext + 1) * h * t];
-        for x in 0..=x_ext {
-            for hh in 0..h {
-                for j in 0..t {
-                    let mut acc = 0.0f32;
-                    if x < x_ext {
-                        for rr in 0..nr {
-                            acc += bv[x * nr + rr] * rv[j * hnr + hh * nr + rr];
-                        }
-                    }
-                    table[(x * h + hh) * t + j] = acc - sv[j * h + hh];
-                }
-            }
-        }
-        self.from_cpu_f32(&table, vec![x_ext + 1, h, t])
+        crate::backend::inkling_host::rel_table(self, r, bias, sink, nr, x_ext)
     }
 
     /// Depthwise причинная свёртка с состоянием и опциональными
@@ -2135,62 +1822,7 @@ pub trait Backend: Send + Sync {
         dyn_taps: Option<&Tensor>,
         state: &Tensor,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        let (t, c) = (x.shape()[0], x.shape()[1]);
-        let k = w.shape()[1];
-        let k1 = k - 1;
-        let (xv, wv, sv) = (
-            self.to_cpu_f32(x)?,
-            self.to_cpu_f32(w)?,
-            self.to_cpu_f32(state)?,
-        );
-        let dv = match dyn_taps {
-            Some(d) => Some(self.to_cpu_f32(d)?),
-            None => None,
-        };
-        let hkv = dv.as_ref().map(|d| d.len() / (k * t)).unwrap_or(0);
-        let at = |ch: usize, p: usize| -> f32 {
-            if p < k1 {
-                sv[ch * k1 + p]
-            } else {
-                xv[(p - k1) * c + ch]
-            }
-        };
-        let mut y = vec![0.0f32; t * c];
-        for tt in 0..t {
-            for ch in 0..c {
-                let mut acc = 0.0f32;
-                for j in 0..k {
-                    acc += wv[ch * k + j] * at(ch, tt + j);
-                }
-                if let Some(d) = &dv {
-                    // d — time-major [t, k·hkv]; строка = lag + k·head
-                    // (llama.cpp: reshape_3d(dynamic, k, hkv) → lag быстрее)
-                    let head = ch / (c / hkv);
-                    for lag in 0..k {
-                        acc += d[tt * (k * hkv) + head * k + lag] * at(ch, tt + k - 1 - lag);
-                    }
-                }
-                y[tt * c + ch] = acc;
-            }
-        }
-        let denom = (k + if dv.is_some() { k } else { 0 } + 1) as f32;
-        let inv = 1.0 / denom.sqrt();
-        for tt in 0..t {
-            for ch in 0..c {
-                y[tt * c + ch] = (xv[tt * c + ch] + y[tt * c + ch]) * inv;
-            }
-        }
-        let mut ns = vec![0.0f32; c * k1];
-        for ch in 0..c {
-            for j in 0..k1 {
-                ns[ch * k1 + j] = at(ch, t + j);
-            }
-        }
-        let shape = x.shape().to_vec();
-        Ok((
-            self.from_cpu_f32(&y, shape)?,
-            self.from_cpu_f32(&ns, vec![c, k1])?,
-        ))
+        crate::backend::inkling_host::conv(self, x, w, dyn_taps, state)
     }
 
     /// Свёртка по ОКНУ входа: `x` [T, xstride], берём столбцы
@@ -2263,51 +1895,7 @@ pub trait Backend: Send + Sync {
         gain: &Tensor,
         forget: &Tensor,
     ) -> Result<Tensor, BackendError> {
-        const EPS: f32 = 1e-6;
-        let (t, e) = (cur.shape()[0], cur.shape()[1]);
-        let rank = gain.shape()[1];
-        let (cv, mv, dv, gv, fv) = (
-            self.to_cpu_f32(cur)?,
-            self.to_cpu_f32(msg)?,
-            self.to_cpu_f32(down)?,
-            self.to_cpu_f32(gain)?,
-            self.to_cpu_f32(forget)?,
-        );
-        let mut y = vec![0.0f32; t * e];
-        for j in 0..t {
-            let mut ss = 0.0f32;
-            for i in 0..e {
-                ss += cv[j * e + i] * cv[j * e + i];
-            }
-            let inv = 1.0 / (ss / e as f32 + EPS).sqrt();
-            let mut ss2 = 0.0f32;
-            for i in 0..e {
-                ss2 += mv[j * e + i] * mv[j * e + i];
-            }
-            let inv2 = 1.0 / (ss2 / e as f32 + EPS).sqrt();
-            let mut z = vec![0.0f32; rank];
-            for r in 0..rank {
-                let wr = &dv[r * 2 * e..(r + 1) * 2 * e];
-                for (i, gc) in (0..e)
-                    .map(|i| (i, cv[j * e + i] * inv))
-                    .chain((0..e).map(|i| (e + i, mv[j * e + i] * inv2)))
-                {
-                    z[r] += wr[i] * gc;
-                }
-            }
-            for i in 0..e {
-                let mut gz = 0.0f32;
-                let mut fz = 0.0f32;
-                for r in 0..rank {
-                    gz += gv[i * rank + r] * z[r];
-                    fz += fv[i * rank + r] * z[r];
-                }
-                let (g_v, f_v) = (gz.tanh(), fz.tanh());
-                let c = cv[j * e + i];
-                y[j * e + i] = c - f_v * c + g_v * mv[j * e + i];
-            }
-        }
-        self.from_cpu_f32(&y, cur.shape().to_vec())
+        crate::backend::inkling_host::control(self, cur, msg, down, gain, forget)
     }
 
     /// Depth-mix стека блоков: состояния = rms_norm(b) по каждому блоку
@@ -2324,74 +1912,7 @@ pub trait Backend: Send + Sync {
         query: &Tensor,
         pick: Option<usize>,
     ) -> Result<Tensor, BackendError> {
-        const EPS: f32 = 1e-6;
-        // раскладка — [n, T, E]: сначала токены, затем эмбеддинг
-        let ns = states.shape()[0];
-        let (t, e) = (states.shape()[1], states.shape()[2]);
-        let nq = query.shape()[0];
-        let (sv, qv) = (self.to_cpu_f32(states)?, self.to_cpu_f32(query)?);
-        // Нормировка по E на каждый токен (оси [si][j]) — как rms_nw по оси 0.
-        let mut sn = vec![0.0f32; ns * t * e];
-        for si in 0..ns {
-            for j in 0..t {
-                let base = si * e * t + j * e;
-                let mut ss = 0.0f32;
-                for i in 0..e {
-                    ss += sv[base + i] * sv[base + i];
-                }
-                let inv = 1.0 / (ss / e as f32 + EPS).sqrt();
-                for i in 0..e {
-                    sn[(si * t + j) * e + i] = sv[base + i] * inv;
-                }
-            }
-        }
-        let scale = 1.0 / (e as f32).sqrt();
-        let mut out = vec![0.0f32; nq * t * e];
-        for j in 0..t {
-            for qq in 0..nq {
-                // логиты <s, q>/sqrt(E) по состояниям
-                let mut logits = vec![0.0f32; ns];
-                let mut m = f32::NEG_INFINITY;
-                for si in 0..ns {
-                    let mut dot = 0.0f32;
-                    let sb = (si * t + j) * e;
-                    let qb = qq * e; // запрос общий на токены: [nq, E]
-                    for i in 0..e {
-                        dot += sn[sb + i] * qv[qb + i];
-                    }
-                    logits[si] = dot * scale;
-                    m = m.max(logits[si]);
-                }
-                let mut sum = 0.0f32;
-                let mut a = vec![0.0f32; ns];
-                for si in 0..ns {
-                    a[si] = (logits[si] - m).exp();
-                    sum += a[si];
-                }
-                let zinv = 1.0 / sum;
-                for si in 0..ns {
-                    let w = a[si] * zinv;
-                    let sb = (si * t + j) * e;
-                    let ob = (qq * t + j) * e; // выход — [nq, T, E]
-                    for i in 0..e {
-                        out[ob + i] += w * sn[sb + i];
-                    }
-                }
-            }
-        }
-        // раскладка входа и выхода — [n, T, E] (time-major на запрос/состояние)
-        match pick {
-            Some(p) => {
-                if p >= nq {
-                    return Err(BackendError::Shape(format!(
-                        "inkling_mix: pick={p} при nq={nq}"
-                    )));
-                }
-                let base = p * t * e;
-                self.from_cpu_f32(&out[base..base + t * e], vec![t, e])
-            }
-            None => self.from_cpu_f32(&out, vec![nq, t, e]),
-        }
+        crate::backend::inkling_host::mix(self, states, query, pick)
     }
 
     /// Собрать стек block-start'ов и текущее состояние в буфер `[ns, t, e]`
@@ -2464,68 +1985,7 @@ pub trait Backend: Send + Sync {
         window: Option<usize>,
         s_keys: usize,
     ) -> Result<Tensor, BackendError> {
-        let g = hkv * d;
-        let (qv, kv, vv, tv) = (
-            self.to_cpu_f32(q)?,
-            self.to_cpu_f32(k)?,
-            self.to_cpu_f32(v)?,
-            self.to_cpu_f32(table)?,
-        );
-        let s = s_keys;
-        let scale = 1.0 / (d as f32).sqrt();
-        let mut o = vec![0.0f32; t * h * d];
-        for hh in 0..h {
-            let kvh = hh * hkv / h; // GQA-отображение
-            for j in 0..t {
-                let pos_q = pos0 + j;
-                let mut m_logit = f32::NEG_INFINITY;
-                let mut scores = vec![0.0f32; s];
-                for kv_pos in 0..s {
-                    let dist = pos_q as i64 - kv_pos as i64;
-                    let visible =
-                        dist >= 0 && !window.map(|w| (dist as usize) >= w).unwrap_or(false);
-                    let sc = if visible {
-                        let base = kv_pos * g + kvh * d;
-                        let mut dot = 0.0f32;
-                        for i in 0..d {
-                            dot += qv[j * h * d + hh * d + i] * kv[base + i];
-                        }
-                        let idx = (dist as usize).min(x_ext);
-                        // llama.cpp кладёт таблицу в kq_mask (dense_bias_mask),
-                        // а soft_max_ext масштабирует только x: bias и sink
-                        // НЕ масштабируются на 1/sqrt(d).
-                        dot * scale + tv[(idx * h + hh) * t + j]
-                    } else {
-                        f32::NEG_INFINITY
-                    };
-                    scores[kv_pos] = sc;
-                    m_logit = m_logit.max(sc);
-                }
-                m_logit = m_logit.max(0.0); // sink-логит 0
-                let mut sum = 0.0f32;
-                let mut ps = vec![0.0f32; s];
-                for kv_pos in 0..s {
-                    let p = if scores[kv_pos] == f32::NEG_INFINITY {
-                        0.0
-                    } else {
-                        (scores[kv_pos] - m_logit).exp()
-                    };
-                    ps[kv_pos] = p;
-                    sum += p;
-                }
-                let z_inv = 1.0 / (sum + (-m_logit).exp());
-                for kv_pos in 0..s {
-                    let p = ps[kv_pos] * z_inv;
-                    if p > 0.0 {
-                        let base = kv_pos * g + kvh * d;
-                        for i in 0..d {
-                            o[j * h * d + hh * d + i] += p * vv[base + i];
-                        }
-                    }
-                }
-            }
-        }
-        self.from_cpu_f32(&o, vec![t, h * d])
+        crate::backend::inkling_host::attn(self, q, k, v, table, h, hkv, d, x_ext, pos0, t, window, s_keys)
     }
 
     fn rope_imrope_text(

@@ -103,8 +103,7 @@ pub mod plugin;
 /// Встроенные плагины движков (по каталогу на архитектуру).
 pub mod plugins;
 pub mod quant;
-pub mod qwen3;
-pub mod qwen35;
+pub use plugins::qwen::{qwen3, qwen35};
 pub mod qwen4;
 pub mod qwen4_attn;
 pub mod qwen4_device;

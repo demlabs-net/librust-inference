@@ -1636,7 +1636,7 @@ mod tests {
         for (bi, blk) in canon.chunks_exact_mut(rb).enumerate() {
             blk[0] = 0x00;
             blk[1] = 0x24;
-            let mut s = 0x9E37_79B9u64 ^ ((bi as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+            let mut s = 0x9E37_79B9u64 ^ (bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             for byte in blk[2..].iter_mut() {
                 s ^= s << 13;
                 s ^= s >> 7;

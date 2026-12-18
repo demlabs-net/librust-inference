@@ -154,6 +154,8 @@ fn device_model_matches_reference() {
                 Some(DevGdn {
                     qkv: up(&f32s(g, "in_proj_qkv"), vec![conv_dim, h]),
                     z: up(&f32s(g, "in_proj_z"), vec![vh * vd, h]),
+                    qkv_f16: None,
+                    z_f16: None,
                     bproj: up(&f32s(g, "in_proj_b"), vec![vh, h]),
                     aproj: up(&f32s(g, "in_proj_a"), vec![vh, h]),
                     ab: None,
@@ -417,6 +419,8 @@ fn device_blocks_vs_host() {
     let devg = DevGdn {
         qkv: up(&f32s(gj, "in_proj_qkv"), vec![conv_dim, h]),
         z: up(&f32s(gj, "in_proj_z"), vec![vh * vd, h]),
+        qkv_f16: None,
+        z_f16: None,
         bproj: up(&f32s(gj, "in_proj_b"), vec![vh, h]),
         aproj: up(&f32s(gj, "in_proj_a"), vec![vh, h]),
         ab: None,

@@ -31,7 +31,7 @@
             panic!("cache не f16");
         };
         let took = be
-            .attn_prefill_blas(&qt, k16, v16, None, &out, tq, tkv, 1, 1, hd)
+            .attn_prefill_blas(&qt, k16, v16, None, &out, tq, tkv, 1, 1, hd, None)
             .unwrap();
         assert!(took, "BLAS-путь не взялся");
         let got = be.to_cpu_f32(&out).unwrap();

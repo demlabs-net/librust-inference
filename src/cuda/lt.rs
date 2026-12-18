@@ -55,6 +55,167 @@ struct LtCall {
     alpha: f32,
 }
 
+enum LtWorkerMsg {
+    Job {
+        calls: Arc<Vec<LtCall>>,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    Stop,
+}
+
+struct LtPool {
+    senders: Vec<std::sync::mpsc::Sender<LtWorkerMsg>>,
+    joins: Vec<std::thread::JoinHandle<()>>,
+    workers: usize,
+}
+
+impl LtPool {
+    fn new(
+        ctx: &Arc<CudaContext>,
+        handles: &[usize],
+        descs: &[usize],
+        streams: &[usize],
+        workers: usize,
+    ) -> Self {
+        let workers = workers.max(1).min(streams.len().max(1));
+        let mut senders = Vec::with_capacity(workers);
+        let mut joins = Vec::with_capacity(workers);
+        let handles_a = Arc::new(handles.to_vec());
+        let descs_a = Arc::new(descs.to_vec());
+        let streams_a = Arc::new(streams.to_vec());
+        for tid in 0..workers {
+            let (tx, rx) = std::sync::mpsc::channel::<LtWorkerMsg>();
+            let ctx_w = ctx.clone();
+            let handles_w = handles_a.clone();
+            let descs_w = descs_a.clone();
+            let streams_w = streams_a.clone();
+            let dirty = workers;
+            let join = std::thread::spawn(move || {
+                let bound = ctx_w.bind_to_thread().is_ok();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LtWorkerMsg::Stop => break,
+                        LtWorkerMsg::Job { calls, done } => {
+                            if !bound {
+                                let _ = done.send(Err("lt worker: bind_to_thread failed".into()));
+                                continue;
+                            }
+                            let mut first_err: Option<String> = None;
+                            for c in calls.iter() {
+                                let si = c.stream;
+                                if si % dirty != tid {
+                                    continue;
+                                }
+                                let desc = descs_w[si] as ltsys::cublasLtMatmulDesc_t;
+                                if let Err(e) = (|| -> Result<(), BackendError> {
+                                    set_desc_ptr(
+                                        desc,
+                                        ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                        c.wscale,
+                                    )?;
+                                    set_desc_ptr(
+                                        desc,
+                                        ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                        c.ascale,
+                                    )?;
+                                    let mut alpha = c.alpha;
+                                    let beta: f32 = 0.0;
+                                    let stream = streams_w[si] as ltsys::cudaStream_t;
+                                    let h = handles_w[si] as ltsys::cublasLtHandle_t;
+                                    unsafe {
+                                        ltres::matmul(
+                                            h,
+                                            desc,
+                                            &mut alpha as *mut f32 as *const c_void,
+                                            &beta as *const f32 as *const c_void,
+                                            c.a as *const c_void,
+                                            c.plan.la,
+                                            c.b as *const c_void,
+                                            c.plan.lb,
+                                            c.c as *const c_void,
+                                            c.plan.lc,
+                                            c.c as *mut c_void,
+                                            c.plan.lc,
+                                            &c.plan.algo as *const ltsys::cublasLtMatmulAlgo_t,
+                                            std::ptr::null_mut(),
+                                            0,
+                                            stream,
+                                        )
+                                    }
+                                    .map_err(|e| {
+                                        BackendError::native(format!("cublasLtMatmul: {e}"))
+                                    })?;
+                                    Ok(())
+                                })() {
+                                    if first_err.is_none() {
+                                        first_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                            let res = match first_err {
+                                Some(e) => Err(e),
+                                None => Ok(()),
+                            };
+                            let _ = done.send(res);
+                        }
+                    }
+                }
+            });
+            senders.push(tx);
+            joins.push(join);
+        }
+        Self { senders, joins, workers }
+    }
+
+    fn run(&self, calls: &[LtCall]) -> Result<(), BackendError> {
+        if calls.is_empty() {
+            return Ok(());
+        }
+        let shared = Arc::new(calls.to_vec());
+        let (tx_done, rx_done) =
+            std::sync::mpsc::channel::<Result<(), String>>();
+        for tx in &self.senders {
+            tx.send(LtWorkerMsg::Job {
+                calls: shared.clone(),
+                done: tx_done.clone(),
+            })
+            .map_err(|_| BackendError::native("lt pool: worker channel closed"))?;
+        }
+        drop(tx_done);
+        let mut first_err: Option<String> = None;
+        for _ in 0..self.senders.len() {
+            match rx_done.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    return Err(BackendError::native(
+                        "lt pool: worker dropped without reply",
+                    ));
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(BackendError::native(e));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LtPool {
+    fn drop(&mut self) {
+        for tx in &self.senders {
+            let _ = tx.send(LtWorkerMsg::Stop);
+        }
+        for h in self.joins.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Разложить вызовы по потокам-воркерам (stream % workers): каждый воркер
 /// владеет своими cublasLt-хэндлами/дескрипторами/стримами (CUDA API не
 /// потокобезопасен на общий handle). CPU-стоимость cublasLtMatmul ~4.5 мкс
@@ -137,16 +298,17 @@ fn run_lt_calls(
     Ok(())
 }
 
-struct LtScratch {
-    q_tokens: Option<CudaSlice<u8>>,
-    s_tokens: Option<CudaSlice<u8>>,
-    q_group_g: Option<CudaSlice<u8>>,
-    s_group_g: Option<CudaSlice<u8>>,
-    q_group_u: Option<CudaSlice<u8>>,
-    s_group_u: Option<CudaSlice<u8>>,
-    q_down: Option<CudaSlice<u8>>,
-    s_down: Option<CudaSlice<u8>>,
-    pad: Option<CudaSlice<f32>>,
+pub(super) struct LtScratch {
+    pub(super) q_tokens: Option<CudaSlice<u8>>,
+    pub(super) s_tokens: Option<CudaSlice<u8>>,
+    pub(super) q_group_g: Option<CudaSlice<u8>>,
+    pub(super) s_group_g: Option<CudaSlice<u8>>,
+    pub(super) q_group_u: Option<CudaSlice<u8>>,
+    pub(super) s_group_u: Option<CudaSlice<u8>>,
+    pub(super) q_down: Option<CudaSlice<u8>>,
+    pub(super) s_down: Option<CudaSlice<u8>>,
+    pub(super) pad: Option<CudaSlice<f32>>,
+    pub(super) tiles: Option<CudaSlice<f32>>,
     workspaces: Vec<Option<CudaSlice<u8>>>,
 }
 
@@ -162,12 +324,14 @@ impl LtScratch {
             q_down: None,
             s_down: None,
             pad: None,
+            tiles: None,
             workspaces: (0..streams).map(|_| None).collect(),
         }
     }
 }
 
 pub(super) struct LtState {
+    pool: Option<LtPool>,
     streams: Vec<Arc<CudaStream>>,
     handles: Vec<ltsys::cublasLtHandle_t>,
     descs: Vec<ltsys::cublasLtMatmulDesc_t>,
@@ -176,12 +340,30 @@ pub(super) struct LtState {
     done_ev: Vec<CudaEvent>,
     plans: HashMap<PlanKey, LtPlan>,
     shape_algos: HashMap<(u32, u32, bool), (ltsys::cublasLtMatmulAlgo_t, usize)>,
-    scratch: LtScratch,
+    pub(super) scratch: LtScratch,
 }
 
 unsafe impl Send for LtState {}
 
+impl Drop for LtState {
+    fn drop(&mut self) {
+        // Сначала останавливаем воркеров пула, пока дескрипторы/стримы живы.
+        let _ = self.pool.take();
+    }
+}
+
 impl LtState {
+    fn run_calls(&self, calls: &[LtCall]) -> Result<(), BackendError> {
+        if let Some(p) = self.pool.as_ref() {
+            if p.workers <= 1 {
+                // single worker: всё равно через пул (без thread spawn на вызов)
+                return p.run(calls);
+            }
+            return p.run(calls);
+        }
+        Err(BackendError::native("lt pool не создан"))
+    }
+
     fn new(dev: &Arc<CudaContext>, nstreams: usize) -> Result<Self, BackendError> {
         let mut streams = Vec::with_capacity(nstreams);
         for _ in 0..nstreams {
@@ -260,7 +442,17 @@ impl LtState {
         for _ in 0..nstreams {
             done_ev.push(dev.new_event(None).map_err(map_err)?);
         }
+        let nworkers = std::env::var("QWEN4_MOE_LT_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, nstreams.max(1));
+        let hraw: Vec<usize> = handles.iter().map(|&h| h as usize).collect();
+        let draw: Vec<usize> = descs.iter().map(|&d| d as usize).collect();
+        let sraw: Vec<usize> = streams.iter().map(|st| st.cu_stream() as usize).collect();
+        let pool = Some(LtPool::new(dev, &hraw, &draw, &sraw, nworkers));
         Ok(Self {
+            pool,
             streams,
             handles,
             descs,
@@ -286,7 +478,7 @@ fn set_desc_ptr(
     .map_err(|e| BackendError::native(format!("cublasLt scale pointer: {e}")))
 }
 
-fn ensure_u8(
+pub(super) fn ensure_u8(
     slot: &mut Option<CudaSlice<u8>>,
     stream: &Arc<CudaStream>,
     len: usize,
@@ -337,7 +529,7 @@ impl CudaBackend {
             .unwrap_or(false)
     }
 
-    fn lt_quant_rows(
+    pub(super) fn lt_quant_rows(
         &self,
         x: &Tensor,
         q: &CudaSlice<u8>,
@@ -535,7 +727,49 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn lt_combine(
+    #[allow(clippy::too_many_arguments)]
+    fn lt_silu_quant_rows_tiled_bf16(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        qout: &CudaSlice<u8>,
+        sout: &CudaSlice<u8>,
+        offs: &Tensor,
+        pad: &CudaSlice<f32>,
+        nrows: usize,
+        k: usize,
+        e_count: usize,
+        input_scale: f32,
+    ) -> Result<(), BackendError> {
+        let bk = k / 16;
+        let block = if bk >= 128 {
+            128usize
+        } else {
+            bk.next_power_of_two().clamp(32, 128)
+        };
+        let f = self.function("lt_silu_quant_rows_tiled_bf16_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (nrows as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (n32, k32, e32) = (nrows as i32, k as i32, e_count as i32);
+        let mut la = self.launcher(&f);
+        la.arg(gate.as_cuda_bf16_rows());
+        la.arg(up.as_cuda_bf16_rows());
+        la.arg(qout);
+        la.arg(sout);
+        la.arg(offs.as_cuda());
+        la.arg(pad);
+        la.arg(&n32);
+        la.arg(&k32);
+        la.arg(&e32);
+        la.arg(&input_scale);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(())
+    }
+
+    pub(super) fn lt_combine(
         &self,
         down: &Tensor,
         wts: &Tensor,
@@ -588,16 +822,6 @@ impl CudaBackend {
         bf16_out: bool,
     ) -> Result<LtPlan, BackendError> {
         let desc = lt.descs[s];
-        set_desc_ptr(
-            desc,
-            ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-            wscale_ptr,
-        )?;
-        set_desc_ptr(
-            desc,
-            ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-            ascale_ptr,
-        )?;
         let key = PlanKey {
             rows: rows as u32,
             k: k as u32,
@@ -666,6 +890,16 @@ impl CudaBackend {
                 )
                 .map_err(|e| BackendError::native(format!("cublasLt probe layout C: {e}")))?
             };
+            set_desc_ptr(
+                desc,
+                ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                wscale_ptr,
+            )?;
+            set_desc_ptr(
+                desc,
+                ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                ascale_ptr,
+            )?;
             let hres = unsafe {
                 ltres::get_matmul_algo_heuristic(
                     lt.handles[s],
@@ -705,8 +939,20 @@ impl CudaBackend {
         adata_ptr: u64,
         out_ptr: u64,
         alpha: f32,
+        wscale_ptr: u64,
+        ascale_ptr: u64,
     ) -> Result<(), BackendError> {
         let desc = lt.descs[stream_idx];
+        set_desc_ptr(
+            desc,
+            ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+            wscale_ptr,
+        )?;
+        set_desc_ptr(
+            desc,
+            ltsys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+            ascale_ptr,
+        )?;
         let h = lt.handles[stream_idx];
         let mut alpha = alpha;
         let beta: f32 = 0.0;
@@ -746,6 +992,38 @@ impl CudaBackend {
 }
 
 impl CudaBackend {
+    pub(super) fn moe_inject_fuse_supported_impl(
+        &self,
+        f: &crate::backend::MoeInjectFuse<'_>,
+        t: usize,
+        h: usize,
+    ) -> bool {
+        if t == 0 || h != 2048 {
+            return false;
+        }
+        if f.inject_w.shape().len() != 2 || f.inject_w.shape()[0] != 4 {
+            return false;
+        }
+        let width = 4 * h;
+        if f.inject_w.shape()[1] != width {
+            return false;
+        }
+        let shape_ok = |x: &crate::backend::Tensor| {
+            x.shape() == [t, width]
+                && x.as_cuda_bf16_rows_opt().is_some()
+        };
+        let norm_ok = (f.norm_out.shape() == [t, width]
+            && f.norm_out.as_cuda_bf16_rows_opt().is_some())
+            || (f.norm_out.shape() == [t, 4] && is_cuda_f32(f.norm_out));
+        shape_ok(f.x)
+            && shape_ok(f.out)
+            && norm_ok
+            && is_cuda_f32(f.cur_norm_w)
+            && is_cuda_f32(f.next_norm_w)
+            && f.cur_norm_w.numel() >= width
+            && f.next_norm_w.numel() >= width
+    }
+
     pub(super) fn moe_experts_nvfp4_lt_impl(
         &self,
         req: &crate::backend::MoeLtRequest<'_>,
@@ -823,12 +1101,20 @@ impl CudaBackend {
         }
         let mut lt_guard = lock_poison_resilient(&self.lt);
         let lt = lt_guard.as_mut().unwrap();
+        // Новый путь: собственное групповое FP4-MMA ядро (см. moe_fp4.rs).
+        // При отказе/неподходящей форме молча идём прежним cuBLASLt-путём.
+        if self.moe_experts_nvfp4_fp4mma(req, lt)? {
+            return Ok(true);
+        }
         let ns = lt.streams.len();
         let prof3 = std::env::var("QWEN4_PROF3").is_ok();
+        let moe_time = std::env::var("QWEN4_MOE_TIME").is_ok();
         let mut pt = std::time::Instant::now();
-        let mut mark = |lt: &LtState, label: &str| {
-            if prof3 {
-                let _ = lt.streams[0].synchronize();
+        let self_stream = self.stream.clone();
+        let mut ht = std::time::Instant::now();
+        let mut mark = |_lt: &LtState, label: &str| {
+            if prof3 || moe_time {
+                let _ = self_stream.synchronize();
                 eprintln!("P3 {} {:.3}", label, pt.elapsed().as_secs_f64() * 1e3);
                 pt = std::time::Instant::now();
             }
@@ -932,10 +1218,10 @@ impl CudaBackend {
         } else {
             <Self as Backend>::empty(self, vec![total, inter])?
         };
-        let act = if bf16_out {
-            <Self as Backend>::empty_bf16_rows(self, vec![total, inter])?
+        let act: Option<Tensor> = if bf16_out {
+            None
         } else {
-            <Self as Backend>::empty(self, vec![total, inter])?
+            Some(<Self as Backend>::empty(self, vec![total, inter])?)
         };
         let down_y = if bf16_out {
             <Self as Backend>::empty_bf16_rows(self, vec![total, h])?
@@ -1043,23 +1329,18 @@ impl CudaBackend {
                 alpha: req.up_alpha[e],
             });
         }
+        if moe_time {
+            eprintln!("P3 moelt_gu_host {:.3}", ht.elapsed().as_secs_f64() * 1e3);
+            ht = std::time::Instant::now();
+        }
         if any_ws {
             for c in &calls_gu {
-                self.lt_enqueue_expert(lt, c.stream, c.plan, c.a, c.b, c.c, c.alpha)?;
+                self.lt_enqueue_expert(
+                    lt, c.stream, c.plan, c.a, c.b, c.c, c.alpha, c.wscale, c.ascale,
+                )?;
             }
         } else {
-            let handles: Vec<usize> = lt.handles.iter().map(|&h| h as usize).collect();
-            let descs: Vec<usize> = lt.descs.iter().map(|&d| d as usize).collect();
-            let streams: Vec<usize> = lt
-                .streams
-                .iter()
-                .map(|st| st.cu_stream() as usize)
-                .collect();
-            let workers = std::env::var("QWEN4_MOE_LT_WORKERS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(4);
-            run_lt_calls(&self.dev, &handles, &descs, &streams, &calls_gu, workers)?;
+            lt.run_calls(&calls_gu)?;
         }
         for s in 0..ns {
             lt.done_ev[s].record(&lt.streams[s]).map_err(map_err)?;
@@ -1067,44 +1348,40 @@ impl CudaBackend {
         }
         mark(lt, if any_ws { "moelt_gu_ws" } else { "moelt_gu" });
 
-        // 4) silu(gate)*up → act.
+        // 4) silu(gate)*up → act (bf16: сразу fused silu+NVFP4-quant, без материализации act).
         if bf16_out {
-            self.lt_silu_mul_bf16_bf16out(&gate_y, &up_y, &act, total * inter)?;
-        } else {
-            <Self as Backend>::silu_mul_tensors(self, &gate_y, &up_y, &act)?;
-        }
-
-        mark(lt, "moelt_silu");
-        // 5) Квантизация act (групповой порядок) → down.
-        {
             let sc = &lt.scratch;
-            if bf16_out {
-                self.lt_quant_rows_tiled_bf16(
-                    &act,
-                    sc.q_down.as_ref().unwrap(),
-                    sc.s_down.as_ref().unwrap(),
-                    req.offs,
-                    sc.pad.as_ref().unwrap(),
-                    total,
-                    inter,
-                    e_count,
-                    req.down_input_scale,
-                )?;
-            } else {
-                self.lt_quant_rows_tiled(
-                    &act,
-                    sc.q_down.as_ref().unwrap(),
-                    sc.s_down.as_ref().unwrap(),
-                    req.offs,
-                    sc.pad.as_ref().unwrap(),
-                    total,
-                    inter,
-                    e_count,
-                    req.down_input_scale,
-                )?;
-            }
+            self.lt_silu_quant_rows_tiled_bf16(
+                &gate_y,
+                &up_y,
+                sc.q_down.as_ref().unwrap(),
+                sc.s_down.as_ref().unwrap(),
+                req.offs,
+                sc.pad.as_ref().unwrap(),
+                total,
+                inter,
+                e_count,
+                req.down_input_scale,
+            )?;
+            mark(lt, "moelt_silu");
+        } else {
+            let act_t = act.as_ref().unwrap();
+            <Self as Backend>::silu_mul_tensors(self, &gate_y, &up_y, act_t)?;
+            mark(lt, "moelt_silu");
+            let sc = &lt.scratch;
+            self.lt_quant_rows_tiled(
+                act_t,
+                sc.q_down.as_ref().unwrap(),
+                sc.s_down.as_ref().unwrap(),
+                req.offs,
+                sc.pad.as_ref().unwrap(),
+                total,
+                inter,
+                e_count,
+                req.down_input_scale,
+            )?;
+            mark(lt, "moelt_quantd");
         }
-        mark(lt, "moelt_quantd");
         lt.ready_ev.record(&self.stream).map_err(map_err)?;
         for st in &lt.streams {
             st.wait(&lt.ready_ev).map_err(map_err)?;
@@ -1136,23 +1413,18 @@ impl CudaBackend {
                 alpha: req.down_alpha[e],
             });
         }
+        if moe_time {
+            eprintln!("P3 moelt_down_host {:.3}", ht.elapsed().as_secs_f64() * 1e3);
+            ht = std::time::Instant::now();
+        }
         if any_ws_d {
             for c in &calls_d {
-                self.lt_enqueue_expert(lt, c.stream, c.plan, c.a, c.b, c.c, c.alpha)?;
+                self.lt_enqueue_expert(
+                    lt, c.stream, c.plan, c.a, c.b, c.c, c.alpha, c.wscale, c.ascale,
+                )?;
             }
         } else {
-            let handles: Vec<usize> = lt.handles.iter().map(|&h| h as usize).collect();
-            let descs: Vec<usize> = lt.descs.iter().map(|&d| d as usize).collect();
-            let streams: Vec<usize> = lt
-                .streams
-                .iter()
-                .map(|st| st.cu_stream() as usize)
-                .collect();
-            let workers = std::env::var("QWEN4_MOE_LT_WORKERS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(4);
-            run_lt_calls(&self.dev, &handles, &descs, &streams, &calls_d, workers)?;
+            lt.run_calls(&calls_d)?;
         }
         for s in 0..ns {
             lt.done_ev[s].record(&lt.streams[s]).map_err(map_err)?;
@@ -1161,18 +1433,207 @@ impl CudaBackend {
         mark(lt, if any_ws_d { "moelt_down_ws" } else { "moelt_down" });
 
         // 6) Combine + shared → out.
+        if !self.lt_finish_combine(req, &down_y)? {
+            return Ok(false);
+        }
+        mark(lt, "moelt_combine");
+        Ok(true)
+    }
+
+    /// Финальный combine слотов MoE + shared → out (общий для LT и FP4-MMA).
+    /// `Ok(false)` — нечем комбинировать (нет fused-входа и req.shared).
+    pub(super) fn lt_finish_combine(
+        &self,
+        req: &crate::backend::MoeLtRequest<'_>,
+        down_y: &Tensor,
+    ) -> Result<bool, BackendError> {
+        let h = req.h;
+        let fused_combine = match (req.sdown, req.shared_gate_x, req.shared_gate_w) {
+            (Some(sd), Some(gx), Some(gw)) => {
+                if let crate::backend::TensorInner::CudaBF16Rows(gwb) = &gw.inner {
+                    if is_cuda_f32(sd)
+                        && is_cuda_f32(req.out)
+                        && gx.as_cuda_bf16_rows_opt().is_some()
+                        && down_y.as_cuda_bf16_rows_opt().is_some()
+                    {
+                        // При inject_fuse старый combine не запускаем: его
+                        // работу целиком делает fused combine+inject ниже.
+                        if req.inject_fuse.is_none() {
+                            let f = self.function(
+                                "moe_combine_grouped_add_bf16down_sdownscale_f32",
+                            )?;
+                            let cfg = LaunchConfig {
+                                grid_dim: (req.t as u32, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            };
+                            let (t32, top32, h32) =
+                                (req.t as i32, req.top_k as i32, h as i32);
+                            let mut la = self.launcher(&f);
+                            la.arg(down_y.as_cuda_bf16_rows());
+                            la.arg(req.wts.as_cuda());
+                            la.arg(req.inv.as_cuda());
+                            la.arg(sd.as_cuda());
+                            la.arg(gx.as_cuda_bf16_rows());
+                            la.arg(gwb);
+                            la.arg(req.out.as_cuda());
+                            la.arg(&t32);
+                            la.arg(&top32);
+                            la.arg(&h32);
+                            unsafe { la.launch(cfg) }.map_err(map_err)?;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if fused_combine {
+            if let Some(f) = req.inject_fuse {
+                let h = req.h;
+                let hc = f.inject_w.shape()[0];
+                let width = hc * h;
+                let Some(down_b) = down_y.as_cuda_bf16_rows_opt() else {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: down_y не bf16".into(),
+                    ));
+                };
+                let Some(xb) = f.x.as_cuda_bf16_rows_opt() else {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: x не bf16".into(),
+                    ));
+                };
+                let Some(injb) = f.inject_w.as_cuda_bf16_rows_opt() else {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: inject_w не bf16".into(),
+                    ));
+                };
+                let Some(ob) = f.out.as_cuda_bf16_rows_opt() else {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: out не bf16".into(),
+                    ));
+                };
+                let inv_mode = f.norm_out.shape() == [req.t, hc]
+                    && is_cuda_f32(f.norm_out);
+                let nob = if inv_mode {
+                    None
+                } else {
+                    Some(f.norm_out.as_cuda_bf16_rows_opt().ok_or_else(|| {
+                        BackendError::UnsupportedFormat(
+                            "fused combine+inject: norm_out не bf16".into(),
+                        )
+                    })?)
+                };
+                if h != 2048
+                    || hc != 4
+                    || width != f.inject_w.shape()[1]
+                    || !is_cuda_f32(f.cur_norm_w)
+                    || !is_cuda_f32(f.next_norm_w)
+                {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: форма/типы".into(),
+                    ));
+                }
+                // Down/общие входы проверены выше в fused_combine-ветке.
+                let Some(gxb) = req.shared_gate_x.unwrap().as_cuda_bf16_rows_opt() else {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: gate_x не bf16".into(),
+                    ));
+                };
+                let crate::backend::TensorInner::CudaBF16Rows(gwb) =
+                    &req.shared_gate_w.unwrap().inner
+                else {
+                    return Err(BackendError::UnsupportedFormat(
+                        "fused combine+inject: gate_w не bf16".into(),
+                    ));
+                };
+                let (t32, top32, h32, hc32) = (
+                    req.t as i32,
+                    req.top_k as i32,
+                    h as i32,
+                    hc as i32,
+                );
+                if inv_mode {
+                    let fk = self.function(
+                        "moe_combine_inject_add_bf16res_inv_fromx_f32",
+                    )?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (req.t as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut la = self.launcher(&fk);
+                    la.arg(down_b);
+                    la.arg(req.wts.as_cuda());
+                    la.arg(req.inv.as_cuda());
+                    la.arg(req.sdown.unwrap().as_cuda());
+                    la.arg(gxb);
+                    la.arg(gwb);
+                    la.arg(xb);
+                    la.arg(injb);
+                    la.arg(f.cur_norm_w.as_cuda());
+                    la.arg(ob);
+                    la.arg(f.norm_out.as_cuda());
+                    la.arg(&t32);
+                    la.arg(&top32);
+                    la.arg(&h32);
+                    la.arg(&hc32);
+                    la.arg(&f.eps);
+                    la.arg(&f.next_eps);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                } else {
+                    let fk = self.function(
+                        "moe_combine_inject_add_bf16res_norm_fromx_f32",
+                    )?;
+                    let cfg = LaunchConfig {
+                        grid_dim: (req.t as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut la = self.launcher(&fk);
+                    la.arg(down_b);
+                    la.arg(req.wts.as_cuda());
+                    la.arg(req.inv.as_cuda());
+                    la.arg(req.sdown.unwrap().as_cuda());
+                    la.arg(gxb);
+                    la.arg(gwb);
+                    la.arg(xb);
+                    la.arg(injb);
+                    la.arg(f.cur_norm_w.as_cuda());
+                    la.arg(f.next_norm_w.as_cuda());
+                    la.arg(ob);
+                    la.arg(nob.unwrap());
+                    la.arg(&t32);
+                    la.arg(&top32);
+                    la.arg(&h32);
+                    la.arg(&hc32);
+                    la.arg(&f.eps);
+                    la.arg(&f.next_eps);
+                    unsafe { la.launch(cfg) }.map_err(map_err)?;
+                }
+                return Ok(true);
+            }
+            return Ok(true);
+        }
+        let Some(shared) = req.shared else {
+            return Ok(false);
+        };
         self.lt_combine(
-            &down_y,
+            down_y,
             req.wts,
             req.inv,
-            req.shared,
+            shared,
             req.out,
             req.t,
             req.top_k,
             h,
         )?;
-        mark(lt, "moelt_combine");
-        Ok(true)    }
+        Ok(true)
+    }
 }
 
 macro_rules! cuda_backend_lt {
@@ -1185,6 +1646,14 @@ macro_rules! cuda_backend_lt {
             req: &crate::backend::MoeLtRequest<'_>,
         ) -> Result<bool, BackendError> {
             self.moe_experts_nvfp4_lt_impl(req)
+        }
+        fn moe_inject_fuse_supported(
+            &self,
+            fuse: &crate::backend::MoeInjectFuse<'_>,
+            t: usize,
+            h: usize,
+        ) -> bool {
+            self.moe_inject_fuse_supported_impl(fuse, t, h)
         }
     };
 }

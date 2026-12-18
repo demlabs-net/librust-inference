@@ -334,6 +334,133 @@ macro_rules! cuda_backend_attn {
         self.attn_ar(q, k, v, mask, y, n_heads, kv_heads, hd)
     }
 
+    fn attn_prefill_flash_bits_supported(&self, hd: usize, n_heads: usize, kv_heads: usize) -> bool {
+        if std::env::var("QWEN4_ATTN_FLASH").is_ok_and(|v| v == "0" || v == "off") {
+            return false;
+        }
+        hd == 256
+            && kv_heads > 0
+            && n_heads % kv_heads == 0
+            && self
+                .dev
+                .compute_capability()
+                .map(|(maj, _)| maj >= 12)
+                .unwrap_or(false)
+    }
+
+    fn attn_ar_prefill_flash_bits(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bits: &Tensor,
+        gate: &Tensor,
+        y: &Tensor,
+        n_heads: usize,
+        kv_heads: usize,
+        hd: usize,
+        q_pos0: usize,
+    ) -> Result<bool, BackendError> {
+        let gs = n_heads * hd;
+        self.attn_ar_prefill_flash_bits_strided(
+            q, k, v, bits, gate, y, n_heads, kv_heads, hd, q_pos0, 0, gs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_ar_prefill_flash_bits_strided(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bits: &Tensor,
+        gate: &Tensor,
+        y: &Tensor,
+        n_heads: usize,
+        kv_heads: usize,
+        hd: usize,
+        q_pos0: usize,
+        gate_off: usize,
+        gate_stride: usize,
+    ) -> Result<bool, BackendError> {
+        if !self.attn_prefill_flash_bits_supported(hd, n_heads, kv_heads) {
+            return Ok(false);
+        }
+        if q.shape().len() != 3 || q.shape()[0] != 1 || k.shape().len() != 3 {
+            return Ok(false);
+        }
+        if !is_cuda_f32(q) || !is_cuda_f32(bits) || !is_cuda_f32(gate) {
+            return Ok(false);
+        }
+        let Some(yb) = y.as_cuda_bf16_rows_opt() else {
+            return Ok(false);
+        };
+        let (tq, q_stride) = (q.shape()[1], q.shape()[2]);
+        let tkv = k.shape()[1];
+        let words = tkv.div_ceil(32);
+        if q_stride != n_heads * hd
+            || k.shape()[2] != kv_heads * hd
+            || gate_stride < q_stride
+            || gate.numel() < gate_off + (tq.saturating_sub(1)) * gate_stride + q_stride
+            || yb.len() < tq * q_stride
+            || bits.numel() < tq * words
+        {
+            return Ok(false);
+        }
+        let k16 = match &k.inner {
+            crate::backend::TensorInner::CudaF16(b) => b,
+            _ => return Ok(false),
+        };
+        let v16 = match &v.inner {
+            crate::backend::TensorInner::CudaF16(b) => b,
+            _ => return Ok(false),
+        };
+        let f = self.function("attn_prefill_flash_bits_f16")?;
+        let f_attr = f.set_attribute(
+            cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            100864,
+        );
+        let _ = f_attr;
+        let cfg = LaunchConfig {
+            grid_dim: (tq.div_ceil(128) as u32, n_heads as u32, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 100864,
+        };
+        let (tq32, tkv32, nh32, nkv32) = (
+            tq as i32,
+            tkv as i32,
+            n_heads as i32,
+            kv_heads as i32,
+        );
+        let (qs32, kvs32, bs32, p032) = (
+            q_stride as i32,
+            (kv_heads * hd) as i32,
+            words as i32,
+            q_pos0 as i32,
+        );
+        let mut la = self.launcher(&f);
+        la.arg(q.as_cuda());
+        la.arg(k16);
+        la.arg(v16);
+        la.arg(bits.as_cuda());
+        la.arg(gate.as_cuda());
+        la.arg(yb);
+        la.arg(&tq32);
+        la.arg(&tkv32);
+        la.arg(&nh32);
+        la.arg(&nkv32);
+        la.arg(&qs32);
+        la.arg(&kvs32);
+        la.arg(&bs32);
+        la.arg(&p032);
+        let go32 = gate_off as i32;
+        let gs32 = gate_stride as i32;
+        la.arg(&go32);
+        la.arg(&gs32);
+        unsafe { la.launch(cfg) }.map_err(map_err)?;
+        Ok(true)
+    }
+
     fn mhsa(
         &self,
         q: &Tensor,

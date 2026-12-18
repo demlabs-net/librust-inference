@@ -38,6 +38,10 @@ macro_rules! cuda_backend_upload {
         self.empty_bf16_rows_impl(shape)
     }
 
+    fn empty_f16_rows(&self, shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        self.empty_f16_rows_impl(shape)
+    }
+
     fn from_cpu_f32(&self, data: &[f32], shape: Vec<usize>) -> Result<Tensor, BackendError> {
         let n: usize = shape.iter().product();
         if data.len() != n {
@@ -400,6 +404,23 @@ macro_rules! cuda_backend_upload {
             .memcpy_htod(packed.as_ref(), &mut s)
             .map_err(map_err)?;
         Ok(Tensor::from_cuda_f16(s, shape))
+    }
+
+    fn from_cpu_f16_rows(
+        &self,
+        data: &[half::f16],
+        shape: Vec<usize>,
+    ) -> Result<Option<Tensor>, BackendError> {
+        let n: usize = shape.iter().product();
+        if data.len() != n {
+            return Err(BackendError::Shape(format!(
+                "from_cpu_f16_rows: {} элементов для формы {shape:?}",
+                data.len()
+            )));
+        }
+        let mut s = unsafe { self.stream.alloc::<half::f16>(n) }.map_err(map_err)?;
+        self.stream.memcpy_htod(data, &mut s).map_err(map_err)?;
+        Ok(Some(Tensor::from_cuda_f16(s, shape)))
     }
 
     fn from_cpu_bf16_rows(

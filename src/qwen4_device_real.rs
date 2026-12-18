@@ -437,6 +437,35 @@ fn load_gemm_bf16(
         .map_err(|e| be(name, e))
 }
 
+/// Роу-мажорная f16-копия bf16-веса (для f16 GEMM prefill): значения bf16
+/// точно представимы в f16 в рабочем диапазоне, иначе None (фолбэк на bf16).
+fn load_gemm_f16_rows(
+    b: &dyn Backend,
+    n: &Ninfer,
+    name: &str,
+    shape: Vec<usize>,
+) -> Result<Option<Tensor>, String> {
+    if !std::env::var("QWEN4_GDN_PROJ_F16")
+        .is_ok_and(|v| v != "0" && v != "off")
+    {
+        return Ok(None);
+    }
+    let (got, fmt, bytes) = dense_bytes(n, name)?;
+    if got != shape {
+        return Err(format!("{name}: форма {got:?} вместо {shape:?}"));
+    }
+    let v = to_bf16(&fmt, &bytes, name)?;
+    let mut h: Vec<half::f16> = Vec::with_capacity(v.len());
+    for x in v {
+        let f = f32::from(x);
+        if f.abs() > 60000.0 {
+            return Ok(None);
+        }
+        h.push(half::f16::from_f32(f));
+    }
+    b.from_cpu_f16_rows(&h, shape).map_err(|e| be(name, e))
+}
+
 /// f32-тензор (нормы, гейты, свёртки, `A_log`, `dt_bias`) с проверкой формы.
 fn load_f32(b: &dyn Backend, n: &Ninfer, name: &str, shape: Vec<usize>) -> Result<Tensor, String> {
     let (got, fmt, bytes) = dense_bytes(n, name)?;
@@ -1015,8 +1044,16 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
             let g = format!("{ln}linear_attn.");
             let (kh, vh, kd, vd) = (cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim);
             let conv_dim = kh * kd * 2 + vh * vd;
-            let qkv = load_gemm_bf16(b, n, &format!("{g}in_proj_qkv.weight"), vec![conv_dim, h])?;
-            let z = load_gemm_bf16(b, n, &format!("{g}in_proj_z.weight"), vec![vh * vd, h])?;
+            let qkv_shape = vec![conv_dim, h];
+            let z_shape = vec![vh * vd, h];
+            let qkv = load_gemm_bf16(b, n, &format!("{g}in_proj_qkv.weight"), qkv_shape.clone())?;
+            let z = load_gemm_bf16(b, n, &format!("{g}in_proj_z.weight"), z_shape.clone())?;
+            let qkv_f16 = load_gemm_f16_rows(
+                b, n, &format!("{g}in_proj_qkv.weight"), qkv_shape,
+            )?;
+            let z_f16 = load_gemm_f16_rows(
+                b, n, &format!("{g}in_proj_z.weight"), z_shape,
+            )?;
             let bproj = load_gemm_bf16(b, n, &format!("{g}in_proj_b.weight"), vec![vh, h])?;
             let aproj = load_gemm_bf16(b, n, &format!("{g}in_proj_a.weight"), vec![vh, h])?;
             // Совмещённая [a; b] для гейтов одним GEMM (в т.ч. int8-строки).
@@ -1064,6 +1101,8 @@ pub fn load_real(n: &Ninfer, cfg: Qwen4Config, b: &dyn Backend) -> Result<DevMod
                 Some(DevGdn {
                     qkv,
                     z,
+                    qkv_f16,
+                    z_f16,
                     bproj,
                     aproj,
                     ab,

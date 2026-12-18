@@ -268,6 +268,49 @@ extern "C" __global__ void lt_silu_mul2_bf16_f32(
 }
 
 // Combine с bf16 down-выходом экспертов (f32 accumulate в out).
+// Combine слотов + shared-эксперт одним ядром: shared-масштаб
+// (sdown·sigmoid(x·gate_w)) считается на месте, без промежуточного
+// shared [t,h] (экономит 2×33 МБ на слой).
+extern "C" __global__ void moe_combine_grouped_add_bf16down_sdownscale_f32(
+    const __nv_bfloat16* __restrict__ down,
+    const float* __restrict__ wts,
+    const float* __restrict__ inv,
+    const float* __restrict__ sdown,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gate_w,
+    float* __restrict__ out,
+    int t, int top, int h)
+{
+    __shared__ float sh[256];
+    const int tok = blockIdx.x;
+    if (tok >= t) return;
+    const int tid = threadIdx.x;
+    const __nv_bfloat16* xr = x + (size_t)tok * (size_t)h;
+    float acc = 0.0f;
+    for (int i = tid; i < h; i += 256) {
+        acc += __bfloat162float(xr[i]) * __bfloat162float(gate_w[i]);
+    }
+    sh[tid] = acc;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        __syncthreads();
+    }
+    const float scale = 1.0f / (1.0f + expf(-sh[0]));
+    const float* sd = sdown + (size_t)tok * (size_t)h;
+    const float* wb = wts + (size_t)tok * (size_t)top;
+    float* orow = out + (size_t)tok * (size_t)h;
+    for (int col = tid; col < h; col += 256) {
+        float s = sd[col] * scale;
+        for (int k = 0; k < top; ++k) {
+            const int pos = (int)inv[(size_t)tok * (size_t)top + k];
+            s += wb[k] * __bfloat162float(
+                down[(size_t)pos * (size_t)h + (size_t)col]);
+        }
+        orow[col] = s;
+    }
+}
+
 extern "C" __global__ void moe_combine_grouped_add_bf16down_f32(
     const __nv_bfloat16* __restrict__ down,
     const float* __restrict__ wts,
@@ -326,6 +369,60 @@ extern "C" __global__ void nvfp4_quant_rows_tiled_bf16_f32(
         float v[16];
         #pragma unroll
         for (int i = 0; i < 16; ++i) v[i] = __bfloat162float(xr[16 * b + i]);
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));
+        unsigned char sc = 0;
+        unsigned long long w8 = 0ull;
+        if (amax > 0.0f) {
+            sc = lt_e4m3_code((amax * (1.0f / 6.0f)) / input_scale);
+            const float sf = lt_e4m3_decode((unsigned)sc);
+            if (sf > 0.0f) {
+                const float inv = 1.0f / (sf * input_scale);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const unsigned lo = lt_e2m1_code(v[2 * i] * inv);
+                    const unsigned hi = lt_e2m1_code(v[2 * i + 1] * inv);
+                    w8 |= (unsigned long long)((lo & 0xFu) | ((hi & 0xFu) << 4)) << (8 * i);
+                }
+            }
+        }
+        sout[lt_tiled_scale_off(e, r, b, bk, pad_off_f)] = sc;
+        *reinterpret_cast<unsigned long long*>(qr + 8 * b) = w8;
+    }
+}
+
+// Fused silu(gate)*up → bf16 ─round─→ NVFP4 quant (down-активация):
+// убирает материализацию act [nrows, k] bf16. Округление в bf16 перед
+// квантизацией совпадает с отдельным lt_silu_mul2 + quant.
+extern "C" __global__ void lt_silu_quant_rows_tiled_bf16_f32(
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    unsigned char* __restrict__ qout,
+    unsigned char* __restrict__ sout,
+    const float* __restrict__ offs_f,
+    const float* __restrict__ pad_off_f,
+    int nrows, int k, int e_count, float input_scale)
+{
+    const int row = blockIdx.x;
+    if (row >= nrows) return;
+    const int e = lt_find_expert(offs_f, e_count, row);
+    const int r = row - (int)offs_f[e];
+    const int bk = k >> 4;
+    const int hk = k >> 1;
+    const __nv_bfloat16* gr = gate + (size_t)row * (size_t)k;
+    const __nv_bfloat16* ur = up + (size_t)row * (size_t)k;
+    unsigned char* qr = qout + (size_t)row * (size_t)hk;
+    for (int b = threadIdx.x; b < bk; b += blockDim.x) {
+        float v[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int idx = 16 * b + i;
+            const float g = __bfloat162float(gr[idx]);
+            const float u = __bfloat162float(ur[idx]);
+            const float val = (g / (1.0f + __expf(-g))) * u;
+            v[i] = __bfloat162float(__float2bfloat16(val));
+        }
         float amax = 0.0f;
         #pragma unroll
         for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(v[j]));

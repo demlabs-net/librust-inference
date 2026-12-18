@@ -54,6 +54,16 @@ impl CudaBackend {
         Ok(Tensor::from_cuda_bf16_rows_pooled(buf, shape))
     }
 
+    pub(super) fn empty_f16_rows_impl(
+        &self,
+        shape: Vec<usize>,
+    ) -> Result<Tensor, BackendError> {
+        let n: usize = shape.iter().product();
+        let s = self.take_pooled_f16(n)?;
+        let buf = Arc::new(CudaF16Buf::new(s, self.pool_f16.clone()));
+        Ok(Tensor::from_cuda_f16_rows_pooled(buf, shape))
+    }
+
     /// Cast x (f32) into a bf16 scratch buffer of the same size (pooled).
     pub(super) fn cast_bf16(&self, x: &Tensor) -> Result<cudarc::driver::CudaSlice<half::bf16>, BackendError> {
         let n = x.numel();
@@ -851,6 +861,81 @@ impl CudaBackend {
         }
         res.map_err(|e| BackendError::native(format!("cublas gemm_ex bf16 out: {e}")))?;
         Ok(())
+    }
+
+    /// f16×f16 → f16 (row-major) для GDN-проекций: вчетверо меньше трафика
+    /// conv/норм, точность выше bf16. A и W — row-major f16, C — pooled f16.
+    pub(super) fn gemm_nt_f16_out_impl(
+        &self,
+        a: &Tensor,
+        w: &Tensor,
+        c: &Tensor,
+    ) -> Result<bool, BackendError> {
+        if crate::flags::cuda_no_cublas() {
+            return Ok(false);
+        }
+        let Some(a_f16) = a.as_cuda_f16_rows_opt() else {
+            return Ok(false);
+        };
+        let Some(c_f16) = c.as_cuda_f16_rows_opt() else {
+            return Ok(false);
+        };
+        let crate::backend::TensorInner::CudaF16(w_f16) = &w.inner else {
+            return Ok(false);
+        };
+        if a.shape().len() != 2 || w.shape().len() != 2 || c.shape().len() != 2 {
+            return Ok(false);
+        }
+        let (m, k) = (a.shape()[0], a.shape()[1]);
+        let n = w.shape()[0];
+        if w.shape()[1] != k || c.shape() != [m, n] || !k.is_multiple_of(8) {
+            return Ok(false);
+        }
+        let mut guard = lock_poison_resilient(&self.cublas);
+        if guard.is_none() {
+            match CudaBlas::new(self.stream.clone()) {
+                Ok(b) => *guard = Some(Arc::new(b)),
+                Err(e) => {
+                    return Err(BackendError::native(format!(
+                        "gemm_nt_f16_out: cuBLAS unavailable: {e}"
+                    )));
+                }
+            }
+        }
+        let blas = guard.as_ref().expect("cuBLAS инициализирован").clone();
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        let res = {
+            let (wptr, _w_guard) = w_f16.device_ptr(&self.stream);
+            let (aptr, _a_guard) = a_f16.device_ptr(&self.stream);
+            let (cptr, _c_guard) = c_f16.device_ptr(&self.stream);
+            unsafe {
+                cudarc::cublas::result::gemm_ex(
+                    *blas.handle(),
+                    cublasOperation_t::CUBLAS_OP_T,
+                    cublasOperation_t::CUBLAS_OP_N,
+                    n as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha as *const f32 as *const std::ffi::c_void,
+                    wptr as *const std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16F,
+                    k as i32,
+                    aptr as *const std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16F,
+                    k as i32,
+                    &beta as *const f32 as *const std::ffi::c_void,
+                    cptr as *mut std::ffi::c_void,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16F,
+                    n as i32,
+                    cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )
+            }
+        };
+        res.map_err(|e| BackendError::native(format!("cublas gemm_ex f16 out: {e}")))?;
+        Ok(true)
     }
 
     pub(super) fn gemm_bf16_rows(

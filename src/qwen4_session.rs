@@ -636,66 +636,15 @@ impl DevSession {
         let tx_ms = tx0.elapsed().as_secs_f64() * 1e3;
         te = std::time::Instant::now();
 
-        // PLE-эмбеддинги новых позиций: [t·nheads, hd] → [t, ple_dim]
+        // PLE-эмбеддинги новых позиций: [t·nheads, hd] → [t, ple_dim].
+        // HostPread gather (десятки мс на 4K) идёт в фоновом потоке и
+        // перекрывается эмбеддингом/ранними слоями; join — на первом слое
+        // с PLE (в Qwen4 i=2).
         let hd = model.ngram.head_dim;
         let ple_dim = nheads * hd;
-        let ple_emb = match &model.ple_table {
-            DevPleTable::F32(tbl) => {
-                let mut e = b.empty(vec![t * nheads, hd])?;
-                b.embedding(&nids, tbl, &mut e)?;
-                e
-            }
-            DevPleTable::Fp8 { table, scale } => {
-                let mut e = b.empty(vec![t * nheads, hd])?;
-                b.embedding_f8(&nids, table, &mut e)?;
-                let mut e2 = b.empty(vec![t * nheads, hd])?;
-                b.scale(&e, &mut e2, *scale)?;
-                e2
-            }
-            DevPleTable::HostPread { scale, .. } => {
-                let mut pe_opt = None;
-                if let Some(raw) = model.ple_table.gather_emb_fp8(&model.ngram, &nids)? {
-                    if dbg_emb { em_t[2] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
-                    pe_opt = b.fp8_bytes_to_f32(&raw, t * nheads, hd, *scale)?;
-                    if dbg_emb { em_t[3] = te.elapsed().as_secs_f64() * 1e3; }
-                }
-                if let Some(pe) = pe_opt {
-                    pe
-                } else {
-                    let host = model
-                        .ple_table
-                        .gather_emb(&model.ngram, &nids)?
-                        .expect("host PLE gather");
-                    if dbg_emb { em_t[2] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
-                    let pe = b.from_cpu_f32(&host, vec![t * nheads, hd])?;
-                    if dbg_emb { em_t[3] = te.elapsed().as_secs_f64() * 1e3; }
-                    pe
-                }
-            }
-            DevPleTable::HostMmap { .. } => {
-                let host = model
-                    .ple_table
-                    .gather_emb(&model.ngram, &nids)?
-                    .expect("host PLE gather");
-                if dbg_emb { em_t[2] = te.elapsed().as_secs_f64() * 1e3; te = std::time::Instant::now(); }
-                let pe = b.from_cpu_f32(&host, vec![t * nheads, hd])?;
-                if dbg_emb { em_t[3] = te.elapsed().as_secs_f64() * 1e3; }
-                pe
-            }
-        };
-        let ple_emb = ple_emb.view(vec![t, ple_dim]);
-        if dbg_emb
-            && matches!(
-                model.ple_table,
-                DevPleTable::HostMmap { .. } | DevPleTable::HostPread { .. }
-            )
-        {
-            let _ = em_t[1];
-            eprintln!(
-                "emb: ngram {:.2} x {:.2} ple_gather {:.2} ple_up {:.2} ms",
-                ngram_ms, tx_ms, em_t[2], em_t[3]
-            );
-        }
+        let mut ple_emb_opt: Option<Tensor> = None;
+        let has_ple_layer = model.layers.iter().any(|l| l.ple.is_some());
+        let _ = (em_t, ngram_ms);
 
         if prof {
             let host_ms = mark.elapsed().as_secs_f64() * 1e3;
@@ -749,13 +698,89 @@ impl DevSession {
         // pre_normed — RMSNorm следующего HC-блока, посчитанный fused-inject'ом
         // (экономит отдельное ядро norm и чтение x 66 МБ/блок).
         let mut pre_normed: Option<Tensor> = None;
+        std::thread::scope(|__scope| -> Result<(), BackendError> {
+            let mut ple_gather = if has_ple_layer
+                && matches!(model.ple_table, DevPleTable::HostPread { .. })
+            {
+                let nids_ref = &nids;
+                Some(__scope.spawn(move || {
+                    model.ple_table.gather_emb_fp8(&model.ngram, nids_ref)
+                }))
+            } else {
+                None
+            };
+        let hc_inv = t >= 512
+            && tap_layers.is_empty()
+            && std::env::var("QWEN4_HC_INV_RMS")
+                .is_ok_and(|v| v != "0" && v != "off");
         for (i, layer) in model.layers.iter().enumerate() {
             if let Some(ple) = layer.ple.as_ref() {
+                if ple_emb_opt.is_none() {
+                    let t0 = std::time::Instant::now();
+                    let raw_opt = if let Some(h) = ple_gather.take() {
+                        match h.join() {
+                            Ok(v) => v?,
+                            Err(_) => {
+                                return Err(BackendError::native(
+                                    "PLE gather thread panic",
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let gather_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    let t1 = std::time::Instant::now();
+                    let ple_emb = match &model.ple_table {
+                        DevPleTable::F32(tbl) => {
+                            let mut e = b.empty(vec![t * nheads, hd])?;
+                            b.embedding(&nids, tbl, &mut e)?;
+                            e
+                        }
+                        DevPleTable::Fp8 { table, scale } => {
+                            let mut e = b.empty(vec![t * nheads, hd])?;
+                            b.embedding_f8(&nids, table, &mut e)?;
+                            let mut e2 = b.empty(vec![t * nheads, hd])?;
+                            b.scale(&e, &mut e2, *scale)?;
+                            e2
+                        }
+                        DevPleTable::HostPread { scale, .. } => {
+                            let pe_opt = match raw_opt {
+                                Some(raw) => {
+                                    b.fp8_bytes_to_f32(&raw, t * nheads, hd, *scale)?
+                                }
+                                None => None,
+                            };
+                            if let Some(pe) = pe_opt {
+                                pe
+                            } else {
+                                let host = model
+                                    .ple_table
+                                    .gather_emb(&model.ngram, &nids)?
+                                    .expect("host PLE gather");
+                                b.from_cpu_f32(&host, vec![t * nheads, hd])?
+                            }
+                        }
+                        DevPleTable::HostMmap { .. } => {
+                            let host = model
+                                .ple_table
+                                .gather_emb(&model.ngram, &nids)?
+                                .expect("host PLE gather");
+                            b.from_cpu_f32(&host, vec![t * nheads, hd])?
+                        }
+                    };
+                    let up_ms = t1.elapsed().as_secs_f64() * 1e3;
+                    if dbg_emb {
+                        eprintln!("ple: gather {:.2} up {:.2} ms", gather_ms, up_ms);
+                    }
+                    ple_emb_opt = Some(ple_emb.view(vec![t, ple_dim]));
+                }
+                let ple_emb = ple_emb_opt.as_ref().unwrap();
                 let ple_add = model.ple_forward_state(
                     b,
                     ple,
                     &x,
-                    &ple_emb,
+                    ple_emb,
                     t,
                     h,
                     hc,
@@ -780,6 +805,7 @@ impl DevSession {
                 stage!(1);
             }
             let want_tap = tap_next < tap_layers.len() && tap_layers[tap_next] == i;
+            let attn_normed_from_inject = pre_normed.is_some();
             let (mixed, hc_normed) = model.hc_forward_fused(
                 b,
                 &layer.attn_hc,
@@ -831,13 +857,17 @@ impl DevSession {
                     t,
                     h,
                     hc,
+                    Some(&layer.attn_hc.norm),
+                    attn_normed_from_inject,
                     Some(&layer.mlp_hc.norm),
                     eps,
+                    hc_inv,
                 )?;
                 x = nx;
                 pre_normed = pn;
             }
             stage!(5);
+            let mlp_normed_from_inject = pre_normed.is_some();
             let (mixed, hc_normed) = model.hc_forward_fused(
                 b,
                 &layer.mlp_hc,
@@ -852,33 +882,82 @@ impl DevSession {
             )?;
             pre_normed = None;
             stage!(6);
-            let cls = model.moe_forward(b, &layer.moe, &mixed, t, h)?;
+            let next_norm = if i + 1 < model.layers.len() {
+                &model.layers[i + 1].attn_hc.norm
+            } else {
+                &model.final_hc.norm
+            };
+            let mut cls_opt: Option<Tensor> = None;
+            let mut fused_pair: Option<(Tensor, Tensor)> = None;
+            let want_fuse = t >= 512
+                && std::env::var("QWEN4_MOE_COMBINE_FUSE")
+                    .map(|v| v != "0" && v != "off")
+                    .unwrap_or(true)
+                && x.is_bf16_rows()
+                && mlp_normed_from_inject
+                && layer.mlp_hc.inject.is_some();
+            if want_fuse {
+                if let Some(iw) = layer.mlp_hc.inject.as_ref() {
+                    let out_x = b.empty_bf16_rows(vec![t, width])?;
+                    let out_inv_here = hc_inv && i + 1 < model.layers.len();
+                    let out_norm = if out_inv_here {
+                        b.empty(vec![t, hc])?
+                    } else {
+                        b.empty_bf16_rows(vec![t, width])?
+                    };
+                    let res = {
+                        let fuse = crate::backend::MoeInjectFuse {
+                            x: &x,
+                            inject_w: iw,
+                            cur_norm_w: &layer.mlp_hc.norm,
+                            next_norm_w: next_norm,
+                            out: &out_x,
+                            norm_out: &out_norm,
+                            eps,
+                            next_eps: eps,
+                        };
+                        model.moe_forward_opt(
+                            b, &layer.moe, &mixed, t, h, Some(&fuse),
+                        )?
+                    };
+                    match res {
+                        None => fused_pair = Some((out_x, out_norm)),
+                        Some(cls) => cls_opt = Some(cls),
+                    }
+                }
+            }
+            if cls_opt.is_none() && fused_pair.is_none() {
+                cls_opt = Some(model.moe_forward(b, &layer.moe, &mixed, t, h)?);
+            }
             stage!(7);
-            if let (Some(iw), Some(normed)) =
-                (layer.mlp_hc.inject.as_ref(), hc_normed.as_ref())
+            if let Some((nx, nn)) = fused_pair {
+                x = nx;
+                pre_normed = Some(nn);
+            } else if let (Some(iw), Some(normed), Some(cls)) =
+                (layer.mlp_hc.inject.as_ref(), hc_normed.as_ref(), cls_opt.as_ref())
             {
-                let next_norm = if i + 1 < model.layers.len() {
-                    &model.layers[i + 1].attn_hc.norm
-                } else {
-                    &model.final_hc.norm
-                };
                 let (nx, pn) = model.inject_forward_fused(
                     b,
                     &x,
-                    &cls,
+                    cls,
                     normed,
                     iw,
                     t,
                     h,
                     hc,
+                    Some(&layer.mlp_hc.norm),
+                    mlp_normed_from_inject,
                     Some(next_norm),
                     eps,
+                    hc_inv && i + 1 < model.layers.len(),
                 )?;
                 x = nx;
                 pre_normed = pn;
             }
             stage!(8);
         }
+            Ok(())
+        })?;
         let mut logits: Option<Tensor> = None;
         let mut logits_all_opt: Option<Tensor> = None;
         if want_logits {

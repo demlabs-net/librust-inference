@@ -359,6 +359,64 @@ extern "C" __global__ void qsa_mask_dense_f32(
     }
 }
 
+// Битовая маска QSA: [rows, words] unsigned (в памяти f32-тензор, слова
+// трактуются как uint32): бит k=1 — ключ виден. Заменяет f32-маску 64 МБ
+// на 2 МБ и позволяет fused-вниманию читать её тайлами.
+extern "C" __global__ void qsa_mask_bits_dense_f32(
+    const float* __restrict__ sel,
+    unsigned* __restrict__ bits,
+    int rows, int row0, int tkv, int words,
+    int pos0_abs, int ratio, int topk)
+{
+    extern __shared__ unsigned sw[];
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    for (int w = tid; w < words; w += blockDim.x) sw[w] = 0u;
+    __syncthreads();
+    const int pos = pos0_abs + r;
+    const int visible_raw = pos + 1;
+    const int visible = (visible_raw < tkv) ? visible_raw : tkv;
+    const int blk_vis = visible_raw / ratio;
+    const int nsel = (blk_vis < topk) ? blk_vis : topk;
+    const float* srow = sel + (size_t)r * (size_t)topk;
+    for (int i = tid; i < nsel; i += blockDim.x) {
+        const int b = (int)srow[i];
+        const int k0 = b * ratio;
+        for (int q = 0; q < ratio; ++q) {
+            const int k = k0 + q;
+            if (k >= 0 && k < visible) atomicOr(&sw[k >> 5], 1u << (k & 31));
+        }
+    }
+    const int tail = blk_vis * ratio;
+    for (int k = tail + tid; k < visible; k += blockDim.x)
+        atomicOr(&sw[k >> 5], 1u << (k & 31));
+    __syncthreads();
+    unsigned* brow = bits + (size_t)(row0 + r) * (size_t)words;
+    for (int w = tid; w < words; w += blockDim.x) brow[w] = sw[w];
+}
+
+extern "C" __global__ void qsa_mask_bits_causal_f32(
+    unsigned* __restrict__ bits,
+    int rows, int row0, int tkv, int words, int pos0_abs)
+{
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int visible = (pos0_abs + r + 1 < tkv) ? (pos0_abs + r + 1) : tkv;
+    unsigned* brow = bits + (size_t)(row0 + r) * (size_t)words;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) {
+        const int lo = w * 32;
+        unsigned v = 0u;
+        if (lo + 32 <= visible) {
+            v = 0xFFFFFFFFu;
+        } else if (lo < visible) {
+            const int bits_in = visible - lo;
+            v = (bits_in >= 32) ? 0xFFFFFFFFu : ((1u << bits_in) - 1u);
+        }
+        brow[w] = v;
+    }
+}
+
 // Чисто каузальная маска [rows, tkv] (для случая, когда все блоки видны
 // и выбор QSA не нужен).
 extern "C" __global__ void qsa_mask_causal_f32(

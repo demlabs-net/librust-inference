@@ -236,6 +236,40 @@ impl Drop for CudaBf16Buf {
     }
 }
 
+/// Пул-обёртка f16-буфера (row-major активации): при последнем drop срез
+/// возвращается в `pool_f16`.
+#[derive(Debug)]
+pub struct CudaF16Buf {
+    slice: Option<cudarc::driver::CudaSlice<half::f16>>,
+    pool: Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<half::f16>>>>>,
+}
+
+impl CudaF16Buf {
+    pub(crate) fn new(
+        slice: cudarc::driver::CudaSlice<half::f16>,
+        pool: Arc<Mutex<HashMap<usize, Vec<cudarc::driver::CudaSlice<half::f16>>>>>,
+    ) -> Self {
+        Self {
+            slice: Some(slice),
+            pool,
+        }
+    }
+    pub(crate) fn as_slice(&self) -> &cudarc::driver::CudaSlice<half::f16> {
+        self.slice.as_ref().expect("CudaF16Buf empty")
+    }
+    pub(crate) fn as_slice_mut(&mut self) -> &mut cudarc::driver::CudaSlice<half::f16> {
+        self.slice.as_mut().expect("CudaF16Buf empty")
+    }
+}
+
+impl Drop for CudaF16Buf {
+    fn drop(&mut self) {
+        if let Some(s) = self.slice.take() {
+            push_capped(&self.pool, s, 2);
+        }
+    }
+}
+
 /// Pool-cap helper shared by the f32 / f16 / bf16 scratch pools (A1): same
 /// per-bucket and byte limits as [`CudaBuffer`]'s Drop, parameterized by the
 /// element size so a 2-byte type gets a byte-fair cap (32 MB of f16 elements
@@ -541,6 +575,7 @@ mod q8rows;
 mod qwen4_fused;
 #[macro_use]
 mod lt;
+mod moe_fp4;
 #[macro_use]
 mod fp4_dense;
 use qwen4_fused::is_cuda_f32;

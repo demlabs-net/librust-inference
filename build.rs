@@ -21,8 +21,10 @@ use std::process::Command;
 /// name the fallback always had; the two Blackwell targets are new.
 const TARGETS: &[(&str, &str)] = &[
     ("compute_86", "kernels_sm86.ptx"),
-    ("compute_120", "kernels_sm120.ptx"),
-    ("compute_121", "kernels_sm121.ptx"),
+    // Архитектурно-специфичные цели: блочно-масштабируемые FP4 MMA
+    // (mxf4nvf4.block_scale) требуют sm_120a/sm_121a.
+    ("compute_120a", "kernels_sm120.ptx"),
+    ("compute_121a", "kernels_sm121.ptx"),
 ];
 
 fn compile(nvcc: &str, arch: &str, kernels: &Path, out: &Path) -> bool {
@@ -58,6 +60,16 @@ fn main() {
     // Ядра разложены по доменам (src/cuda/kernels/*.cu.inc) и включаются
     // мастером как один TU: правка любого домена обязана пересобирать PTX.
     println!("cargo:rerun-if-changed=src/cuda/kernels");
+    // Cargo отслеживает mtime КАТАЛОГА (меняется только при add/remove), а не
+    // содержимое вложенных .cu.inc; без явного списка правка ядер не
+    // пересобирала PTX и тесты/инферд шли на старом бинаре.
+    if let Ok(rd) = std::fs::read_dir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/cuda/kernels"),
+    ) {
+        for e in rd.flatten() {
+            println!("cargo:rerun-if-changed={}", e.path().display());
+        }
+    }
     println!("cargo:rerun-if-changed=src/cuda/kernels.ptx");
     println!("cargo:rerun-if-env-changed=NVCC");
 

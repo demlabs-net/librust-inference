@@ -41,6 +41,10 @@ macro_rules! cuda_backend_gemm {
         unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
     }
 
+    fn gemm_nt_f16_out(&self, a: &Tensor, w: &Tensor, c: &Tensor) -> Result<bool, BackendError> {
+        self.gemm_nt_f16_out_impl(a, w, c)
+    }
+
     fn gemm_nt(&self, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), BackendError> {
         let (m, k) = (a.shape()[0], a.shape()[1]);
         let n = b.shape()[0];

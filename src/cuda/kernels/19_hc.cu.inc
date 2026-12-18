@@ -807,6 +807,383 @@ extern "C" __global__ void hc_up_mix_tile_bf16_f32(
     }
 }
 
+// Fused HC up+mix v2: блок 128 токенов × J_ITERS*32 j-колонок (8 варпов).
+#define HC2_PADK 264
+__device__ __forceinline__ void hc2_mma_bf16_m16n8k16(
+    float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+extern "C" __global__ void hc_up_mix_tile128_bf16_f32(
+    const float* __restrict__ ds,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ mixed,
+    int t, int h, int hc, int lr, int j_iters)
+{
+    extern __shared__ __align__(16) unsigned char hc2_smem[];
+    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(hc2_smem);
+    __nv_bfloat16* Ws = As + 128 * HC2_PADK;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * 128;
+    const int jb0 = blockIdx.y * j_iters * 32;
+    if (row0 >= t || lr != 256) return;
+    const int width = hc * h;
+    for (int i = tid; i < 128 * 256 / 4; i += 256) {
+        const int r = i >> 6;
+        const int c4 = (i & 63) << 2;
+        const int gr = row0 + r;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (gr < t) {
+            v = *reinterpret_cast<const float4*>(
+                ds + (size_t)gr * (size_t)lr + c4);
+        }
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<unsigned*>(&h0);
+        u.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(As + r * HC2_PADK + c4) = u;
+    }
+    __syncthreads();
+    const int cr = lane >> 2;
+    const int cc = (lane & 3) * 2;
+    const int ra_local = warp * 16 + cr;
+    const int ra_glob = row0 + ra_local;
+    const int rb_glob = ra_glob + 8;
+    const float inv = 1.0f / (float)hc;
+    for (int jt = 0; jt < j_iters; ++jt) {
+        const int jtile = jb0 + jt * 32;
+        if (jtile >= h) break;
+        float mix_acc[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) mix_acc[i] = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            for (int i = tid; i < 32 * 32; i += 256) {
+                const int wr = i >> 5;
+                const int k0 = (i & 31) << 3;
+                const uint4 u = *reinterpret_cast<const uint4*>(
+                    w + (size_t)(c * h + jtile + wr) * (size_t)lr + k0);
+                *reinterpret_cast<uint4*>(Ws + wr * HC2_PADK + k0) = u;
+            }
+            __syncthreads();
+            float acc[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 256; ks += 16) {
+                const int kc = ks + cc;
+                const unsigned* ar0 = reinterpret_cast<const unsigned*>(
+                    As + ra_local * HC2_PADK + kc);
+                const unsigned* ar1 = reinterpret_cast<const unsigned*>(
+                    As + (ra_local + 8) * HC2_PADK + kc);
+                const unsigned a0 = ar0[0], a2 = ar0[4];
+                const unsigned a1 = ar1[0], a3 = ar1[4];
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const unsigned* br = reinterpret_cast<const unsigned*>(
+                        Ws + (nt * 8 + cr) * HC2_PADK + kc);
+                    hc2_mma_bf16_m16n8k16(&acc[nt * 4], a0, a1, a2, a3,
+                                          br[0], br[4]);
+                }
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int j = jtile + nt * 8 + cc;
+                const int col = c * h + j;
+                if (ra_glob < t) {
+                    const unsigned nv = *reinterpret_cast<const unsigned*>(
+                        normed + (size_t)ra_glob * (size_t)width + col);
+                    const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                    float u0 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 0]));
+                    float u1 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 1]));
+                    mix_acc[nt * 4 + 0] += (1.0f / (1.0f + __expf(-u0)))
+                        * __bfloat162float(nh[0]);
+                    mix_acc[nt * 4 + 1] += (1.0f / (1.0f + __expf(-u1)))
+                        * __bfloat162float(nh[1]);
+                }
+                if (rb_glob < t) {
+                    const unsigned nv = *reinterpret_cast<const unsigned*>(
+                        normed + (size_t)rb_glob * (size_t)width + col);
+                    const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                    float u0 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 2]));
+                    float u1 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 3]));
+                    mix_acc[nt * 4 + 2] += (1.0f / (1.0f + __expf(-u0)))
+                        * __bfloat162float(nh[0]);
+                    mix_acc[nt * 4 + 3] += (1.0f / (1.0f + __expf(-u1)))
+                        * __bfloat162float(nh[1]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int j = jtile + nt * 8 + cc;
+            if (ra_glob < t) {
+                __nv_bfloat162 o = __floats2bfloat162_rn(
+                    mix_acc[nt * 4 + 0] * inv, mix_acc[nt * 4 + 1] * inv);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    mixed + (size_t)ra_glob * (size_t)h + j) = o;
+            }
+            if (rb_glob < t) {
+                __nv_bfloat162 o = __floats2bfloat162_rn(
+                    mix_acc[nt * 4 + 2] * inv, mix_acc[nt * 4 + 3] * inv);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    mixed + (size_t)rb_glob * (size_t)h + j) = o;
+            }
+        }
+    }
+}
+
+// Fused HC up+mix v3: блок 64 токена × 32 j (2 варпа делят j по 16),
+// 8 варпов (4 группы строк × 2 j-половины), shared ровно 50688 Б →
+// 2 блока/SM (16 варпов/SM). A ds[64,256] в shared, W-тайл [32,256].
+extern "C" __global__ void hc_up_mix_tile64_bf16_f32(
+    const float* __restrict__ ds,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ mixed,
+    int t, int h, int hc, int lr, int j_iters)
+{
+    extern __shared__ __align__(16) unsigned char hc3_smem[];
+    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(hc3_smem);
+    __nv_bfloat16* Ws = As + 64 * HC2_PADK;
+    const int tid = threadIdx.x;         // 0..255
+    const int warp = tid >> 5;           // 0..7
+    const int lane = tid & 31;
+    const int rg = warp >> 1;            // 0..3 группа 16 строк
+    const int jsplit = warp & 1;         // 0..1 половина j-тайла (16)
+    const int row0 = blockIdx.x * 64;
+    const int jb0 = blockIdx.y * j_iters * 32;
+    if (row0 >= t || lr != 256) return;
+    const int width = hc * h;
+    for (int i = tid; i < 64 * 256 / 4; i += 256) {
+        const int r = i >> 6;
+        const int c4 = (i & 63) << 2;
+        const int gr = row0 + r;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (gr < t) {
+            v = *reinterpret_cast<const float4*>(
+                ds + (size_t)gr * (size_t)lr + c4);
+        }
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<unsigned*>(&h0);
+        u.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(As + r * HC2_PADK + c4) = u;
+    }
+    __syncthreads();
+    const int cr = lane >> 2;
+    const int cc = (lane & 3) * 2;
+    const int ra_local = rg * 16 + cr;
+    const int ra_glob = row0 + ra_local;
+    const int rb_glob = ra_glob + 8;
+    const float inv = 1.0f / (float)hc;
+    for (int jt = 0; jt < j_iters; ++jt) {
+        const int jtile = jb0 + jt * 32;
+        if (jtile >= h) break;
+        float mix_acc[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) mix_acc[i] = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            for (int i = tid; i < 32 * 32; i += 256) {
+                const int wr = i >> 5;
+                const int k0 = (i & 31) << 3;
+                const uint4 u = *reinterpret_cast<const uint4*>(
+                    w + (size_t)(c * h + jtile + wr) * (size_t)lr + k0);
+                *reinterpret_cast<uint4*>(Ws + wr * HC2_PADK + k0) = u;
+            }
+            __syncthreads();
+            float acc[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 256; ks += 16) {
+                const int kc = ks + cc;
+                const unsigned* ar0 = reinterpret_cast<const unsigned*>(
+                    As + ra_local * HC2_PADK + kc);
+                const unsigned* ar1 = reinterpret_cast<const unsigned*>(
+                    As + (ra_local + 8) * HC2_PADK + kc);
+                const unsigned a0 = ar0[0], a2 = ar0[4];
+                const unsigned a1 = ar1[0], a3 = ar1[4];
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const unsigned* br = reinterpret_cast<const unsigned*>(
+                        Ws + (jsplit * 16 + nt * 8 + cr) * HC2_PADK + kc);
+                    hc2_mma_bf16_m16n8k16(&acc[nt * 4], a0, a1, a2, a3,
+                                          br[0], br[4]);
+                }
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int j = jtile + jsplit * 16 + nt * 8 + cc;
+                const int col = c * h + j;
+                if (ra_glob < t) {
+                    const unsigned nv = *reinterpret_cast<const unsigned*>(
+                        normed + (size_t)ra_glob * (size_t)width + col);
+                    const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                    float u0 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 0]));
+                    float u1 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 1]));
+                    mix_acc[nt * 4 + 0] += (1.0f / (1.0f + __expf(-u0)))
+                        * __bfloat162float(nh[0]);
+                    mix_acc[nt * 4 + 1] += (1.0f / (1.0f + __expf(-u1)))
+                        * __bfloat162float(nh[1]);
+                }
+                if (rb_glob < t) {
+                    const unsigned nv = *reinterpret_cast<const unsigned*>(
+                        normed + (size_t)rb_glob * (size_t)width + col);
+                    const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                    float u0 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 2]));
+                    float u1 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 3]));
+                    mix_acc[nt * 4 + 2] += (1.0f / (1.0f + __expf(-u0)))
+                        * __bfloat162float(nh[0]);
+                    mix_acc[nt * 4 + 3] += (1.0f / (1.0f + __expf(-u1)))
+                        * __bfloat162float(nh[1]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int j = jtile + jsplit * 16 + nt * 8 + cc;
+            if (ra_glob < t) {
+                __nv_bfloat162 o = __floats2bfloat162_rn(
+                    mix_acc[nt * 4 + 0] * inv, mix_acc[nt * 4 + 1] * inv);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    mixed + (size_t)ra_glob * (size_t)h + j) = o;
+            }
+            if (rb_glob < t) {
+                __nv_bfloat162 o = __floats2bfloat162_rn(
+                    mix_acc[nt * 4 + 2] * inv, mix_acc[nt * 4 + 3] * inv);
+                *reinterpret_cast<__nv_bfloat162*>(
+                    mixed + (size_t)rb_glob * (size_t)h + j) = o;
+            }
+        }
+    }
+}
+
+// Fused HC up+mix v4: блок 32 строк × 32 j, 8 варпов (2 группы строк ×
+// 4 j-половины по 8 колонок), shared 33792 Б → 2–3 блока/SM.
+extern "C" __global__ void hc_up_mix_tile32_bf16_f32(
+    const float* __restrict__ ds,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ mixed,
+    int t, int h, int hc, int lr, int j_iters)
+{
+    extern __shared__ __align__(16) unsigned char hc4_smem[];
+    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(hc4_smem);
+    __nv_bfloat16* Ws = As + 32 * HC2_PADK;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rg = warp >> 2;            // 0..1 группа 16 строк
+    const int jsplit = warp & 3;         // 0..3 по 8 j-колонок
+    const int row0 = blockIdx.x * 32;
+    const int jb0 = blockIdx.y * j_iters * 32;
+    if (row0 >= t || lr != 256) return;
+    const int width = hc * h;
+    for (int i = tid; i < 32 * 256 / 4; i += 256) {
+        const int r = i >> 6;
+        const int c4 = (i & 63) << 2;
+        const int gr = row0 + r;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (gr < t) {
+            v = *reinterpret_cast<const float4*>(
+                ds + (size_t)gr * (size_t)lr + c4);
+        }
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<unsigned*>(&h0);
+        u.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(As + r * HC2_PADK + c4) = u;
+    }
+    __syncthreads();
+    const int cr = lane >> 2;
+    const int cc = (lane & 3) * 2;
+    const int ra_local = rg * 16 + cr;
+    const int ra_glob = row0 + ra_local;
+    const int rb_glob = ra_glob + 8;
+    const float inv = 1.0f / (float)hc;
+    for (int jt = 0; jt < j_iters; ++jt) {
+        const int jtile = jb0 + jt * 32;
+        if (jtile >= h) break;
+        float mix_acc[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) mix_acc[i] = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            for (int i = tid; i < 32 * 32; i += 256) {
+                const int wr = i >> 5;
+                const int k0 = (i & 31) << 3;
+                const uint4 u = *reinterpret_cast<const uint4*>(
+                    w + (size_t)(c * h + jtile + wr) * (size_t)lr + k0);
+                *reinterpret_cast<uint4*>(Ws + wr * HC2_PADK + k0) = u;
+            }
+            __syncthreads();
+            float acc[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[i] = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 256; ks += 16) {
+                const int kc = ks + cc;
+                const unsigned* ar0 = reinterpret_cast<const unsigned*>(
+                    As + ra_local * HC2_PADK + kc);
+                const unsigned* ar1 = reinterpret_cast<const unsigned*>(
+                    As + (ra_local + 8) * HC2_PADK + kc);
+                const unsigned a0 = ar0[0], a2 = ar0[4];
+                const unsigned a1 = ar1[0], a3 = ar1[4];
+                const unsigned* br = reinterpret_cast<const unsigned*>(
+                    Ws + (jsplit * 8 + cr) * HC2_PADK + kc);
+                hc2_mma_bf16_m16n8k16(acc, a0, a1, a2, a3, br[0], br[4]);
+            }
+            const int j = jtile + jsplit * 8 + cc;
+            const int col = c * h + j;
+            if (ra_glob < t) {
+                const unsigned nv = *reinterpret_cast<const unsigned*>(
+                    normed + (size_t)ra_glob * (size_t)width + col);
+                const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                float u0 = __bfloat162float(__float2bfloat16_rn(acc[0]));
+                float u1 = __bfloat162float(__float2bfloat16_rn(acc[1]));
+                mix_acc[0] += (1.0f / (1.0f + __expf(-u0))) * __bfloat162float(nh[0]);
+                mix_acc[1] += (1.0f / (1.0f + __expf(-u1))) * __bfloat162float(nh[1]);
+            }
+            if (rb_glob < t) {
+                const unsigned nv = *reinterpret_cast<const unsigned*>(
+                    normed + (size_t)rb_glob * (size_t)width + col);
+                const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                float u0 = __bfloat162float(__float2bfloat16_rn(acc[2]));
+                float u1 = __bfloat162float(__float2bfloat16_rn(acc[3]));
+                mix_acc[2] += (1.0f / (1.0f + __expf(-u0))) * __bfloat162float(nh[0]);
+                mix_acc[3] += (1.0f / (1.0f + __expf(-u1))) * __bfloat162float(nh[1]);
+            }
+            __syncthreads();
+        }
+        const int j = jtile + jsplit * 8 + cc;
+        if (ra_glob < t) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(
+                mix_acc[0] * inv, mix_acc[1] * inv);
+            *reinterpret_cast<__nv_bfloat162*>(
+                mixed + (size_t)ra_glob * (size_t)h + j) = o;
+        }
+        if (rb_glob < t) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(
+                mix_acc[2] * inv, mix_acc[3] * inv);
+            *reinterpret_cast<__nv_bfloat162*>(
+                mixed + (size_t)rb_glob * (size_t)h + j) = o;
+        }
+    }
+}
+
 // HC mix: bf16 mix (up-GEMM выход в bf16) + bf16 normed → f32 mixed.
 extern "C" __global__ void hc_mix_sigmoid_sum_bf16mix_f32(
     const __nv_bfloat16* __restrict__ mix,
@@ -1030,5 +1407,139 @@ extern "C" __global__ void hc_inject_add_bf16res_norm_f32(
         nv.x = *reinterpret_cast<unsigned*>(&h0);
         nv.y = *reinterpret_cast<unsigned*>(&h1);
         *reinterpret_cast<uint2*>(nrow_out + i) = nv;
+    }
+}
+
+// Fused HC up+mix (bf16 mma): M=64 токена × N=64 колонки, 4 группы c;
+// пишет bf16 mixed без материализации mix [t, 4h].
+__device__ __forceinline__ void hcf_mma_bf16_m16n8k16(
+    float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+extern "C" __global__ void hc_up_mix_fused_m64n64_bf16_f32(
+    const float* __restrict__ ds,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ normed,
+    __nv_bfloat16* __restrict__ mixed,
+    int t, int h, int hc, int lr)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = blockIdx.x * 64;
+    const int jt = blockIdx.y * 64;
+    if (m0 >= t || jt >= h || lr != 256) return;
+    const int width = hc * h;
+    extern __shared__ __align__(16) unsigned char hcf_smem[];
+    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(hcf_smem);          // [64][264]
+    __nv_bfloat16* Ws = As + 64 * 264;                                       // [64][264]
+    __nv_bfloat16* Ns = Ws + 64 * 264;                                       // [64][72]
+    // A = ds[m0..m0+64, 0..256] f32 -> bf16
+    for (int i = tid; i < 64 * 64; i += 512) {
+        const int r = i >> 6;
+        const int c4 = (i & 63) << 2;
+        const int gr = m0 + r;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (gr < t) {
+            v = *reinterpret_cast<const float4*>(ds + (size_t)gr * (size_t)lr + c4);
+        }
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<unsigned*>(&h0);
+        u.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(As + r * 264 + c4) = u;
+    }
+    __syncthreads();
+    const int cr = lane >> 2;
+    const int cc = (lane & 3) * 2;
+    const int mg = warp >> 2;
+    const int ng = warp & 3;
+    const int ra_local = mg * 16 + cr;
+    const int ra_glob = m0 + ra_local;
+    const int rb_glob = ra_glob + 8;
+    float mix_acc[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) mix_acc[i] = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        // W tile [64 cols, 256 bf16] for this c
+        for (int i = tid; i < 64 * 32; i += 512) {
+            const int wr = i >> 5;
+            const int k8 = (i & 31) << 3;
+            const uint4 u = *reinterpret_cast<const uint4*>(
+                w + (size_t)(c * h + jt + wr) * 256 + k8);
+            *reinterpret_cast<uint4*>(Ws + wr * 264 + k8) = u;
+        }
+        // N tile [64 rows, 64 cols] for this c
+        {
+            const int r = tid >> 3;
+            const int c8 = (tid & 7) << 3;
+            uint4 u = make_uint4(0, 0, 0, 0);
+            const int gr = m0 + r;
+            if (gr < t) {
+                u = *reinterpret_cast<const uint4*>(
+                    normed + (size_t)gr * (size_t)width + (size_t)(c * h + jt + c8));
+            }
+            *reinterpret_cast<uint4*>(Ns + r * 72 + c8) = u;
+        }
+        __syncthreads();
+        float acc[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 256; ks += 16) {
+            const int kc = ks + cc;
+            const unsigned* ar0 = reinterpret_cast<const unsigned*>(As + ra_local * 264 + kc);
+            const unsigned* ar1 = reinterpret_cast<const unsigned*>(As + (ra_local + 8) * 264 + kc);
+            const unsigned a0 = ar0[0], a2 = ar0[4];
+            const unsigned a1 = ar1[0], a3 = ar1[4];
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int wr = ng * 16 + nt * 8 + cr;
+                const unsigned* br = reinterpret_cast<const unsigned*>(Ws + wr * 264 + kc);
+                hcf_mma_bf16_m16n8k16(&acc[nt * 4], a0, a1, a2, a3, br[0], br[4]);
+            }
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int j = ng * 16 + nt * 8 + cc;
+            if (ra_glob < t) {
+                const unsigned nv = *reinterpret_cast<const unsigned*>(Ns + ra_local * 72 + j);
+                const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                float u0 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 0]));
+                float u1 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 1]));
+                mix_acc[nt * 4 + 0] += (1.0f / (1.0f + __expf(-u0))) * __bfloat162float(nh[0]);
+                mix_acc[nt * 4 + 1] += (1.0f / (1.0f + __expf(-u1))) * __bfloat162float(nh[1]);
+            }
+            if (rb_glob < t) {
+                const unsigned nv = *reinterpret_cast<const unsigned*>(Ns + (ra_local + 8) * 72 + j);
+                const __nv_bfloat16* nh = reinterpret_cast<const __nv_bfloat16*>(&nv);
+                float u0 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 2]));
+                float u1 = __bfloat162float(__float2bfloat16_rn(acc[nt * 4 + 3]));
+                mix_acc[nt * 4 + 2] += (1.0f / (1.0f + __expf(-u0))) * __bfloat162float(nh[0]);
+                mix_acc[nt * 4 + 3] += (1.0f / (1.0f + __expf(-u1))) * __bfloat162float(nh[1]);
+            }
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / (float)hc;
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int j = jt + ng * 16 + nt * 8 + cc;
+        if (ra_glob < t) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(mix_acc[nt * 4 + 0] * inv, mix_acc[nt * 4 + 1] * inv);
+            *reinterpret_cast<__nv_bfloat162*>(mixed + (size_t)ra_glob * (size_t)h + j) = o;
+        }
+        if (rb_glob < t) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(mix_acc[nt * 4 + 2] * inv, mix_acc[nt * 4 + 3] * inv);
+            *reinterpret_cast<__nv_bfloat162*>(mixed + (size_t)rb_glob * (size_t)h + j) = o;
+        }
     }
 }

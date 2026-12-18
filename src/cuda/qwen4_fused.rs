@@ -442,7 +442,7 @@ macro_rules! cuda_backend_qwen4_fused {
             y: &Tensor,
             eps: f32,
         ) -> Result<bool, BackendError> {
-            if !is_cuda_f32(x) || !is_cuda_f32(z) || !is_cuda_f32(w) {
+            if !is_cuda_f32(w) {
                 return Ok(false);
             }
             let Some(yb) = y.as_cuda_bf16_rows_opt() else {
@@ -457,6 +457,57 @@ macro_rules! cuda_backend_qwen4_fused {
                 return Ok(false);
             }
             let rows = x.numel() / hd;
+            let x_bf = x.as_cuda_bf16_rows_opt();
+            let z_bf = z.as_cuda_bf16_rows_opt();
+            let z_f16 = z.as_cuda_f16_rows_opt();
+            if x_bf.is_some() && z_bf.is_some() && hd == 128 {
+                let f = self.function("gdn_norm_sigmoid_bf16io_f32")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (rows as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let hd32 = hd as i32;
+                let mut la = self.launcher(&f);
+                la.arg(x_bf.unwrap());
+                la.arg(z_bf.unwrap());
+                la.arg(w.as_cuda());
+                la.arg(yb);
+                la.arg(&hd32);
+                la.arg(&eps);
+                unsafe { la.launch(cfg) }.map_err(map_err)?;
+                return Ok(true);
+            }
+            if hd == 128 && is_cuda_f32(x) && (is_cuda_f32(z) || z_bf.is_some() || z_f16.is_some()) {
+                let zmode = if z_bf.is_some() { 1 } else if z_f16.is_some() { 2 } else { 0 };
+                let f = self.function("gdn_norm_sigmoid_bf16_multirow_f32")?;
+                let cfg = LaunchConfig {
+                    grid_dim: (rows.div_ceil(8) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let (rows32, eps) = (rows as i32, eps);
+                let zbf32 = zmode;
+                let mut la = self.launcher(&f);
+                la.arg(x.as_cuda());
+                if let Some(zb) = z_bf {
+                    la.arg(zb);
+                } else if let Some(zf) = z_f16 {
+                    la.arg(zf);
+                } else {
+                    la.arg(z.as_cuda());
+                }
+                la.arg(w.as_cuda());
+                la.arg(yb);
+                la.arg(&rows32);
+                la.arg(&eps);
+                la.arg(&zbf32);
+                unsafe { la.launch(cfg) }.map_err(map_err)?;
+                return Ok(true);
+            }
+            if !is_cuda_f32(x) || !is_cuda_f32(z) {
+                return Ok(false);
+            }
             let f = self.function("gdn_norm_sigmoid_bf16_f32")?;
             let cfg = LaunchConfig {
                 grid_dim: (rows as u32, 1, 1),
@@ -542,15 +593,23 @@ macro_rules! cuda_backend_qwen4_fused {
             {
                 return Ok(false);
             }
-            let f = self.function("rmsnorm_rope_head_f32")?;
+            let hpb = if heads % 4 == 0 {
+                4usize
+            } else if heads % 2 == 0 {
+                2usize
+            } else {
+                1usize
+            };
+            let f = self.function("rmsnorm_rope_head_multi_f32")?;
             let cfg = LaunchConfig {
-                grid_dim: ((rows * heads) as u32, 1, 1),
-                block_dim: (64, 1, 1),
+                grid_dim: (rows as u32, (heads / hpb) as u32, 1),
+                block_dim: ((64 * hpb) as u32, 1, 1),
                 shared_mem_bytes: 0,
             };
             let (r32, h32, d32, rot32) =
                 (rows as i32, heads as i32, hd as i32, rot as i32);
             let one32 = i32::from(one_plus);
+            let hpb32 = hpb as i32;
             let mut la = self.launcher(&f);
             la.arg(x.as_cuda());
             la.arg(w.as_cuda());
@@ -563,6 +622,88 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&rot32);
             la.arg(&eps);
             la.arg(&one32);
+            la.arg(&hpb32);
+            let is32 = (heads * hd) as i32;
+            let io32 = 0i32;
+            la.arg(&is32);
+            la.arg(&io32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
+            Ok(true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn rmsnorm_rope_head_strided(
+            &self,
+            x: &Tensor,
+            w: &Tensor,
+            cos: &Tensor,
+            sin: &Tensor,
+            y: &Tensor,
+            rows: usize,
+            heads: usize,
+            hd: usize,
+            rot: usize,
+            eps: f32,
+            one_plus: bool,
+            in_stride: usize,
+            in_off: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(x)
+                || !is_cuda_f32(w)
+                || !is_cuda_f32(cos)
+                || !is_cuda_f32(sin)
+                || !is_cuda_f32(y)
+            {
+                return Ok(false);
+            }
+            if rows == 0 || heads == 0 || hd == 0 || hd > 256 || rot > hd
+                || in_stride < heads * hd || in_off + heads * hd > in_stride
+            {
+                return Ok(false);
+            }
+            let half = rot / 2;
+            if x.numel() < rows * in_stride
+                || y.numel() < rows * heads * hd
+                || w.numel() < heads * hd
+                || cos.numel() < rows * half
+                || sin.numel() < rows * half
+            {
+                return Ok(false);
+            }
+            let hpb = if heads % 4 == 0 {
+                4usize
+            } else if heads % 2 == 0 {
+                2usize
+            } else {
+                1usize
+            };
+            let f = self.function("rmsnorm_rope_head_multi_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, (heads / hpb) as u32, 1),
+                block_dim: ((64 * hpb) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (r32, h32, d32, rot32) =
+                (rows as i32, heads as i32, hd as i32, rot as i32);
+            let one32 = i32::from(one_plus);
+            let hpb32 = hpb as i32;
+            let is32 = in_stride as i32;
+            let io32 = in_off as i32;
+            let mut la = self.launcher(&f);
+            la.arg(x.as_cuda());
+            la.arg(w.as_cuda());
+            la.arg(cos.as_cuda());
+            la.arg(sin.as_cuda());
+            la.arg(y.as_cuda());
+            la.arg(&r32);
+            la.arg(&h32);
+            la.arg(&d32);
+            la.arg(&rot32);
+            la.arg(&eps);
+            la.arg(&one32);
+            la.arg(&hpb32);
+            la.arg(&is32);
+            la.arg(&io32);
             unsafe { la.launch(cfg) }.map_err(map_err)?;
             Ok(true)
         }
@@ -585,7 +726,9 @@ macro_rules! cuda_backend_qwen4_fused {
             hv: usize,
             eps: f32,
         ) -> Result<Option<(Tensor, Tensor)>, BackendError> {
-            if !is_cuda_f32(proj)
+            let proj_bf = proj.as_cuda_bf16_rows_opt();
+            let proj_f16 = proj.as_cuda_f16_rows_opt();
+            if (!is_cuda_f32(proj) && proj_bf.is_none() && proj_f16.is_none())
                 || !is_cuda_f32(conv_w)
                 || !is_cuda_f32(conv_state)
                 || !is_cuda_f32(ssm_state)
@@ -609,6 +752,66 @@ macro_rules! cuda_backend_qwen4_fused {
             if shv != hv || vdim != k_dim || skd != k_dim || !vdim.is_multiple_of(16) || vdim > 512 {
                 return Ok(None);
             }
+            let use_tile_pre = vdim == 128 && vdim % 32 == 0 && t >= 32;
+            if (proj_bf.is_some() || proj_f16.is_some())
+                && (!use_tile_pre || vdim != 128 || conv_dim % 4 != 0)
+            {
+                return Ok(None);
+            }
+            // Fused prefill: conv+silu+l2norm+delta одним ядром без y [t,c]
+            // (экспериментально: медленнее раздельного conv+chunked-delta).
+            if std::env::var("QWEN4_GDN_FUSED").is_ok()
+                && proj_bf.is_none()
+                && use_tile_pre
+                && nk % k_dim == 0
+                && conv_dim == 2 * nk + hv * vdim
+                && conv_k >= 2
+                && conv_k <= 8
+            {
+                let hk_local = nk / k_dim;
+                if hk_local == 0 || hv % hk_local != 0 {
+                    return Ok(None);
+                }
+                let out = self.empty(vec![t, hv, vdim])?;
+                let nc = self.empty(vec![conv_dim, conv_k - 1])?;
+                let smem = (2 * 16 * 8 * 20
+                    + 16 * vdim
+                    + 16 * 2
+                    + (16 + conv_k - 1) * 3 * vdim
+                    + 3 * vdim * conv_k)
+                    * 4;
+                let f = self.function("gdn_qwen4_conv_delta_fused_f32")?;
+                let _ = f.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (hv as u32, (vdim / 64).max(1) as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: smem as u32,
+                };
+                let (t32, hk32, hv32, s32) = (t as i32, hk_local as i32, hv as i32, vdim as i32);
+                let (nk32, cd32, ck32) = (nk as i32, conv_dim as i32, conv_k as i32);
+                let mut la = self.launcher(&f);
+                la.arg(proj.as_cuda());
+                la.arg(conv_w.as_cuda());
+                la.arg(conv_state.as_cuda());
+                la.arg(ssm_state.as_cuda());
+                la.arg(ssm_out.as_cuda());
+                la.arg(g.as_cuda());
+                la.arg(beta.as_cuda());
+                la.arg(nc.as_cuda());
+                la.arg(out.as_cuda());
+                la.arg(&t32);
+                la.arg(&hk32);
+                la.arg(&hv32);
+                la.arg(&s32);
+                la.arg(&nk32);
+                la.arg(&cd32);
+                la.arg(&ck32);
+                unsafe { la.launch(cfg) }.map_err(map_err)?;
+                return Ok(Some((out, nc)));
+            }
             let nv = hv * vdim;
             if conv_dim < 2 * nk + nv || !nk.is_multiple_of(k_dim) {
                 return Ok(None);
@@ -625,18 +828,139 @@ macro_rules! cuda_backend_qwen4_fused {
             {
                 return Ok(None);
             }
+            // Fused prefill (conv1d+silu+state + l2norm + chunked delta) одним
+            // ядром по proj: без промежуточного y [t,conv_dim] и отдельного
+            // conv-ядра. Численно совпадает с conv_v2 + chunked delta.
+            let out_bf16_env = std::env::var("QWEN4_GDN_BF16")
+                .map(|v| v != "0" && v != "off")
+                .unwrap_or(false);
+            let convfuse = use_tile_pre
+                && conv_k == 4
+                && k_dim == 128
+                && vdim == 128
+                && conv_dim == 2 * nk + nv
+                && !out_bf16_env
+                && std::env::var("QWEN4_GDN_CONVFUSE")
+                    .map(|v| v != "0" && v != "off")
+                    .unwrap_or(true);
+            if proj_f16.is_some() && !convfuse {
+                return Ok(None);
+            }
+            if convfuse {
+                let out = self.empty(vec![t, hv, vdim])?;
+                let ns = self.empty(vec![conv_dim, 3])?;
+                let smem = (4608 + 4224 + 8448 + 2304 + 2176 + 96 + 2048 + 1152) * 4;
+                let proj_mode = if proj_bf.is_some() {
+                    1i32
+                } else if proj_f16.is_some() {
+                    2i32
+                } else {
+                    0i32
+                };
+                let kernel_name = match proj_mode {
+                    1 => "gdn_qwen4_delta_chunk_tf32_bf16",
+                    2 => "gdn_qwen4_delta_chunk_tf32_f16",
+                    _ => "gdn_qwen4_delta_chunk_tf32",
+                };
+                let fc = self.function(kernel_name)?;
+                let _ = fc.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (hv as u32, (vdim / 64).max(1) as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: smem as u32,
+                };
+                let (t32, hk32, hv32, s32) = (t as i32, hk as i32, hv as i32, vdim as i32);
+                let (qo32, ko32, vo32, ins32) =
+                    (0i32, nk as i32, (2 * nk) as i32, conv_dim as i32);
+                let use_conv = 1i32;
+                let (cd32, ck32) = (conv_dim as i32, conv_k as i32);
+                let pbf32 = proj_mode;
+                let mut lc = self.launcher(&fc);
+                if let Some(pb) = proj_bf {
+                    lc.arg(pb);
+                } else if let Some(pf) = proj_f16 {
+                    lc.arg(pf);
+                } else {
+                    lc.arg(proj.as_cuda());
+                }
+                lc.arg(g.as_cuda());
+                lc.arg(beta.as_cuda());
+                lc.arg(ssm_state.as_cuda());
+                lc.arg(ssm_out.as_cuda());
+                lc.arg(out.as_cuda());
+                lc.arg(&t32);
+                lc.arg(&hk32);
+                lc.arg(&hv32);
+                lc.arg(&s32);
+                lc.arg(&qo32);
+                lc.arg(&ko32);
+                lc.arg(&vo32);
+                lc.arg(&ins32);
+                lc.arg(&use_conv);
+                if let Some(pb) = proj_bf {
+                    lc.arg(pb);
+                } else if let Some(pf) = proj_f16 {
+                    lc.arg(pf);
+                } else {
+                    lc.arg(proj.as_cuda());
+                }
+                lc.arg(conv_w.as_cuda());
+                lc.arg(conv_state.as_cuda());
+                lc.arg(ns.as_cuda());
+                lc.arg(&cd32);
+                lc.arg(&ck32);
+                lc.arg(&pbf32);
+                unsafe { lc.launch(cfg) }.map_err(map_err)?;
+                let _ = eps;
+                return Ok(Some((out, ns)));
+            }
             // 1) conv+silu + новый conv-стейт
-            let y = self.empty(vec![t, conv_dim])?;
+            let used_y_bf16 = proj_bf.is_some();
+            let y = if used_y_bf16 {
+                <Self as Backend>::empty_bf16_rows(self, vec![t, conv_dim])?
+            } else {
+                self.empty(vec![t, conv_dim])?
+            };
             let ns = self.empty(vec![conv_dim, conv_k - 1])?;
-            let fa = self.function("gdn_qwen4_conv_silu_state_f32")?;
-            let total = t * conv_dim + conv_dim * (conv_k - 1);
-            let cfg_a = LaunchConfig::for_num_elems(total as u32);
+            let conv_v2 = conv_dim % 4 == 0 && conv_dim >= 4 && conv_k >= 2;
+            let fa = self.function(if proj_bf.is_some() {
+                "gdn_qwen4_conv_silu_state_v2_bf16"
+            } else if conv_v2 {
+                "gdn_qwen4_conv_silu_state_v2_f32"
+            } else {
+                "gdn_qwen4_conv_silu_state_f32"
+            })?;
             let (t32, c32, k32) = (t as i32, conv_dim as i32, conv_k as i32);
+            let cfg_a = if conv_v2 {
+                LaunchConfig {
+                    grid_dim: (
+                        (t + conv_k - 1) as u32,
+                        ((conv_dim / 4 + 255) / 256) as u32,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }
+            } else {
+                let total = t * conv_dim + conv_dim * (conv_k - 1);
+                LaunchConfig::for_num_elems(total as u32)
+            };
             let mut la = self.launcher(&fa);
-            la.arg(proj.as_cuda());
+            if let Some(pb) = proj_bf {
+                la.arg(pb);
+            } else {
+                la.arg(proj.as_cuda());
+            }
             la.arg(conv_w.as_cuda());
             la.arg(conv_state.as_cuda());
-            la.arg(y.as_cuda());
+            if used_y_bf16 {
+                la.arg(y.as_cuda_bf16_rows());
+            } else {
+                la.arg(y.as_cuda());
+            }
             la.arg(ns.as_cuda());
             la.arg(&t32);
             la.arg(&c32);
@@ -657,12 +981,77 @@ macro_rules! cuda_backend_qwen4_fused {
                 let segs = 2 * hk;
                 self.gdn_l2norm_rows(&y, &y, t, k_dim, segs, conv_dim, 1e-6)?;
             }
-            // 3) delta-rule по упакованному q|k|v, ssm на месте
-            let out = self.empty(vec![t, hv, vdim])?;
+            // 3) delta-rule по упакованному q|k|v, ssm на месте.
+            // Prefill (tile) пишет out bf16 (norm читает bf16) даже при f32 proj.
+            let out_bf16 = used_y_bf16
+                || (use_tile_pre
+                    && conv_dim % 4 == 0
+                    && std::env::var("QWEN4_GDN_BF16").is_ok());
+            let out = if out_bf16 {
+                <Self as Backend>::empty_bf16_rows(self, vec![t, hv, vdim])?
+            } else {
+                self.empty(vec![t, hv, vdim])?
+            };
             let (hk32, hv32, s32) = (hk as i32, hv as i32, vdim as i32);
             let (qo, ko, vo, ins) = (0i32, nk as i32, (2 * nk) as i32, conv_dim as i32);
             let use_v2 = vdim == 128 && vdim % 32 == 0;
-            let fb = self.function(if use_tile {
+            let use_chunk = use_tile
+                && !used_y_bf16
+                && out_bf16 == false
+                && vdim == 128
+                && std::env::var("QWEN4_GDN_CHUNK")
+                    .map(|v| v != "0" && v != "off")
+                    .unwrap_or(true);
+            if use_chunk {
+                let smem = (4608 + 4224 + 8448 + 2304 + 2176 + 96 + 2048 + 1152) * 4;
+                let fc = self.function("gdn_qwen4_delta_chunk_tf32")?;
+                let _ = fc.set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    smem as i32,
+                );
+                let cfg = LaunchConfig {
+                    grid_dim: (hv as u32, (vdim / 64).max(1) as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: smem as u32,
+                };
+                let (t32, hk32, hv32, s32) = (t as i32, hk as i32, hv as i32, vdim as i32);
+                let (qo32, ko32, vo32, ins32) =
+                    (0i32, nk as i32, (2 * nk) as i32, conv_dim as i32);
+                let mut lc = self.launcher(&fc);
+                lc.arg(y.as_cuda());
+                lc.arg(g.as_cuda());
+                lc.arg(beta.as_cuda());
+                lc.arg(ssm_state.as_cuda());
+                lc.arg(ssm_out.as_cuda());
+                lc.arg(out.as_cuda());
+                lc.arg(&t32);
+                lc.arg(&hk32);
+                lc.arg(&hv32);
+                lc.arg(&s32);
+                lc.arg(&qo32);
+                lc.arg(&ko32);
+                lc.arg(&vo32);
+                lc.arg(&ins32);
+                let use_conv = 0i32;
+                let (cd32, ck32) = (conv_dim as i32, conv_k as i32);
+                lc.arg(&use_conv);
+                lc.arg(y.as_cuda());
+                lc.arg(y.as_cuda());
+                lc.arg(y.as_cuda());
+                lc.arg(ns.as_cuda());
+                lc.arg(&cd32);
+                lc.arg(&ck32);
+                let pbf32 = 0i32;
+                lc.arg(&pbf32);
+                unsafe { lc.launch(cfg) }.map_err(map_err)?;
+                let _ = eps;
+                return Ok(Some((out, ns)));
+            }
+            let fb = self.function(if use_tile && used_y_bf16 {
+                "gdn_qwen4_delta_packed_v2_tile_bf16_f32"
+            } else if use_tile && out_bf16 {
+                "gdn_qwen4_delta_packed_v2_tile_bf16out_f32"
+            } else if use_tile {
                 "gdn_qwen4_delta_packed_v2_tile_f32"
             } else if use_v2 {
                 "gdn_qwen4_delta_packed_v2_f32"
@@ -670,10 +1059,16 @@ macro_rules! cuda_backend_qwen4_fused {
                 "gdn_qwen4_delta_packed_f32"
             })?;
             let cfg_b = if use_tile {
+                // 16 варпов (512 потоков) × 4 строки = 64 строки состояния
+                // на блок: q/k-чтение из y дублируется вдвое меньше.
+                let rows_per_blk = 64usize;
+                let nwarps = rows_per_blk / 4;
                 LaunchConfig {
-                    grid_dim: (hv as u32, (vdim / 32) as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: (16 * 3 * vdim * 4 + 16 * 2 * 4) as u32,
+                    grid_dim: (hv as u32, (vdim / rows_per_blk).max(1) as u32, 1),
+                    block_dim: ((nwarps * 32) as u32, 1, 1),
+                    shared_mem_bytes: (16 * 2 * 8 * 20 * 4
+                        + 16 * vdim * 4
+                        + 16 * 2 * 4) as u32,
                 }
             } else if use_v2 {
                 LaunchConfig {
@@ -689,12 +1084,20 @@ macro_rules! cuda_backend_qwen4_fused {
                 }
             };
             let mut lb = self.launcher(&fb);
-            lb.arg(y.as_cuda());
+            if used_y_bf16 {
+                lb.arg(y.as_cuda_bf16_rows());
+            } else {
+                lb.arg(y.as_cuda());
+            }
             lb.arg(g.as_cuda());
             lb.arg(beta.as_cuda());
             lb.arg(ssm_state.as_cuda());
             lb.arg(ssm_out.as_cuda());
-            lb.arg(out.as_cuda());
+            if out_bf16 {
+                lb.arg(out.as_cuda_bf16_rows());
+            } else {
+                lb.arg(out.as_cuda());
+            }
             lb.arg(&t32);
             lb.arg(&hk32);
             lb.arg(&hv32);
@@ -1114,14 +1517,24 @@ macro_rules! cuda_backend_qwen4_fused {
             {
                 return Ok(false);
             }
-            let smem = 2 * 32 * 264 * 2;
-            let f = self.function("hc_up_mix_tile_bf16_f32")?;
+            let j_iters = if h % 128 == 0 { 4 } else if h % 64 == 0 { 2 } else { 1 };
+            let smem = 64 * 264 * 2 + 32 * 264 * 2;
+            let f = self.function("hc_up_mix_tile64_bf16_f32")?;
+            let _ = f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                smem as i32,
+            );
             let cfg = LaunchConfig {
-                grid_dim: ((t.div_ceil(32)) as u32, (h / 32) as u32, 1),
-                block_dim: (64, 1, 1),
+                grid_dim: (
+                    t.div_ceil(64) as u32,
+                    (h / (j_iters * 32)) as u32,
+                    1,
+                ),
+                block_dim: (256, 1, 1),
                 shared_mem_bytes: smem as u32,
             };
-            let (t32, h32, hc32, lr32) = (t as i32, h as i32, hc as i32, lr as i32);
+            let (t32, h32, hc32, lr32, ji32) =
+                (t as i32, h as i32, hc as i32, lr as i32, j_iters as i32);
             let mut la = self.launcher(&f);
             la.arg(ds.as_cuda());
             la.arg(wb);
@@ -1131,6 +1544,7 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&h32);
             la.arg(&hc32);
             la.arg(&lr32);
+            la.arg(&ji32);
             unsafe { la.launch(cfg) }.map_err(map_err)?;
             Ok(true)
         }
@@ -1200,6 +1614,26 @@ macro_rules! cuda_backend_qwen4_fused {
             Ok(Some(y))
         }
 
+        fn cast_to_f16_rows(&self, x: &Tensor) -> Result<Option<Tensor>, BackendError> {
+            if x.as_cuda_f16_rows_opt().is_some() {
+                return Ok(Some(x.clone()));
+            }
+            let Some(xb) = x.as_cuda_bf16_rows_opt() else {
+                return Ok(None);
+            };
+            let n = x.numel();
+            let y = self.empty_f16_rows_impl(x.shape().to_vec())?;
+            let f = self.function("cast_bf16_f16")?;
+            let cfg = LaunchConfig::for_num_elems(n as u32);
+            let n32 = n as i32;
+            let mut la = self.launcher(&f);
+            la.arg(xb);
+            la.arg(y.as_cuda_f16_rows());
+            la.arg(&n32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(Some(y))
+        }
+
         fn zero_in_place(&self, t: &Tensor) -> Result<bool, BackendError> {
             if !is_cuda_f32(t) {
                 return Ok(false);
@@ -1232,6 +1666,290 @@ macro_rules! cuda_backend_qwen4_fused {
                 return Ok(false);
             }
             self.gemm_nt_bf16_out_impl(a, wb, cb, m, k, n)?;
+            Ok(true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn hc_inject_add_bf16res_inv_fromx(
+            &self,
+            x: &Tensor,
+            inject_w: &Tensor,
+            block: &Tensor,
+            cur_norm_w: &Tensor,
+            out: &Tensor,
+            inv_out: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            eps: f32,
+            next_eps: f32,
+        ) -> Result<bool, BackendError> {
+            let Some(xb) = x.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let TensorInner::CudaBF16Rows(ib) = &inject_w.inner else {
+                return Ok(false);
+            };
+            let Some(ob) = out.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            if !is_cuda_f32(block)
+                || !is_cuda_f32(cur_norm_w)
+                || !is_cuda_f32(inv_out)
+                || t == 0
+                || h != 2048
+                || hc != 4
+            {
+                return Ok(false);
+            }
+            let width = hc * h;
+            if inject_w.shape() != [hc, width]
+                || cur_norm_w.numel() < width
+                || x.numel() < t * width
+                || out.numel() < t * width
+                || inv_out.shape() != [t, hc]
+                || block.numel() < t * h
+            {
+                return Ok(false);
+            }
+            let f = self.function("hc_inject_add_bf16res_inv_fromx_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (t as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (t32, h32, hc32) = (t as i32, h as i32, hc as i32);
+            let mut la = self.launcher(&f);
+            la.arg(xb);
+            la.arg(ib);
+            la.arg(block.as_cuda());
+            la.arg(cur_norm_w.as_cuda());
+            la.arg(ob);
+            la.arg(inv_out.as_cuda());
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&eps);
+            la.arg(&next_eps);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn hc_down_fromx_ds(
+            &self,
+            x: &Tensor,
+            inv_rms: &Tensor,
+            norm_w: &Tensor,
+            w_down: &Tensor,
+            ds: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            scale: f32,
+        ) -> Result<bool, BackendError> {
+            let Some(xb) = x.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let TensorInner::CudaBF16Rows(wb) = &w_down.inner else {
+                return Ok(false);
+            };
+            if !is_cuda_f32(inv_rms)
+                || !is_cuda_f32(norm_w)
+                || !is_cuda_f32(ds)
+                || t == 0
+                || h != 2048
+                || hc != 4
+            {
+                return Ok(false);
+            }
+            let width = hc * h;
+            if w_down.shape().len() != 2
+                || w_down.shape()[0] != 256
+                || w_down.shape()[1] != width
+                || x.shape() != [t, width]
+                || ds.shape() != [t, 256]
+                || inv_rms.numel() < t * hc
+                || norm_w.numel() < width
+            {
+                return Ok(false);
+            }
+            const SMEM: usize = (64 * 72 + 256 * 72) * 2;
+            let f = self.function("hc_down_fromx_bf16_f32")?;
+            let _ = f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                SMEM as i32,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (t.div_ceil(64) as u32, 1, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: SMEM as u32,
+            };
+            let (t32, h32, hc32, lr32) = (t as i32, h as i32, hc as i32, 256i32);
+            let mut la = self.launcher(&f);
+            la.arg(xb);
+            la.arg(inv_rms.as_cuda());
+            la.arg(norm_w.as_cuda());
+            la.arg(wb);
+            la.arg(ds.as_cuda());
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&lr32);
+            la.arg(&scale);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn hc_up_mix_fused_m128n64_fromx_bf16_out(
+            &self,
+            ds: &Tensor,
+            w: &Tensor,
+            x: &Tensor,
+            inv_rms: &Tensor,
+            norm_w: &Tensor,
+            mixed: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            lr: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(ds)
+                || !is_cuda_f32(inv_rms)
+                || !is_cuda_f32(norm_w)
+                || lr != 256
+                || t == 0
+                || h == 0
+                || h % 64 != 0
+                || hc != 4
+            {
+                return Ok(false);
+            }
+            let TensorInner::CudaBF16Rows(wb) = &w.inner else {
+                return Ok(false);
+            };
+            let Some(xb) = x.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let Some(mb) = mixed.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let width = hc * h;
+            if ds.numel() < t * lr
+                || w.shape() != [width, lr]
+                || x.numel() < t * width
+                || inv_rms.numel() < t * hc
+                || norm_w.numel() < width
+                || mixed.numel() < t * h
+            {
+                return Ok(false);
+            }
+            let mode = std::env::var("QWEN4_HC_UP_KERNEL").unwrap_or_default();
+            let (kname, smem, grid) = if mode == "0"
+                || mode == "off"
+                || mode == "old"
+                || h % 512 != 0
+            {
+                (
+                    "hc_up_mix_fused_m128n64_fromx_bf16_f32",
+                    (128 * 264 + 64 * 264) * 2,
+                    (
+                        t.div_ceil(128) as u32,
+                        (h / 64).div_ceil(8) as u32,
+                        1,
+                    ),
+                )
+            } else {
+                (
+                    "hc_up_mix_fused_m64n32_fromx_bf16_f32",
+                    (64 * 256 + 32 * 256) * 2,
+                    (
+                        t.div_ceil(64) as u32,
+                        (h / 512) as u32,
+                        1,
+                    ),
+                )
+            };
+            let f = self.function(kname)?;
+            let _ = f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                smem as i32,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: grid,
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: smem as u32,
+            };
+            let (t32, h32, hc32, lr32) = (t as i32, h as i32, hc as i32, lr as i32);
+            let mut la = self.launcher(&f);
+            la.arg(ds.as_cuda());
+            la.arg(wb);
+            la.arg(xb);
+            la.arg(inv_rms.as_cuda());
+            la.arg(norm_w.as_cuda());
+            la.arg(mb);
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&lr32);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        fn hc_up_mix_fused_m64_bf16_out(
+            &self,
+            ds: &Tensor,
+            w: &Tensor,
+            normed: &Tensor,
+            mixed: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            lr: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(ds) || lr != 256 || t == 0 || h == 0 || h % 64 != 0 {
+                return Ok(false);
+            }
+            let TensorInner::CudaBF16Rows(wb) = &w.inner else {
+                return Ok(false);
+            };
+            let Some(nb) = normed.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let Some(mb) = mixed.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let width = hc * h;
+            if ds.numel() < t * lr
+                || w.shape() != [width, lr]
+                || normed.numel() < t * width
+                || mixed.numel() < t * h
+            {
+                return Ok(false);
+            }
+            let smem = (128 * 264 + 64 * 264) * 2;
+            let f = self.function("hc_up_mix_fused_m128n64_bf16_f32")?;
+            let _ = f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                smem as i32,
+            );
+            let cfg = LaunchConfig {
+                grid_dim: (t.div_ceil(128) as u32, (h / 64).div_ceil(8) as u32, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: smem as u32,
+            };
+            let (t32, h32, hc32, lr32) = (t as i32, h as i32, hc as i32, lr as i32);
+            let mut la = self.launcher(&f);
+            la.arg(ds.as_cuda());
+            la.arg(wb);
+            la.arg(nb);
+            la.arg(mb);
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&lr32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
             Ok(true)
         }
 
@@ -1347,6 +2065,78 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&t32);
             la.arg(&h32);
             la.arg(&hc32);
+            la.arg(&next_eps);
+            unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
+            Ok(true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn hc_inject_add_bf16_normnext_fromx(
+            &self,
+            x: &Tensor,
+            inject_w: &Tensor,
+            block: &Tensor,
+            cur_norm_w: &Tensor,
+            next_norm_w: &Tensor,
+            out: &Tensor,
+            next_normed: &Tensor,
+            t: usize,
+            h: usize,
+            hc: usize,
+            eps: f32,
+            next_eps: f32,
+        ) -> Result<bool, BackendError> {
+            let TensorInner::CudaBF16Rows(wb) = &inject_w.inner else {
+                return Ok(false);
+            };
+            let Some(xb) = x.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let Some(ob) = out.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            let Some(nnb) = next_normed.as_cuda_bf16_rows_opt() else {
+                return Ok(false);
+            };
+            if !is_cuda_f32(block)
+                || !is_cuda_f32(cur_norm_w)
+                || !is_cuda_f32(next_norm_w)
+                || t == 0
+                || h != 2048
+                || hc != 4
+            {
+                return Ok(false);
+            }
+            let width = hc * h;
+            if inject_w.shape() != [hc, width]
+                || cur_norm_w.numel() < width
+                || next_norm_w.numel() < width
+                || x.numel() < t * width
+                || out.numel() < t * width
+                || next_normed.numel() < t * width
+                || block.numel() < t * h
+            {
+                return Ok(false);
+            }
+            let f = self.function("hc_inject_add_bf16res_norm_fromx_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (t as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (t32, h32, hc32) = (t as i32, h as i32, hc as i32);
+            let mut la = self.launcher(&f);
+            la.arg(xb);
+            la.arg(wb);
+            la.arg(block.as_cuda());
+            la.arg(cur_norm_w.as_cuda());
+            la.arg(next_norm_w.as_cuda());
+            la.arg(ob);
+            la.arg(nnb);
+            la.arg(&t32);
+            la.arg(&h32);
+            la.arg(&hc32);
+            la.arg(&eps);
             la.arg(&next_eps);
             unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)?;
             Ok(true)
@@ -1651,6 +2441,96 @@ macro_rules! cuda_backend_qwen4_fused {
             la.arg(&rat32);
             la.arg(&tk32);
             unsafe { la.launch(cfg) }.map(|_| ()).map_err(map_err)
+        }
+
+        fn qsa_mask_bits_dense(
+            &self,
+            sel: &Tensor,
+            bits: &Tensor,
+            rows: usize,
+            row0: usize,
+            tkv: usize,
+            words: usize,
+            pos0_abs: usize,
+            ratio: usize,
+            topk: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(sel) || !is_cuda_f32(bits) || rows == 0 || tkv == 0 || words == 0 {
+                return Ok(false);
+            }
+            if bits.numel() < (row0 + rows) * words || sel.numel() < rows * topk {
+                return Ok(false);
+            }
+            let smem = words * 4;
+            if smem > 48 * 1024 {
+                return Ok(false);
+            }
+            let f = self.function("qsa_mask_bits_dense_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: smem as u32,
+            };
+            let (r32, r032, t32, w32, p32, rat32, tk32) = (
+                rows as i32,
+                row0 as i32,
+                tkv as i32,
+                words as i32,
+                pos0_abs as i32,
+                ratio as i32,
+                topk as i32,
+            );
+            let mut la = self.launcher(&f);
+            la.arg(sel.as_cuda());
+            la.arg(bits.as_cuda_mut());
+            la.arg(&r32);
+            la.arg(&r032);
+            la.arg(&t32);
+            la.arg(&w32);
+            la.arg(&p32);
+            la.arg(&rat32);
+            la.arg(&tk32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
+            Ok(true)
+        }
+
+        fn qsa_mask_bits_causal(
+            &self,
+            bits: &Tensor,
+            rows: usize,
+            row0: usize,
+            tkv: usize,
+            words: usize,
+            pos0_abs: usize,
+        ) -> Result<bool, BackendError> {
+            if !is_cuda_f32(bits) || rows == 0 || tkv == 0 || words == 0 {
+                return Ok(false);
+            }
+            if bits.numel() < (row0 + rows) * words {
+                return Ok(false);
+            }
+            let f = self.function("qsa_mask_bits_causal_f32")?;
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (r32, r032, t32, w32, p32) = (
+                rows as i32,
+                row0 as i32,
+                tkv as i32,
+                words as i32,
+                pos0_abs as i32,
+            );
+            let mut la = self.launcher(&f);
+            la.arg(bits.as_cuda_mut());
+            la.arg(&r32);
+            la.arg(&r032);
+            la.arg(&t32);
+            la.arg(&w32);
+            la.arg(&p32);
+            unsafe { la.launch(cfg) }.map_err(map_err)?;
+            Ok(true)
         }
 
         fn qsa_mask_causal(

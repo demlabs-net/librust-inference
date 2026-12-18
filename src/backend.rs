@@ -59,6 +59,9 @@ pub(crate) enum TensorInner {
     /// drop возвращает срез в pool_bf16).
     #[cfg(feature = "cuda")]
     CudaBF16RowsPooled(Arc<crate::cuda::CudaBf16Buf>),
+    /// f16 активации/скретчи row-major из пула (Arc: drop возвращает срез).
+    #[cfg(feature = "cuda")]
+    CudaF16RowsPooled(Arc<crate::cuda::CudaF16Buf>),
     /// int8 weights + per-channel fp32 scale (GEMM operands only).
     #[cfg(feature = "cuda")]
     CudaI8 {
@@ -260,6 +263,7 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaBF16RowsPooled(_)
+            | TensorInner::CudaF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -291,6 +295,7 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaBF16RowsPooled(_)
+            | TensorInner::CudaF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -445,6 +450,19 @@ impl Tensor {
             inner: TensorInner::CudaBF16RowsPooled(b),
             shape,
             dtype: Dtype::BF16,
+        }
+    }
+
+    /// f16 row-major активации из пула (Arc, shallow clone).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_cuda_f16_rows_pooled(
+        b: Arc<crate::cuda::CudaF16Buf>,
+        shape: Vec<usize>,
+    ) -> Self {
+        Self {
+            inner: TensorInner::CudaF16RowsPooled(b),
+            shape,
+            dtype: Dtype::F16,
         }
     }
 
@@ -687,6 +705,7 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaBF16RowsPooled(_)
+            | TensorInner::CudaF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -718,6 +737,26 @@ impl Tensor {
         match &self.inner {
             TensorInner::CudaF16(b) => b,
             _ => panic!("as_cuda_f16() on a non-CudaF16 tensor"),
+        }
+    }
+
+    /// Есть ли у тензора f16 row-major хранилище (активации/скретчи).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn as_cuda_f16_rows_opt(
+        &self,
+    ) -> Option<&cudarc::driver::CudaSlice<half::f16>> {
+        match &self.inner {
+            TensorInner::CudaF16RowsPooled(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
+    pub(crate) fn as_cuda_f16_rows(&self) -> &cudarc::driver::CudaSlice<half::f16> {
+        match &self.inner {
+            TensorInner::CudaF16RowsPooled(b) => b.as_slice(),
+            _ => panic!("as_cuda_f16_rows() on a non-CudaF16Rows tensor"),
         }
     }
 
@@ -795,6 +834,7 @@ impl Tensor {
             | TensorInner::CudaBF16(_)
             | TensorInner::CudaBF16Rows(_)
             | TensorInner::CudaBF16RowsPooled(_)
+            | TensorInner::CudaF16RowsPooled(_)
             | TensorInner::CudaI8 { .. }
             | TensorInner::CudaI8Rows { .. }
             | TensorInner::CudaI8Row { .. }
@@ -1023,6 +1063,20 @@ pub struct GdnBatchGeom {
 /// (только CUDA sm120+; остальные бэкенды возвращают false и идут общим
 /// путём). Все строки активаций/выходов — в групповом порядке экспертов
 /// (offs_host[e]..offs_host[e+1]).
+/// Контекст fused-режима MoE combine + HC inject (экономит промежуточный
+/// block [t,h] f32): combine-ядро сразу пишет residual x и next_normed.
+#[derive(Clone, Copy)]
+pub struct MoeInjectFuse<'a> {
+    pub x: &'a Tensor,
+    pub inject_w: &'a Tensor,
+    pub cur_norm_w: &'a Tensor,
+    pub next_norm_w: &'a Tensor,
+    pub out: &'a Tensor,
+    pub norm_out: &'a Tensor,
+    pub eps: f32,
+    pub next_eps: f32,
+}
+
 pub struct MoeLtRequest<'a> {
     pub x: &'a Tensor, // [t, h] f32 (вход MoE)
     pub gate_bank: &'a Tensor,
@@ -1031,6 +1085,10 @@ pub struct MoeLtRequest<'a> {
     pub up_scales: &'a Tensor,
     pub down_bank: &'a Tensor,
     pub down_scales: &'a Tensor,
+    /// Пер-экспертные weight_scale_2 (device f32 [E]) для FP4-MMA пути.
+    pub gate_gs: &'a Tensor,
+    pub up_gs: &'a Tensor,
+    pub down_gs: &'a Tensor,
     pub gate_alpha: &'a [f32],
     pub up_alpha: &'a [f32],
     pub down_alpha: &'a [f32],
@@ -1041,8 +1099,13 @@ pub struct MoeLtRequest<'a> {
     pub slots: &'a Tensor, // f32 [total] slot id по группам
     pub inv: &'a Tensor, // f32 [total] slot id -> позиция в групповом порядке
     pub wts: &'a Tensor, // f32 [t, top_k]
-    pub shared: &'a Tensor, // f32 [t, h]
+    pub shared: Option<&'a Tensor>, // f32 [t, h] (готовый shared-эксперт)
     pub out: &'a Tensor, // f32 [t, h] (выход; уже с shared)
+    /// Быстрый fused-вариант combine: shared считается из sdown и
+    /// x·gate_w прямо в combine-ядре (shared тогда None).
+    pub sdown: Option<&'a Tensor>,
+    pub shared_gate_x: Option<&'a Tensor>,
+    pub shared_gate_w: Option<&'a Tensor>,
     pub e_count: usize,
     pub t: usize,
     pub h: usize,
@@ -1051,6 +1114,8 @@ pub struct MoeLtRequest<'a> {
     pub total: usize,
     pub offs_host: &'a [usize], // [E+1]
     pub pad_off: &'a [u64], // [E+1] префикс pad128(n_e)
+    /// Fused combine+inject (None — обычный combine в req.out).
+    pub inject_fuse: Option<MoeInjectFuse<'a>>,
 }
 
 pub trait Backend: Send + Sync {
@@ -1195,6 +1260,16 @@ pub trait Backend: Send + Sync {
         _req: &MoeLtRequest<'_>,
     ) -> Result<bool, BackendError> {
         Ok(false)
+    }
+
+    /// Поддерживает ли бэкенд fused combine+inject для данного контекста.
+    fn moe_inject_fuse_supported(
+        &self,
+        _fuse: &MoeInjectFuse<'_>,
+        _t: usize,
+        _h: usize,
+    ) -> bool {
+        false
     }
 
     /// Эксперты MoE с дисковым тиром (Swiftlet-подход): тензор-хэндл, данные
@@ -1749,6 +1824,28 @@ pub trait Backend: Send + Sync {
         _rot: usize,
         _eps: f32,
         _one_plus: bool,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// То же, но вход `x` — строки со шагом `in_stride` и смещением `in_off`
+    /// (без копии среза из объединённой проекции [q|gate]).
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_rope_head_strided(
+        &self,
+        _x: &Tensor,
+        _w: &Tensor,
+        _cos: &Tensor,
+        _sin: &Tensor,
+        _y: &Tensor,
+        _rows: usize,
+        _heads: usize,
+        _hd: usize,
+        _rot: usize,
+        _eps: f32,
+        _one_plus: bool,
+        _in_stride: usize,
+        _in_off: usize,
     ) -> Result<bool, BackendError> {
         Ok(false)
     }
@@ -3036,6 +3133,83 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Битовая маска QSA (см. qsa_mask_dense): bits [rows, words] f32-буфер,
+    /// трактуемый как uint32; бит k — ключ виден.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_mask_bits_dense(
+        &self,
+        _sel: &Tensor,
+        _bits: &Tensor,
+        _rows: usize,
+        _row0: usize,
+        _tkv: usize,
+        _words: usize,
+        _pos0_abs: usize,
+        _ratio: usize,
+        _topk: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Чисто каузальная битовая маска [rows, tkv].
+    fn qsa_mask_bits_causal(
+        &self,
+        _bits: &Tensor,
+        _rows: usize,
+        _row0: usize,
+        _tkv: usize,
+        _words: usize,
+        _pos0_abs: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Fused FlashAttention по битовой маске: q f32 [1,tq,nh*hd], K/V f16
+    /// кэш [1,tkv,nkv*hd], маска bits [tq, ceil(tkv/32)] f32-буфер (uint32),
+    /// y f32 [1,tq,nh*hd]. false — нет реализации.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_ar_prefill_flash_bits(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _bits: &Tensor,
+        _gate: &Tensor,
+        _y: &Tensor,
+        _n_heads: usize,
+        _kv_heads: usize,
+        _hd: usize,
+        _q_pos0: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// FlashAttention с gate, читаемым с шагом `gate_stride` и смещением
+    /// `gate_off` (без материализации среза gate из [q|gate]).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_ar_prefill_flash_bits_strided(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _bits: &Tensor,
+        _gate: &Tensor,
+        _y: &Tensor,
+        _n_heads: usize,
+        _kv_heads: usize,
+        _hd: usize,
+        _q_pos0: usize,
+        _gate_off: usize,
+        _gate_stride: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Поддерживает ли бэкенд fused FlashAttention по битовой маске.
+    fn attn_prefill_flash_bits_supported(&self, _hd: usize, _n_heads: usize, _kv_heads: usize) -> bool {
+        false
+    }
+
     /// PLE-гейт: sig = sigmoid(copysign(sqrt(|g|),g)), g = mean_h norm_key(key)·norm_query(x)/sqrt(h).
     #[allow(clippy::too_many_arguments)]
     fn ple_gate_sigmoid(
@@ -3300,6 +3474,21 @@ pub trait Backend: Send + Sync {
         Ok(false)
     }
 
+    /// Fused HC up+mix (bf16 MMA): mixed[t,h] = mean_c sigmoid(ds·w_cᵀ)*normed_c.
+    fn hc_up_mix_fused_m64_bf16_out(
+        &self,
+        _ds: &Tensor,
+        _w: &Tensor,
+        _normed: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _lr: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
     /// HC mix с bf16-выходом: mixed[t,h] = sum_c sigmoid(mix)*normed / hc,
     /// mix/normed bf16, результат bf16.
     fn hc_mix_sigmoid_sum_bf16_out(
@@ -3530,6 +3719,37 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Аллокация f16 row-major активаций из пула.
+    fn empty_f16_rows(&self, _shape: Vec<usize>) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "empty_f16_rows: бэкенд не умеет".into(),
+        ))
+    }
+
+    /// GEMM NT с выходом в f16 row-major (A f16-rows, W f16 row-major).
+    fn gemm_nt_f16_out(
+        &self,
+        _a: &Tensor,
+        _w: &Tensor,
+        _c: &Tensor,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Загрузить f16-вес/тензор в row-major (без kb-перепаковки).
+    fn from_cpu_f16_rows(
+        &self,
+        _data: &[half::f16],
+        _shape: Vec<usize>,
+    ) -> Result<Option<Tensor>, BackendError> {
+        Ok(None)
+    }
+
+    /// Привести активацию к f16 row-major (для f16 GEMM).
+    fn cast_to_f16_rows(&self, _x: &Tensor) -> Result<Option<Tensor>, BackendError> {
+        Ok(None)
+    }
+
     /// RMSNorm по группам с выходом в bf16 (`y` — bf16 row-major).
     /// `Ok(false)` — не поддержано, вызывающий идёт f32-путём.
     fn rmsnorm_grouped_bf16(
@@ -3577,6 +3797,58 @@ pub trait Backend: Send + Sync {
         _scale: f32,
     ) -> Result<Option<Tensor>, BackendError> {
         Ok(None)
+    }
+
+    /// HC inject из x без materialized normed, выход — inv_rms [t,hc] f32
+    /// (normed следующего HC-блока восстанавливается из x·inv·(1+norm_w)).
+    fn hc_inject_add_bf16res_inv_fromx(
+        &self,
+        _x: &Tensor,
+        _inject_w: &Tensor,
+        _block: &Tensor,
+        _cur_norm_w: &Tensor,
+        _out: &Tensor,
+        _inv_out: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _eps: f32,
+        _next_eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// HC down из (x, inv_rms, norm_w): ds = scale_silu_scale(normed·w_downᵀ).
+    fn hc_down_fromx_ds(
+        &self,
+        _x: &Tensor,
+        _inv_rms: &Tensor,
+        _norm_w: &Tensor,
+        _w_down: &Tensor,
+        _ds: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _scale: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// HC up+mix из (ds, x, inv_rms, norm_w) в bf16 mixed.
+    fn hc_up_mix_fused_m128n64_fromx_bf16_out(
+        &self,
+        _ds: &Tensor,
+        _w: &Tensor,
+        _x: &Tensor,
+        _inv_rms: &Tensor,
+        _norm_w: &Tensor,
+        _mixed: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _lr: usize,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
     }
 
     /// Привести активацию к bf16 row-major (`Some` — готовый или
@@ -3638,6 +3910,27 @@ pub trait Backend: Send + Sync {
         _t: usize,
         _h: usize,
         _hc: usize,
+        _next_eps: f32,
+    ) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    /// Fused inject + RMSNorm следующего HC-блока без materialized normed:
+    /// текущая нормировка восстанавливается из x и cur_norm_w.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_inject_add_bf16_normnext_fromx(
+        &self,
+        _x: &Tensor,
+        _inject_w: &Tensor,
+        _block: &Tensor,
+        _cur_norm_w: &Tensor,
+        _next_norm_w: &Tensor,
+        _out: &Tensor,
+        _next_normed: &Tensor,
+        _t: usize,
+        _h: usize,
+        _hc: usize,
+        _eps: f32,
         _next_eps: f32,
     ) -> Result<bool, BackendError> {
         Ok(false)

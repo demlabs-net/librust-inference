@@ -37,6 +37,9 @@ pub struct DevPle {
 pub struct DevGdn {
     pub qkv: Tensor,
     pub z: Tensor,
+    /// Роу-мажорные f16-копии проекций (экспериментальный prefill-путь).
+    pub qkv_f16: Option<Tensor>,
+    pub z_f16: Option<Tensor>,
     pub bproj: Tensor,
     pub aproj: Tensor,
     /// Совмещённая проекция [a; b] ([2·Hv, h]) — гейты одним GEMM вместо двух.
@@ -605,6 +608,11 @@ fn prof3_on() -> bool {
     *ON.get_or_init(|| std::env::var("QWEN4_PROF3").is_ok())
 }
 
+fn hc_inv_on() -> bool {
+    std::env::var("QWEN4_HC_INV_RMS")
+        .is_ok_and(|v| v != "0" && v != "off")
+}
+
 /// `y = silu(x·Wᵀ)` с 1-центрированным весом, группами `group`.
 fn norm_grouped(
     b: &dyn Backend,
@@ -800,10 +808,48 @@ impl DevModel {
         // и inject; без отдельного cast-ядра под cuBLAS). Decode остаётся f32.
         let mut normed_bf: Option<Tensor> = None;
         let mut normed_f32: Option<Tensor> = None;
+        let mut inv_rms: Option<Tensor> = None;
         if let Some(p) = pre_normed {
             if p.is_bf16_rows() {
                 normed_bf = Some(p.clone());
+            } else if hc_inv_on() && p.shape() == [t, hc] {
+                inv_rms = Some(p.clone());
             }
+        }
+        if let Some(inv) = inv_rms.as_ref() {
+            if !out_bf16
+                || t < 32
+                || h != 2048
+                || hc != 4
+                || lowrank != 256
+                || !x.is_bf16_rows()
+            {
+                return Err(BackendError::UnsupportedFormat(
+                    "hc_forward_fused(inv_rms): неподходящие параметры".into(),
+                ));
+            }
+            let mut ds = b.empty(vec![t, lowrank])?;
+            if !b.hc_down_fromx_ds(
+                x, inv, &w.norm, &w.down, &ds, t, h, hc, scale,
+            )? {
+                return Err(BackendError::UnsupportedFormat(
+                    "hc_down_fromx_ds: бэкенд не умеет".into(),
+                ));
+            }
+            __p3(b, "hc_down");
+            let mb = b.empty_bf16_rows(vec![t, h])?;
+            if !b.hc_up_mix_fused_m128n64_fromx_bf16_out(
+                &ds, &w.up, x, inv, &w.norm, &mb, t, h, hc, lowrank,
+            )? {
+                return Err(BackendError::UnsupportedFormat(
+                    "hc_up_mix_fused_m128n64_fromx: бэкенд не умеет".into(),
+                ));
+            }
+            __p3(b, "hc_up");
+            if w.inject.is_none() {
+                return Ok((mb, None));
+            }
+            return Ok((mb, Some(inv.clone())));
         }
         if normed_bf.is_none() && t >= 32 {
             if let Ok(tb) = b.empty_bf16_rows(vec![t, width]) {
@@ -851,6 +897,19 @@ impl DevModel {
         };
         // bf16 mix: up-выход в bf16 вдвое меньше пишется и читается.
         let mut up_mix_done = false;
+        if std::env::var("QWEN4_HC_FUSED_M64")
+            .map(|v| v != "0" && v != "off")
+            .unwrap_or(true)
+        {
+            if let (Some(mb), Some(norm_bf)) = (mixed_bf.as_ref(), normed_bf.as_ref()) {
+                if b.hc_up_mix_fused_m64_bf16_out(
+                    &ds, &w.up, norm_bf, mb, t, h, hc, lowrank,
+                )? {
+                    up_mix_done = true;
+                    __p3(b, "hc_up");
+                }
+            }
+        }
         if std::env::var("QWEN4_HC_FUSED").is_ok() {
             if let (Some(mb), Some(norm_bf)) = (mixed_bf.as_ref(), normed_bf.as_ref()) {
                 if b.hc_up_mix_bf16_out(&ds, &w.up, norm_bf, mb, t, h, hc, lowrank)? {
@@ -945,8 +1004,11 @@ impl DevModel {
         t: usize,
         h: usize,
         hc: usize,
+        cur_norm_w: Option<&Tensor>,
+        normed_from_inject: bool,
         next_norm_w: Option<&Tensor>,
         next_eps: f32,
+        allow_inv: bool,
     ) -> Result<(Tensor, Option<Tensor>), BackendError> {
         let mut __pt = std::time::Instant::now();
         let mut __p3 = |b: &dyn Backend, label: &str| {
@@ -958,8 +1020,43 @@ impl DevModel {
         };
         if x.is_bf16_rows() {
             let out = b.empty_bf16_rows(vec![t, hc * h])?;
+            if allow_inv
+                && hc_inv_on()
+                && normed_from_inject
+                && t >= 512
+                && h == 2048
+                && hc == 4
+            {
+                if let (Some(cnw), Ok(inv)) =
+                    (cur_norm_w, b.empty(vec![t, hc]))
+                {
+                    if b.hc_inject_add_bf16res_inv_fromx(
+                        x, inject_w, block, cnw, &out, &inv, t, h, hc,
+                        next_eps, next_eps,
+                    )? {
+                        __p3(b, "inj_kernel");
+                        return Ok((out, Some(inv)));
+                    }
+                }
+            }
             if let Some(nw) = next_norm_w {
                 if let Ok(nn) = b.empty_bf16_rows(vec![t, hc * h]) {
+                    let did_fromx = if normed_from_inject {
+                        if let Some(cnw) = cur_norm_w {
+                            b.hc_inject_add_bf16_normnext_fromx(
+                                x, inject_w, block, cnw, nw, &out, &nn, t, h, hc,
+                                next_eps, next_eps,
+                            )?
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if did_fromx {
+                        __p3(b, "inj_kernel");
+                        return Ok((out, Some(nn)));
+                    }
                     if b.hc_inject_add_bf16_normnext(
                         normed, inject_w, x, block, &out, nw, &nn, t, h, hc, next_eps,
                     )? {
@@ -1180,36 +1277,148 @@ impl DevModel {
             }
         };
         // Один bf16-каст входа на qkv/z/ab (NVFP4-путь принимает bf16 A).
-        let x_bf = b.cast_to_bf16(x)?;
+        // Малые f32-фикстуры (веса F32) оставляем в f32.
+        let x_bf = if matches!(w.qkv.dtype(), crate::dtype::Dtype::BF16) {
+            b.cast_to_bf16(x)?
+        } else {
+            None
+        };
         __p3(b, "gdn_cast");
         let xr: &Tensor = x_bf.as_ref().unwrap_or(x);
-        // mixed = conv(x·Wqkv) с переносом conv-хвоста
-        let mut proj = b.empty(vec![t, conv_dim])?;
+        // mixed = conv(x·Wqkv) с переносом conv-хвоста.
+        // Prefill (t>=32, kdim=vdim=128): проекции и промежуточные буферы
+        // GDN идут в bf16 — вдвое меньше трафика conv/delta/norm без
+        // отдельного cast-ядра; decode/малые фикстуры остаются f32.
+        let use_bf16_gdn = std::env::var("QWEN4_GDN_BF16").is_ok()
+            && t >= 32
+            && w.k_dim == 128
+            && w.v_dim == 128;
+        let use_z_bf = (use_bf16_gdn
+            || std::env::var("QWEN4_GDN_Z_BF16").is_ok_and(|v| v != "0" && v != "off"))
+            && t >= 32
+            && w.k_dim == 128
+            && w.v_dim == 128;
+        let use_z_f16 = std::env::var("QWEN4_GDN_Z_F16")
+            .is_ok_and(|v| v != "0" && v != "off")
+            && t >= 32
+            && w.k_dim == 128
+            && w.v_dim == 128
+            && w.z_f16.is_some();
+        let need_xf16 = t >= 32
+            && w.k_dim == 128
+            && w.v_dim == 128
+            && (w.qkv_f16.is_some() || (use_z_f16 && w.z_f16.is_some()))
+            && xr.is_bf16_rows();
+        let xf16_opt = if need_xf16 {
+            b.cast_to_f16_rows(xr)?
+        } else {
+            None
+        };
+        let mut z_bf_opt: Option<Tensor> = None;
+        if use_z_bf {
+            if let Ok(zb) = b.empty_bf16_rows(vec![t, value_dim]) {
+                if b.gemm_nt_bf16_out(xr, &w.z, &zb)? {
+                    z_bf_opt = Some(zb);
+                }
+            }
+        }
+        let mut z_f16_opt: Option<Tensor> = None;
+        if z_bf_opt.is_none() && use_z_f16 {
+            if let (Some(xf), Some(wzf)) = (xf16_opt.as_ref(), w.z_f16.as_ref()) {
+                if let Ok(zf) = b.empty_f16_rows(vec![t, value_dim]) {
+                    if b.gemm_nt_f16_out(xf, wzf, &zf)? {
+                        z_f16_opt = Some(zf);
+                    }
+                }
+            }
+        }
+        let bf16_z = z_bf_opt.is_some();
+        let nk = w.k_heads * w.k_dim;
+        let nv = w.v_heads * w.v_dim;
+        let want_proj_bf = std::env::var("QWEN4_GDN_PROJ_BF16")
+            .is_ok_and(|v| v != "0" && v != "off")
+            && t >= 32
+            && w.k_dim == 128
+            && w.v_dim == 128
+            && w.conv_k == 4
+            && conv_dim == 2 * nk + nv
+            && std::env::var("QWEN4_GDN_CONVFUSE")
+                .map(|v| v != "0" && v != "off")
+                .unwrap_or(true)
+            && !std::env::var("QWEN4_GDN_BF16").is_ok();
+        let mut proj_bf_opt: Option<Tensor> = None;
+        if want_proj_bf {
+            if let Ok(pb) = b.empty_bf16_rows(vec![t, conv_dim]) {
+                if b.gemm_nt_bf16_out(xr, &w.qkv, &pb)? {
+                    proj_bf_opt = Some(pb);
+                }
+            }
+        }
+        let want_proj_f16 = std::env::var("QWEN4_GDN_PROJ_F16")
+            .is_ok_and(|v| v != "0" && v != "off")
+            && t >= 32
+            && w.k_dim == 128
+            && w.v_dim == 128
+            && w.conv_k == 4
+            && conv_dim == 2 * nk + nv
+            && std::env::var("QWEN4_GDN_CONVFUSE")
+                .map(|v| v != "0" && v != "off")
+                .unwrap_or(true)
+            && proj_bf_opt.is_none()
+            && w.qkv_f16.is_some();
+        let mut proj_f16_opt: Option<Tensor> = None;
+        if want_proj_f16 {
+            if let (Some(xf), Some(wqf)) = (xf16_opt.as_ref(), w.qkv_f16.as_ref()) {
+                if let Ok(pf) = b.empty_f16_rows(vec![t, conv_dim]) {
+                    if b.gemm_nt_f16_out(xf, wqf, &pf)? {
+                        proj_f16_opt = Some(pf);
+                    }
+                }
+            }
+        }
+        let mut proj_f32_opt: Option<Tensor> = None;
+        if proj_bf_opt.is_none() && proj_f16_opt.is_none() {
+            let mut proj = b.empty(vec![t, conv_dim])?;
+            gemm_dense(b, xr, &w.qkv, &mut proj)?;
+            proj_f32_opt = Some(proj);
+        }
+        let proj_ref: &Tensor = proj_f16_opt
+            .as_ref()
+            .or(proj_bf_opt.as_ref())
+            .or(proj_f32_opt.as_ref())
+            .unwrap();
         if let Some(s) = st.as_deref_mut() {
-            s.last_proj = Some(proj.clone());
+            // На prefill (t>=32) last_proj не нужен: откат спека работает по
+            // последнему decode-forward (t<32), и хранение 30×128 МБ
+            // prefill-буферов только засоряет пул и вызывает cudaMalloc на
+            // каждом слое следующего запроса.
+            if t < 32 {
+                s.last_proj = proj_f32_opt.as_ref().map(|p| p.clone());
+            } else {
+                s.last_proj = None;
+            }
         }
         // z [t, value_dim]; a/b [t, Hv]
-        let mut z = b.empty(vec![t, value_dim])?;
+        let z = if let Some(zf16) = z_f16_opt {
+            zf16
+        } else if let Some(zb) = z_bf_opt {
+            zb
+        } else {
+            let mut zf = b.empty(vec![t, value_dim])?;
+            gemm_dense(b, xr, &w.z, &mut zf)?;
+            zf
+        };
         let hv = w.v_heads;
         let (g, beta) = if let Some(ab) = w.ab.as_ref() {
             // Совмещённая проекция: один GEMM [t, 2·Hv] и row-гейты.
             let mut bar = b.empty(vec![t, 2 * hv])?;
-            gemm_dense_many(b, xr, &[(&w.qkv, &proj), (&w.z, &z), (ab, &bar)])?;
+            gemm_dense_many(b, xr, &[(ab, &bar)])?;
             __p3(b, "gdn_proj");
             b.gdn_gates_row(&bar, &w.dt_bias, &w.a_neg)?
         } else {
             let mut a = b.empty(vec![t, hv])?;
             let mut bb = b.empty(vec![t, hv])?;
-            gemm_dense_many(
-                b,
-                xr,
-                &[
-                    (&w.qkv, &proj),
-                    (&w.z, &z),
-                    (&w.aproj, &a),
-                    (&w.bproj, &bb),
-                ],
-            )?;
+            gemm_dense_many(b, xr, &[(&w.aproj, &a), (&w.bproj, &bb)])?;
             // ba: CUDA-ядро gdn_gates ждёт ПЛОСКУЮ раскладку [a_all | b_all]
             // (первая половина буфера — a, вторая — b), а не построчное [a|b].
             let mut ba = b.empty(vec![t, 2 * hv])?;
@@ -1222,8 +1431,6 @@ impl DevModel {
             }
             b.gdn_gates(&ba, &w.dt_bias, &w.a_neg)?
         };
-        let nk = w.k_heads * w.k_dim;
-        let nv = w.v_heads * w.v_dim;
         // Fused хвост (CUDA): conv+silu+state → l2norm q/k → delta packed.
         // ssm пишется в НОВЫЙ буфер (ssm_out), старый не мутируется — снимок
         // для отката спека тогда zero-copy (clone Tensor-хендла), без
@@ -1232,7 +1439,7 @@ impl DevModel {
         if let Some(s) = st.as_deref() {
             let ns = b.empty(vec![w.v_heads, w.v_dim, w.k_dim])?;
             if let Some((o, nc)) = b.gdn_qwen4_tail(
-                &proj,
+                proj_ref,
                 &w.conv,
                 &s.conv,
                 &s.ssm,
@@ -1254,7 +1461,7 @@ impl DevModel {
             let zs = b.zeros_clean(vec![w.v_heads, w.v_dim, w.k_dim])?;
             let ns = b.empty(vec![w.v_heads, w.v_dim, w.k_dim])?;
             if let Some((o, nc)) = b.gdn_qwen4_tail(
-                &proj,
+                proj_ref,
                 &w.conv,
                 &zc,
                 &zs,
@@ -1284,6 +1491,11 @@ impl DevModel {
             }
             o
         } else {
+            let proj = proj_f32_opt.as_ref().ok_or_else(|| {
+                BackendError::UnsupportedFormat(
+                    "GDN: bf16 proj без convfuse-пути не поддержан".into(),
+                )
+            })?;
             let (conv, new_conv) = match st.as_deref() {
                 Some(s) => {
                     let (y, ns) = b.gdn_conv(&proj, &w.conv, &s.conv)?;
@@ -1424,7 +1636,11 @@ impl DevModel {
             }
         };
         let kindex = kv.as_deref().map(|c| c.pos).unwrap_or(0);
-        let x_bf = b.cast_to_bf16(x)?;
+        let x_bf = if matches!(w.q_proj.dtype(), crate::dtype::Dtype::BF16) {
+            b.cast_to_bf16(x)?
+        } else {
+            None
+        };
         let xr: &Tensor = x_bf.as_ref().unwrap_or(x);
         let mut qg = b.empty(vec![t, nh * 2 * hd])?;
         let mut kk = b.empty(vec![t, w.n_kv * hd])?;
@@ -1439,10 +1655,10 @@ impl DevModel {
             ],
         )?;
         __p3(b, "attn_proj");
-        let mut q = b.empty(vec![t, nh * hd])?;
-        let mut gate = b.empty(vec![t, nh * hd])?;
-        b.slice_last(&qg, &mut q, 0)?;
-        b.slice_last(&qg, &mut gate, nh * hd)?;
+        // Срезы q/gate из [q|gate] не материализуем на быстром пути:
+        // RMSNorm+RoPE читает q со шагом 2·nh·hd, flash — gate со смещением
+        // nh·hd; копии создаются только фолбэк-веткам (не-CUDA/без flash).
+        let mut gate_opt: Option<Tensor> = None;
         // Нормы голов: вес в чекпойнте — [hd] и ОДИН на все головы (reference:
         // RMSNorm(head_dim)), а групповая норма индексирует w[g*group+i] —
         // поэтому реплицируем вес по головам.
@@ -1498,12 +1714,31 @@ impl DevModel {
         let half = rot / 2;
         // Fused norm+RoPE (одно ядро на q/k/idx-q; фолбэк — старые два).
         let mut qn = b.empty(vec![t, nh * hd])?;
-        if !b.rmsnorm_rope_head(&q, q_norm_full, &ct, &st, &qn, t, nh, hd, rot, eps, true)? {
-            let mut qt = b.empty(vec![t, nh * hd])?;
-            norm_grouped(b, &q, q_norm_full, &mut qt, hd, eps, true)?;
-            let qt3 = qt.view_offset(vec![1, t, nh * hd], 0);
-            let qn3 = qn.view_offset(vec![1, t, nh * hd], 0);
-            b.rope_head(&qt3, &ct, &st, &qn3, nh, rot)?;
+        if !b.rmsnorm_rope_head_strided(
+            &qg,
+            q_norm_full,
+            &ct,
+            &st,
+            &qn,
+            t,
+            nh,
+            hd,
+            rot,
+            eps,
+            true,
+            2 * nh * hd,
+            0,
+        )? {
+            let mut q = b.empty(vec![t, nh * hd])?;
+            b.slice_last(&qg, &mut q, 0)?;
+            if !b.rmsnorm_rope_head(&q, q_norm_full, &ct, &st, &qn, t, nh, hd, rot, eps, true)?
+            {
+                let mut qt = b.empty(vec![t, nh * hd])?;
+                norm_grouped(b, &q, q_norm_full, &mut qt, hd, eps, true)?;
+                let qt3 = qt.view_offset(vec![1, t, nh * hd], 0);
+                let qn3 = qn.view_offset(vec![1, t, nh * hd], 0);
+                b.rope_head(&qt3, &ct, &st, &qn3, nh, rot)?;
+            }
         }
         let mut kn = b.empty(vec![t, w.n_kv * hd])?;
         if !b.rmsnorm_rope_head(
@@ -1629,6 +1864,114 @@ impl DevModel {
                 let dense_ok = t >= 32
                     && (t as u64).saturating_mul(tkv as u64) <= 24_000_000;
                 if dense_ok {
+                    // Fused FlashAttention по битовой маске (CUDA, hd=256):
+                    // без f32-маски [t,tkv] и без материализации score/P;
+                    // сразу гасит sigmoid(gate) и отдаёт bf16 под out_proj.
+                    if b.attn_prefill_flash_bits_supported(hd, nh, w.n_kv) {
+                        let words = tkv.div_ceil(32);
+                        if let Ok(bits) = b.empty(vec![t, words]) {
+                            let all_visible = (kindex + t) / ratio <= block_topk;
+                            let mut built = true;
+                            if all_visible {
+                                built = b.qsa_mask_bits_causal(
+                                    &bits, t, 0, tkv, words, kindex,
+                                )?;
+                            } else {
+                                for c0 in (0..t).step_by(chunk) {
+                                    let c1 = (c0 + chunk).min(t);
+                                    let c = c1 - c0;
+                                    let pos0_abs = kindex + c0;
+                                    let nb_use = ((pos0_abs + c) / ratio).min(nb_total);
+                                    // Если в этом чанке все видимые блоки попадают
+                                    // в бюджет topk — выбор QSA тождественен каузальной
+                                    // маске (первые ~2048 позиций на 4K), скоринг не нужен.
+                                    if nb_use <= block_topk {
+                                        if !b.qsa_mask_bits_causal(
+                                            &bits, c, c0, tkv, words, pos0_abs,
+                                        )? {
+                                            built = false;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let q_chunk_owned;
+                                    let q_chunk: &Tensor = if c0 == 0 && c == t {
+                                        &q_idx
+                                    } else {
+                                        q_chunk_owned = b.empty(vec![c, qw])?;
+                                        b.copy_range(&q_idx, c0 * qw, &q_chunk_owned, 0, c * qw)?;
+                                        &q_chunk_owned
+                                    };
+                                    let sel = b.empty(vec![c, block_topk])?;
+                                    if nb_use > 0 {
+                                        let pooled_use = qs.pooled.view_restricted(vec![nb_use, idx_dim]);
+                                        let nb_alloc = nb_use.div_ceil(256) * 256;
+                                        let scores = b.empty(vec![c, nb_alloc])?;
+                                        if !b.qsa_scores_gemm(
+                                            q_chunk,
+                                            &pooled_use,
+                                            &scores,
+                                            nb_use,
+                                            nb_alloc,
+                                            w.idx_heads,
+                                            idx_dim,
+                                            1.0 / (idx_dim as f32).sqrt(),
+                                        )? {
+                                            b.qsa_scores(
+                                                q_chunk,
+                                                &pooled_use,
+                                                &scores,
+                                                nb_use,
+                                                w.idx_heads,
+                                                idx_dim,
+                                                1.0 / (idx_dim as f32).sqrt(),
+                                            )?;
+                                        }
+                                        b.qsa_select(
+                                            &scores,
+                                            nb_use,
+                                            &sel,
+                                            pos0_abs,
+                                            ratio,
+                                            block_topk,
+                                        )?;
+                                    }
+                                    if !b.qsa_mask_bits_dense(
+                                        &sel, &bits, c, c0, tkv, words,
+                                        pos0_abs, ratio, block_topk,
+                                    )? {
+                                        built = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if built {
+                                __p3(b, "attn_mask");
+                                let q3 = qn.view(vec![1, t, nh * hd]);
+                                let mut gated_bf = b.empty_bf16_rows(vec![t, nh * hd])?;
+                                if b.attn_ar_prefill_flash_bits_strided(
+                                    &q3,
+                                    &cache.view(),
+                                    &cache.view_v(),
+                                    &bits,
+                                    &qg,
+                                    &mut gated_bf,
+                                    nh,
+                                    w.n_kv,
+                                    hd,
+                                    kindex,
+                                    nh * hd,
+                                    2 * nh * hd,
+                                )? {
+                                    __p3(b, "attn_core");
+                                    let mut y = b.empty(vec![t, h])?;
+                                    gemm_dense(b, &gated_bf, &w.o_proj, &mut y)?;
+                                    __p3(b, "attn_out");
+                                    return Ok(y);
+                                }
+                            }
+                        }
+                    }
                     let mut mask = b.empty(vec![t, tkv])?;
                     let all_visible = (kindex + t) / ratio <= block_topk;
                     if all_visible {
@@ -1800,8 +2143,14 @@ impl DevModel {
                 )?;
                 o.view(vec![t, nh * hd])
             };
+            if gate_opt.is_none() {
+                let mut g = b.empty(vec![t, nh * hd])?;
+                b.slice_last(&qg, &mut g, nh * hd)?;
+                gate_opt = Some(g);
+            }
+            let gate = gate_opt.as_ref().unwrap();
             let mut gated = b.empty(vec![t, nh * hd])?;
-            b.sigmoid_mul(&o2, &gate, &mut gated)?;
+            b.sigmoid_mul(&o2, gate, &mut gated)?;
             __p3(b, "attn_gate");
             let mut y = b.empty(vec![t, h])?;
             gemm_dense(b, &gated, &w.o_proj, &mut y)?;
@@ -1865,8 +2214,14 @@ impl DevModel {
             let oo = b.to_cpu_f32(&o)?;
             ov = b.from_cpu_f32(&oo, vec![t, nh * hd])?;
         }
+        if gate_opt.is_none() {
+            let mut g = b.empty(vec![t, nh * hd])?;
+            b.slice_last(&qg, &mut g, nh * hd)?;
+            gate_opt = Some(g);
+        }
+        let gate = gate_opt.as_ref().unwrap();
         let mut gated = b.empty(vec![t, nh * hd])?;
-        b.sigmoid_mul(&ov, &gate, &mut gated)?;
+        b.sigmoid_mul(&ov, gate, &mut gated)?;
         let mut y = b.empty(vec![t, h])?;
         gemm_dense(b, &gated, &w.o_proj, &mut y)?;
         Ok(y)
@@ -1930,6 +2285,19 @@ impl DevModel {
         t: usize,
         h: usize,
     ) -> Result<Tensor, BackendError> {
+        self.moe_forward_opt(b, w, x, t, h, None)?
+            .ok_or_else(|| BackendError::Shape("moe_forward: fused без fuse".into()))
+    }
+
+    pub(crate) fn moe_forward_opt(
+        &self,
+        b: &dyn Backend,
+        w: &DevMoe,
+        x: &Tensor,
+        t: usize,
+        h: usize,
+        fuse: Option<&crate::backend::MoeInjectFuse<'_>>,
+    ) -> Result<Option<Tensor>, BackendError> {
         let mut __pt = std::time::Instant::now();
         let mut __p3 = |b: &dyn Backend, label: &str| {
             if prof3_on() {
@@ -1941,7 +2309,13 @@ impl DevModel {
         let e_count = w.gate.shape()[0];
         let inter = w.inter;
         let si = w.shared_inter;
-        let x_bf = b.cast_to_bf16(x)?;
+        let x_bf = if w.lt.is_some()
+            || matches!(w.gate.dtype(), crate::dtype::Dtype::BF16)
+        {
+            b.cast_to_bf16(x)?
+        } else {
+            None
+        };
         let xr: &Tensor = x_bf.as_ref().unwrap_or(x);
         // роутер: логиты на устройстве, разбор строк — на хосте
         let mut logits = b.empty(vec![t, e_count])?;
@@ -1999,14 +2373,33 @@ impl DevModel {
         }
         let mut sdown = b.empty(vec![t, h])?;
         gemm_dense(b, &sact, &w.shared_down, &mut sdown)?;
-        let mut shared = b.empty(vec![t, h])?;
-        if !b.moe_shared_scale(&sdown, x, &w.shared_expert_gate, &mut shared, t, h)? {
-            let mut gtw = b.empty(vec![t, 1])?;
-            gemm_dense(b, xr, &w.shared_expert_gate, &mut gtw)?;
-            let mut gsig = b.empty(vec![t, 1])?;
-            b.sigmoid(&gtw, &mut gsig)?;
-            b.mul_rows(&sdown, &gsig.view(vec![t]), &mut shared)?;
-        }
+        #[cfg(feature = "cuda")]
+        let gate_is_bf16_rows = matches!(
+            &w.shared_expert_gate.inner,
+            crate::backend::TensorInner::CudaBF16Rows(_)
+        );
+        #[cfg(not(feature = "cuda"))]
+        let gate_is_bf16_rows = false;
+        let prefer_fused_combine = w.lt.is_some()
+            && t * w.top_k >= e_count * 16
+            && x.is_bf16_rows()
+            && gate_is_bf16_rows;
+        let make_shared = |b: &dyn Backend| -> Result<Tensor, BackendError> {
+            let mut shared = b.empty(vec![t, h])?;
+            if !b.moe_shared_scale(&sdown, x, &w.shared_expert_gate, &mut shared, t, h)? {
+                let mut gtw = b.empty(vec![t, 1])?;
+                gemm_dense(b, xr, &w.shared_expert_gate, &mut gtw)?;
+                let mut gsig = b.empty(vec![t, 1])?;
+                b.sigmoid(&gtw, &mut gsig)?;
+                b.mul_rows(&sdown, &gsig.view(vec![t]), &mut shared)?;
+            }
+            Ok(shared)
+        };
+        let mut shared_opt: Option<Tensor> = if prefer_fused_combine {
+            None
+        } else {
+            Some(make_shared(b)?)
+        };
         __p3(b, "moe_shared");
 
         // маршрутизированные эксперты → [1, t, h]
@@ -2188,6 +2581,13 @@ impl DevModel {
                         let inv_t = b.from_cpu_f32(&inv_f, vec![total])?;
                         __p3(b, "moe_upload");
                         let out = b.empty(vec![t, h])?;
+                        let inject_fuse = if prefer_fused_combine {
+                            fuse.copied().filter(|f| {
+                                b.moe_inject_fuse_supported(f, t, h)
+                            })
+                        } else {
+                            None
+                        };
                         let req = crate::backend::MoeLtRequest {
                             x,
                             gate_bank: gate,
@@ -2196,6 +2596,9 @@ impl DevModel {
                             up_scales: &lt.up_scales,
                             down_bank: down,
                             down_scales: &lt.down_scales,
+                            gate_gs,
+                            up_gs,
+                            down_gs,
                             gate_alpha: &lt.gate_alpha,
                             up_alpha: &lt.up_alpha,
                             down_alpha: &lt.down_alpha,
@@ -2206,8 +2609,23 @@ impl DevModel {
                             slots: &slots_t,
                             inv: &inv_t,
                             wts: &wts,
-                            shared: &shared,
+                            shared: shared_opt.as_ref(),
                             out: &out,
+                            sdown: if shared_opt.is_none() {
+                                Some(&sdown)
+                            } else {
+                                None
+                            },
+                            shared_gate_x: if shared_opt.is_none() {
+                                Some(x)
+                            } else {
+                                None
+                            },
+                            shared_gate_w: if shared_opt.is_none() {
+                                Some(&w.shared_expert_gate)
+                            } else {
+                                None
+                            },
                             e_count,
                             t,
                             h,
@@ -2216,10 +2634,15 @@ impl DevModel {
                             total,
                             offs_host: &offs_host,
                             pad_off: &pad_off,
+                            inject_fuse,
                         };
                         if b.moe_experts_nvfp4_lt(&req)? {
                             __p3(b, "moe_lt");
-                            return Ok(out);
+                            return Ok(if inject_fuse.is_some() {
+                                None
+                            } else {
+                                Some(out)
+                            });
                         }
                     }
                     let mut gate_y = b.empty(vec![total, inter])?;
@@ -2261,24 +2684,32 @@ impl DevModel {
                     (gate_y, up_y, act, down_y)
                 };
                 let _ = (gate_y, up_y, act);
+                if shared_opt.is_none() {
+                    shared_opt = Some(make_shared(b)?);
+                }
+                let shared_ref = shared_opt.as_ref().unwrap();
                 let mut routed_v = routed.view_restricted(vec![t, h]);
                 if b.moe_slots_combine_add(
                     &down_y,
                     &wts,
-                    &shared,
+                    shared_ref,
                     &mut routed_v,
                     t,
                     w.top_k,
                     h,
                 )? {
-                    return Ok(routed.view(vec![t, h]));
+                    return Ok(Some(routed.view(vec![t, h])));
                 }
                 b.moe_slots_combine(&down_y, &wts, &mut routed_v, t, w.top_k, h)?;
             }
         }
 
+        let shared = match shared_opt {
+            Some(s) => s,
+            None => make_shared(b)?,
+        };
         let mut out = b.empty(vec![1, t, h])?;
         b.add(&shared.view(vec![1, t, h]), &routed, &mut out)?;
-        Ok(out.view(vec![t, h]))
+        Ok(Some(out.view(vec![t, h])))
     }
 }

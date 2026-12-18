@@ -393,3 +393,70 @@ extern "C" __global__ void rmsnorm_rope_head_f32(
         }
     }
 }
+
+// Fused RMSNorm+RoPE, несколько голов на блок (точная арифметика старого
+// rmsnorm_rope_head_f32: та же раскладка 64 потоков/голова и тот же порядок
+// редукции; меньше блоков/барьеров на 64800 головных блоков префилла).
+extern "C" __global__ void rmsnorm_rope_head_multi_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ cos_buf,
+    const float* __restrict__ sin_buf,
+    float* __restrict__ y,
+    int rows, int heads, int hd, int rot, float eps, int one_plus, int hpb,
+    int in_stride, int in_off)
+{
+    __shared__ float sh_all[4 * 64];
+    __shared__ float sn_all[4 * 256];
+    const int row = blockIdx.x;
+    const int group = (int)threadIdx.x >> 6;
+    const int tid = (int)threadIdx.x & 63;
+    const int head = (int)blockIdx.y * hpb + group;
+    if (head >= heads) return;
+    float* sh = sh_all + group * 64;
+    float* sn = sn_all + group * 256;
+    const size_t in_base = (size_t)row * (size_t)in_stride
+        + (size_t)in_off + (size_t)head * (size_t)hd;
+    const size_t base = (size_t)row * (size_t)heads * (size_t)hd + (size_t)head * (size_t)hd;
+    float ss = 0.0f;
+    for (int i = tid; i < hd; i += 64) {
+        const float v = x[in_base + i];
+        ss += v * v;
+    }
+    sh[tid] = ss;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(sh[0] / (float)hd + eps);
+    for (int i = tid; i < hd; i += 64) {
+        float wi = w[(size_t)head * (size_t)hd + (size_t)i];
+        if (one_plus) wi = 1.0f + wi;
+        sn[i] = x[in_base + i] * inv * wi;
+    }
+    __syncthreads();
+    if (rot <= 0) {
+        for (int i = tid; i < hd; i += 64) y[base + i] = sn[i];
+        return;
+    }
+    const int half = rot >> 1;
+    const float* cr = cos_buf + (size_t)row * (size_t)half;
+    const float* sr = sin_buf + (size_t)row * (size_t)half;
+    for (int i = tid; i < hd; i += 64) {
+        if (i < rot) {
+            if (i < half) {
+                const float c = cr[i];
+                const float s = sr[i];
+                y[base + i] = sn[i] * c - sn[i + half] * s;
+            } else {
+                const int j = i - half;
+                const float c = cr[j];
+                const float s = sr[j];
+                y[base + i] = sn[j] * s + sn[i] * c;
+            }
+        } else {
+            y[base + i] = sn[i];
+        }
+    }
+}

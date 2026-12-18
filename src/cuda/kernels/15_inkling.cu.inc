@@ -336,6 +336,65 @@ extern "C" __global__ void moe_route_f32(
     const float zinv = 1.0f / shsum[0];
     for (int i = threadIdx.x; i < e; i += blockDim.x) shp[i] *= zinv;
     __syncthreads();
+    // Быстрый параллельный top-k при e <= blockDim.x (Qwen4 E=256):
+    // значения уже в регистрах, детерминированные ничьи — меньший индекс.
+    if (e <= (int)blockDim.x) {
+        __shared__ float swv[32];
+        __shared__ int swi[32];
+        float val = (threadIdx.x < e) ? shp[threadIdx.x] : -INFINITY;
+        const int idx = (int)threadIdx.x;
+        const int warp = idx >> 5;
+        const int lane = idx & 31;
+        const int nw = (int)blockDim.x >> 5;
+        for (int s = 0; s < k; ++s) {
+            float bv = val;
+            int bi = idx;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (lane == 0) {
+                swv[warp] = bv;
+                swi[warp] = bi;
+            }
+            __syncthreads();
+            float gv = swv[0];
+            int gi = swi[0];
+            for (int w = 1; w < nw; ++w) {
+                const float v = swv[w];
+                const int i = swi[w];
+                if (v > gv || (v == gv && i < gi)) {
+                    gv = v;
+                    gi = i;
+                }
+            }
+            if (idx == 0) {
+                ids[(size_t)j * k + s] = (float)gi;
+                weights[(size_t)j * k + s] = gv;
+            }
+            if (idx == gi) val = -INFINITY;
+            __syncthreads();
+        }
+        if (idx == 0) {
+            float sum = 0.0f;
+            if (norm) {
+                for (int s = 0; s < k; ++s) sum += weights[(size_t)j * k + s];
+                sum = fmaxf(sum, 6.1035156e-5f);
+            }
+            for (int s = 0; s < k; ++s) {
+                float w = weights[(size_t)j * k + s];
+                if (norm) w /= sum;
+                if (scale != 0.0f && scale != 1.0f) w *= scale;
+                weights[(size_t)j * k + s] = w;
+            }
+        }
+        return;
+    }
     // top-k: поток 0 ведёт выбор по вероятностям (ничьи — меньший индекс)
     if (threadIdx.x == 0) {
         for (int s = 0; s < k; ++s) {

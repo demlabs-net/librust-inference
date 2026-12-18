@@ -536,6 +536,37 @@ extern "C" __global__ void gdn_norm_sigmoid_f32(
     }
 }
 
+// RMSNorm(x)·w·sigmoid(z) с bf16 x и z (GDN prefill: delta out/z bf16)
+// → bf16 y. Один блок 128 потоков на строку hd=128.
+extern "C" __global__ void gdn_norm_sigmoid_bf16io_f32(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ z,
+    const float* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int hd, float eps)
+{
+    __shared__ float ssum[128];
+    const size_t base = (size_t)blockIdx.x * (size_t)hd;
+    float v = 0.0f;
+    if ((int)threadIdx.x < hd) {
+        v = __bfloat162float(x[base + threadIdx.x]);
+    }
+    float acc = v * v;
+    ssum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if ((int)threadIdx.x < off)
+            ssum[threadIdx.x] += ssum[threadIdx.x + off];
+        __syncthreads();
+    }
+    const float inv = rsqrtf(ssum[0] / (float)hd + eps);
+    if ((int)threadIdx.x < hd) {
+        const float zz = __bfloat162float(z[base + threadIdx.x]);
+        const float r = v * inv * w[threadIdx.x] * (1.0f / (1.0f + __expf(-zz)));
+        y[base + threadIdx.x] = __float2bfloat16_rn(r);
+    }
+}
+
 // RMSNorm(x)·w·sigmoid(z) сразу в bf16 (Qwen4 prefill: out_proj идёт
 // bf16-GEMM, отдельный cast не нужен — вдвое меньше трафика).
 extern "C" __global__ void gdn_norm_sigmoid_bf16_f32(
@@ -599,6 +630,155 @@ extern "C" __global__ void gdn_qwen4_conv_silu_state_f32(
         const int p = t + s;
         ns[j] = (p < k - 1) ? state[(size_t)ch * (size_t)(k - 1) + (size_t)p]
                             : x[(size_t)(p - (k - 1)) * (size_t)c + (size_t)ch];
+    }
+}
+
+// Векторный conv+silu+state (4 канала на поток, float4): та же математика,
+// но в 4 раза меньше потоков и 128-битные загрузки/записи. Сетка:
+// (t + k - 1, ceil((c/4)/256)); block 256.
+extern "C" __global__ void gdn_qwen4_conv_silu_state_v2_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ state,
+    float* __restrict__ y,
+    float* __restrict__ ns,
+    int t, int c, int k)
+{
+    const int c4 = c >> 2;
+    const int quad = blockIdx.y * blockDim.x + threadIdx.x;
+    if (quad >= c4) return;
+    const int ch = quad * 4;
+    const int pos = blockIdx.x;
+    const int st = k - 1;
+    if (pos < t) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        const float* w0 = w + (size_t)(ch + 0) * k;
+        const float* w1 = w + (size_t)(ch + 1) * k;
+        const float* w2 = w + (size_t)(ch + 2) * k;
+        const float* w3 = w + (size_t)(ch + 3) * k;
+        for (int j = 0; j < k; ++j) {
+            const int p = pos + j;
+            float4 v;
+            if (p < st) {
+                const int si = p;
+                v.x = state[(size_t)(ch + 0) * st + si];
+                v.y = state[(size_t)(ch + 1) * st + si];
+                v.z = state[(size_t)(ch + 2) * st + si];
+                v.w = state[(size_t)(ch + 3) * st + si];
+            } else {
+                const int row = p - st;
+                v = *reinterpret_cast<const float4*>(x + (size_t)row * c + ch);
+            }
+            a0 += w0[j] * v.x;
+            a1 += w1[j] * v.y;
+            a2 += w2[j] * v.z;
+            a3 += w3[j] * v.w;
+        }
+        float4 o;
+        o.x = a0 / (1.0f + __expf(-a0));
+        o.y = a1 / (1.0f + __expf(-a1));
+        o.z = a2 / (1.0f + __expf(-a2));
+        o.w = a3 / (1.0f + __expf(-a3));
+        *reinterpret_cast<float4*>(y + (size_t)pos * c + ch) = o;
+    } else {
+        const int s = pos - t;
+        const int p = t + s;
+        float4 v;
+        if (p < st) {
+            v.x = state[(size_t)(ch + 0) * st + p];
+            v.y = state[(size_t)(ch + 1) * st + p];
+            v.z = state[(size_t)(ch + 2) * st + p];
+            v.w = state[(size_t)(ch + 3) * st + p];
+        } else {
+            const int row = p - st;
+            v = *reinterpret_cast<const float4*>(x + (size_t)row * c + ch);
+        }
+        ns[(size_t)(ch + 0) * st + s] = v.x;
+        ns[(size_t)(ch + 1) * st + s] = v.y;
+        ns[(size_t)(ch + 2) * st + s] = v.z;
+        ns[(size_t)(ch + 3) * st + s] = v.w;
+    }
+}
+
+// Conv+silu+state с bf16-входом/выходом (GDN prefill: qkv-проекция bf16).
+extern "C" __global__ void gdn_qwen4_conv_silu_state_v2_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ state,
+    __nv_bfloat16* __restrict__ y,
+    float* __restrict__ ns,
+    int t, int c, int k)
+{
+    const int c4 = c >> 2;
+    const int quad = blockIdx.y * blockDim.x + threadIdx.x;
+    if (quad >= c4) return;
+    const int ch = quad * 4;
+    const int pos = blockIdx.x;
+    const int st = k - 1;
+    if (pos < t) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        const float* w0 = w + (size_t)(ch + 0) * k;
+        const float* w1 = w + (size_t)(ch + 1) * k;
+        const float* w2 = w + (size_t)(ch + 2) * k;
+        const float* w3 = w + (size_t)(ch + 3) * k;
+        for (int j = 0; j < k; ++j) {
+            const int p = pos + j;
+            float4 v;
+            if (p < st) {
+                const int si = p;
+                v.x = state[(size_t)(ch + 0) * st + si];
+                v.y = state[(size_t)(ch + 1) * st + si];
+                v.z = state[(size_t)(ch + 2) * st + si];
+                v.w = state[(size_t)(ch + 3) * st + si];
+            } else {
+                const int row = p - st;
+                const uint2 u = *reinterpret_cast<const uint2*>(
+                    x + (size_t)row * c + ch);
+                const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&u);
+                v.x = __bfloat162float(bh[0]);
+                v.y = __bfloat162float(bh[1]);
+                v.z = __bfloat162float(bh[2]);
+                v.w = __bfloat162float(bh[3]);
+            }
+            a0 += w0[j] * v.x;
+            a1 += w1[j] * v.y;
+            a2 += w2[j] * v.z;
+            a3 += w3[j] * v.w;
+        }
+        float4 o;
+        o.x = a0 / (1.0f + __expf(-a0));
+        o.y = a1 / (1.0f + __expf(-a1));
+        o.z = a2 / (1.0f + __expf(-a2));
+        o.w = a3 / (1.0f + __expf(-a3));
+        __nv_bfloat162 h0 = __floats2bfloat162_rn(o.x, o.y);
+        __nv_bfloat162 h1 = __floats2bfloat162_rn(o.z, o.w);
+        uint2 ov;
+        ov.x = *reinterpret_cast<unsigned*>(&h0);
+        ov.y = *reinterpret_cast<unsigned*>(&h1);
+        *reinterpret_cast<uint2*>(y + (size_t)pos * c + ch) = ov;
+    } else {
+        const int s = pos - t;
+        const int p = t + s;
+        float4 v;
+        if (p < st) {
+            v.x = state[(size_t)(ch + 0) * st + p];
+            v.y = state[(size_t)(ch + 1) * st + p];
+            v.z = state[(size_t)(ch + 2) * st + p];
+            v.w = state[(size_t)(ch + 3) * st + p];
+        } else {
+            const int row = p - st;
+            const uint2 u = *reinterpret_cast<const uint2*>(
+                x + (size_t)row * c + ch);
+            const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&u);
+            v.x = __bfloat162float(bh[0]);
+            v.y = __bfloat162float(bh[1]);
+            v.z = __bfloat162float(bh[2]);
+            v.w = __bfloat162float(bh[3]);
+        }
+        ns[(size_t)(ch + 0) * st + s] = v.x;
+        ns[(size_t)(ch + 1) * st + s] = v.y;
+        ns[(size_t)(ch + 2) * st + s] = v.z;
+        ns[(size_t)(ch + 3) * st + s] = v.w;
     }
 }
 
@@ -779,8 +959,146 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
 {
     const int CH = 16;
     extern __shared__ float gdn_smem[];
-    float* sqk = gdn_smem;
-    float* sv = sqk + CH * 2 * s;
+    // q/k: [tt][lane 0..7][20] (16 значений + 4 паддинга) — float4-загрузки
+    // без банк-конфликтов; v: [tt][s].
+    const int QS = 8 * 20;
+    float* sq = gdn_smem;
+    float* sk = sq + CH * QS;
+    float* sv = sk + CH * QS;
+    float* seg = sv + CH * s;
+    float* sbeta = seg + CH;
+    const int h = blockIdx.x;
+    if (h >= hv) return;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = (int)(blockDim.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int grp = lane >> 3;          // 0..3 — строка j внутри варпа
+    const int l = lane & 7;             // 0..7 — срез из 16 измерений k
+    const int jbase = blockIdx.y * (nwarps * 4) + warp * 4 + grp;
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const float qscale = rsqrtf((float)s);
+    // 8 потоков на строку состояния: каждому 16 последовательных измерений
+    // (векторные float4 при загрузке/выгрузке). Раньше строка была размазана
+    // по 32 lane → 10 shfl/строку/токен; теперь 3 shfl и broadcast.
+    float st[16];
+    if (jbase < s) {
+        const float* src = state + ((size_t)h * (size_t)s + (size_t)jbase) * (size_t)s
+                         + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = src[kk];
+    } else {
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = 0.0f;
+    }
+    // shared-раскладка q/k: [tt][kk][8] — поток l читает kk*8+l без конфликтов.
+    for (int t0 = 0; t0 < t; t0 += CH) {
+        const int c = (t - t0 < CH) ? (t - t0) : CH;
+        for (int tt = warp; tt < c; tt += nwarps) {
+            const float* row = qkv + (size_t)(t0 + tt) * (size_t)in_stride;
+            const float* qr = row + q_off + hq * s;
+            const float* kr = row + k_off + hq * s;
+            const float* vr = row + v_off + h * s;
+            float qv[4], kv[4];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                qv[kk] = (d < s) ? qr[d] : 0.0f;
+                kv[kk] = (d < s) ? kr[d] : 0.0f;
+                if (d < s) sv[tt * s + d] = vr[d];
+            }
+            float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+            float kss = kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                qss += __shfl_xor_sync(0xffffffffu, qss, off);
+                kss += __shfl_xor_sync(0xffffffffu, kss, off);
+            }
+            const float qinv = 1.0f / sqrtf(qss + 1e-6f);
+            const float kinv = 1.0f / sqrtf(kss + 1e-6f);
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                if (d < s) {
+                    const int ll = d >> 4;
+                    const int kk2 = d & 15;
+                    sq[(tt * 8 + ll) * 20 + kk2] = (qv[kk] * qinv) * qscale;
+                    sk[(tt * 8 + ll) * 20 + kk2] = kv[kk] * kinv;
+                }
+            }
+        }
+        if (threadIdx.x < c) {
+            const int gtt = t0 + threadIdx.x;
+            seg[threadIdx.x] = expf(g[(size_t)gtt * (size_t)hv + (size_t)h]);
+            sbeta[threadIdx.x] = beta[(size_t)gtt * (size_t)hv + (size_t)h];
+        }
+        __syncthreads();
+        for (int tt = 0; tt < c; ++tt) {
+            const int gtt = t0 + tt;
+            const float* row = qkv + (size_t)gtt * (size_t)in_stride;
+            const float* qp = sq + (tt * 8 + l) * 20;
+            const float* kp = sk + (tt * 8 + l) * 20;
+            float kvv[16], qvv[16];
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 4) {
+                const float4 q4 = *reinterpret_cast<const float4*>(qp + kk);
+                const float4 k4 = *reinterpret_cast<const float4*>(kp + kk);
+                qvv[kk + 0] = q4.x; qvv[kk + 1] = q4.y;
+                qvv[kk + 2] = q4.z; qvv[kk + 3] = q4.w;
+                kvv[kk + 0] = k4.x; kvv[kk + 1] = k4.y;
+                kvv[kk + 2] = k4.z; kvv[kk + 3] = k4.w;
+            }
+            float dot = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) dot += st[kk] * kvv[kk];
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            const float eg = seg[tt];
+            const float b = sbeta[tt];
+            const float vv = (jbase < s) ? sv[tt * s + jbase] : 0.0f;
+            const float delta = (vv - dot * eg) * b;
+            float o = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                st[kk] = st[kk] * eg + delta * kvv[kk];
+                o += st[kk] * qvv[kk];
+            }
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+            o += __shfl_xor_sync(0xffffffffu, o, 4);
+            if (l == 0 && jbase < s) {
+                out[((size_t)gtt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)jbase] = o;
+            }
+        }
+        __syncthreads();
+    }
+    if (jbase < s) {
+        float* dst = out_state + ((size_t)h * (size_t)s + (size_t)jbase) * (size_t)s
+                   + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) dst[kk] = st[kk];
+    }
+}
+
+extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_bf16out_f32(
+    const float* __restrict__ qkv,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const float* __restrict__ state,
+    float* __restrict__ out_state,
+    __nv_bfloat16* __restrict__ out,
+    int t, int hk, int hv, int s,
+    int q_off, int k_off, int v_off, int in_stride)
+{
+    const int CH = 16;
+    extern __shared__ float gdn_smem[];
+    // q/k: [tt][lane 0..7][20] (16 значений + 4 паддинга) — float4-загрузки
+    // без банк-конфликтов; v: [tt][s].
+    const int QS = 8 * 20;
+    float* sq = gdn_smem;
+    float* sk = sq + CH * QS;
+    float* sv = sk + CH * QS;
     float* seg = sv + CH * s;
     float* sbeta = seg + CH;
     const int h = blockIdx.x;
@@ -837,8 +1155,8 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
                 if (d < s) {
                     const int ll = d >> 4;
                     const int kk2 = d & 15;
-                    sqk[tt * 2 * s + kk2 * 8 + ll] = (qv[kk] * qinv) * qscale;
-                    sqk[tt * 2 * s + s + kk2 * 8 + ll] = kv[kk] * kinv;
+                    sq[(tt * 8 + ll) * 20 + kk2] = (qv[kk] * qinv) * qscale;
+                    sk[(tt * 8 + ll) * 20 + kk2] = kv[kk] * kinv;
                 }
             }
         }
@@ -851,12 +1169,17 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
         for (int tt = 0; tt < c; ++tt) {
             const int gtt = t0 + tt;
             const float* row = qkv + (size_t)gtt * (size_t)in_stride;
-            const float* sp = sqk + tt * 2 * s;
+            const float* qp = sq + (tt * 8 + l) * 20;
+            const float* kp = sk + (tt * 8 + l) * 20;
             float kvv[16], qvv[16];
             #pragma unroll
-            for (int kk = 0; kk < 16; ++kk) {
-                qvv[kk] = sp[kk * 8 + l];
-                kvv[kk] = sp[s + kk * 8 + l];
+            for (int kk = 0; kk < 16; kk += 4) {
+                const float4 q4 = *reinterpret_cast<const float4*>(qp + kk);
+                const float4 k4 = *reinterpret_cast<const float4*>(kp + kk);
+                qvv[kk + 0] = q4.x; qvv[kk + 1] = q4.y;
+                qvv[kk + 2] = q4.z; qvv[kk + 3] = q4.w;
+                kvv[kk + 0] = k4.x; kvv[kk + 1] = k4.y;
+                kvv[kk + 2] = k4.z; kvv[kk + 3] = k4.w;
             }
             float dot = 0.0f;
             #pragma unroll
@@ -878,7 +1201,7 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
             o += __shfl_xor_sync(0xffffffffu, o, 2);
             o += __shfl_xor_sync(0xffffffffu, o, 4);
             if (l == 0 && jbase < s) {
-                out[((size_t)gtt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)jbase] = o;
+                out[((size_t)gtt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)jbase] = __float2bfloat16_rn(o);
             }
         }
         __syncthreads();
@@ -888,6 +1211,343 @@ extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_f32(
                    + (size_t)l * 16;
         #pragma unroll
         for (int kk = 0; kk < 16; ++kk) dst[kk] = st[kk];
+    }
+}
+
+extern "C" __global__ void gdn_qwen4_delta_packed_v2_tile_bf16_f32(
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const float* __restrict__ state,
+    float* __restrict__ out_state,
+    __nv_bfloat16* __restrict__ out,
+    int t, int hk, int hv, int s,
+    int q_off, int k_off, int v_off, int in_stride)
+{
+    const int CH = 16;
+    extern __shared__ float gdn_smem[];
+    // q/k: [tt][lane 0..7][20] (16 значений + 4 паддинга) — float4-загрузки
+    // без банк-конфликтов; v: [tt][s].
+    const int QS = 8 * 20;
+    float* sq = gdn_smem;
+    float* sk = sq + CH * QS;
+    float* sv = sk + CH * QS;
+    float* seg = sv + CH * s;
+    float* sbeta = seg + CH;
+    const int h = blockIdx.x;
+    if (h >= hv) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int grp = lane >> 3;          // 0..3 — строка j внутри варпа
+    const int l = lane & 7;             // 0..7 — срез из 16 измерений k
+    const int jbase = blockIdx.y * 32 + warp * 4 + grp;
+    const int rep = hv / hk;
+    const int hq = h / rep;
+    const float qscale = rsqrtf((float)s);
+    // 8 потоков на строку состояния: каждому 16 последовательных измерений
+    // (векторные float4 при загрузке/выгрузке). Раньше строка была размазана
+    // по 32 lane → 10 shfl/строку/токен; теперь 3 shfl и broadcast.
+    float st[16];
+    if (jbase < s) {
+        const float* src = state + ((size_t)h * (size_t)s + (size_t)jbase) * (size_t)s
+                         + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = src[kk];
+    } else {
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = 0.0f;
+    }
+    // shared-раскладка q/k: [tt][kk][8] — поток l читает kk*8+l без конфликтов.
+    for (int t0 = 0; t0 < t; t0 += CH) {
+        const int c = (t - t0 < CH) ? (t - t0) : CH;
+        for (int tt = warp; tt < c; tt += 8) {
+            const __nv_bfloat16* row = qkv + (size_t)(t0 + tt) * (size_t)in_stride;
+            const __nv_bfloat16* qr = row + q_off + hq * s;
+            const __nv_bfloat16* kr = row + k_off + hq * s;
+            const __nv_bfloat16* vr = row + v_off + h * s;
+            float qv[4], kv[4];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                qv[kk] = (d < s) ? __bfloat162float(qr[d]) : 0.0f;
+                kv[kk] = (d < s) ? __bfloat162float(kr[d]) : 0.0f;
+                if (d < s) sv[tt * s + d] = __bfloat162float(vr[d]);
+            }
+            float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+            float kss = kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                qss += __shfl_xor_sync(0xffffffffu, qss, off);
+                kss += __shfl_xor_sync(0xffffffffu, kss, off);
+            }
+            const float qinv = 1.0f / sqrtf(qss + 1e-6f);
+            const float kinv = 1.0f / sqrtf(kss + 1e-6f);
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                if (d < s) {
+                    const int ll = d >> 4;
+                    const int kk2 = d & 15;
+                    sq[(tt * 8 + ll) * 20 + kk2] = (qv[kk] * qinv) * qscale;
+                    sk[(tt * 8 + ll) * 20 + kk2] = kv[kk] * kinv;
+                }
+            }
+        }
+        if (threadIdx.x < c) {
+            const int gtt = t0 + threadIdx.x;
+            seg[threadIdx.x] = expf(g[(size_t)gtt * (size_t)hv + (size_t)h]);
+            sbeta[threadIdx.x] = beta[(size_t)gtt * (size_t)hv + (size_t)h];
+        }
+        __syncthreads();
+        for (int tt = 0; tt < c; ++tt) {
+            const int gtt = t0 + tt;
+            const __nv_bfloat16* row = qkv + (size_t)gtt * (size_t)in_stride;
+            const float* qp = sq + (tt * 8 + l) * 20;
+            const float* kp = sk + (tt * 8 + l) * 20;
+            float kvv[16], qvv[16];
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 4) {
+                const float4 q4 = *reinterpret_cast<const float4*>(qp + kk);
+                const float4 k4 = *reinterpret_cast<const float4*>(kp + kk);
+                qvv[kk + 0] = q4.x; qvv[kk + 1] = q4.y;
+                qvv[kk + 2] = q4.z; qvv[kk + 3] = q4.w;
+                kvv[kk + 0] = k4.x; kvv[kk + 1] = k4.y;
+                kvv[kk + 2] = k4.z; kvv[kk + 3] = k4.w;
+            }
+            float dot = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) dot += st[kk] * kvv[kk];
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            const float eg = seg[tt];
+            const float b = sbeta[tt];
+            const float vv = (jbase < s) ? sv[tt * s + jbase] : 0.0f;
+            const float delta = (vv - dot * eg) * b;
+            float o = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                st[kk] = st[kk] * eg + delta * kvv[kk];
+                o += st[kk] * qvv[kk];
+            }
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+            o += __shfl_xor_sync(0xffffffffu, o, 4);
+            if (l == 0 && jbase < s) {
+                out[((size_t)gtt * (size_t)hv + (size_t)h) * (size_t)s + (size_t)jbase] = __float2bfloat16_rn(o);
+            }
+        }
+        __syncthreads();
+    }
+    if (jbase < s) {
+        float* dst = out_state + ((size_t)h * (size_t)s + (size_t)jbase) * (size_t)s
+                   + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) dst[kk] = st[kk];
+    }
+}
+
+// Fused prefill GDN tail: conv1d+silu+l2norm(q/k) и delta-rule одним
+// ядром без промежуточного y [t,conv_dim] (экономит 2×134 МБ на слой).
+// Блок: одна value-голова (blockIdx.x) × 64 строк состояния (blockIdx.y),
+// 16 варпов = 512 потоков: в загрузке чанка 16 токенов каждый варп считает
+// conv+silu+l2norm своего токена из общего тайла proj в shared, затем все
+// варпы ведут свои строки состояния. Мат. порядок операций совпадает с
+// (conv-ядро + tile-delta), включая silu = a/(1+__expf(-a)) и l2-норму.
+extern "C" __global__ void gdn_qwen4_conv_delta_fused_f32(
+    const float* __restrict__ x,          // proj [t, conv_dim] f32
+    const float* __restrict__ cw,         // conv_w [conv_dim, conv_k] f32
+    const float* __restrict__ conv_state, // [conv_dim, conv_k-1] f32
+    const float* __restrict__ state,      // [hv, s, s] f32
+    float* __restrict__ out_state,        // [hv, s, s] f32
+    const float* __restrict__ g,          // [t, hv] f32
+    const float* __restrict__ beta,       // [t, hv] f32
+    float* __restrict__ ns,               // новый conv_state [conv_dim, conv_k-1]
+    float* __restrict__ out,              // [t, hv, s] f32
+    int t, int hk, int hv, int s, int nk, int conv_dim, int conv_k)
+{
+    const int CH = 16;
+    const int head = blockIdx.x;
+    if (head >= hv) return;
+    const int yblock = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nwarps = (int)(blockDim.x >> 5);
+    const int grp = lane >> 3;
+    const int l = lane & 7;
+    const int jbase = yblock * (nwarps * 4) + warp * 4 + grp;
+    const int rep = hv / hk;
+    const int hq = head / rep;
+    const int k_last = conv_k - 1;
+    const int nrows_max = CH + k_last;
+    const int ch_per_head = 3 * s;
+    const int s4 = s >> 2;
+    const float qscale = rsqrtf((float)s);
+    extern __shared__ __align__(16) unsigned char gdn_fused_smem[];
+    float* sq = reinterpret_cast<float*>(gdn_fused_smem);
+    float* sk = sq + CH * 8 * 20;
+    float* sv = sk + CH * 8 * 20;
+    float* seg = sv + CH * s;
+    float* sbeta = seg + CH;
+    float* sx = sbeta + CH;
+    float* scw = sx + nrows_max * 3 * s;
+    // Маска сегментов каналов головы в proj/conv_w.
+    const int seg_off[3] = { hq * s, nk + hq * s, 2 * nk + head * s };
+    // Веса свёртки головы → shared (3*s*conv_k floats).
+    for (int i = threadIdx.x; i < 3 * s * conv_k; i += (int)blockDim.x) {
+        const int seg_i = i / (s * conv_k);
+        const int rem = i - seg_i * s * conv_k;
+        const int d = rem / conv_k;
+        const int j = rem - d * conv_k;
+        scw[(size_t)(seg_i * conv_k + j) * (size_t)s + d] =
+            cw[(size_t)(seg_off[seg_i] + d) * (size_t)conv_k + j];
+    }
+    // Состояние строки delta-rule.
+    float st[16];
+    if (jbase < s) {
+        const float* src = state + ((size_t)head * (size_t)s + (size_t)jbase) * (size_t)s
+                         + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = src[kk];
+    } else {
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) st[kk] = 0.0f;
+    }
+    for (int t0 = 0; t0 < t; t0 += CH) {
+        const int c = (t - t0 < CH) ? (t - t0) : CH;
+        const int nr = c + k_last;
+        // Тайл входов свёртки: позиции t0-k_last .. t0+c-1 (3 сегмента
+        // головы), f32 в shared, float4-загрузками.
+        const int chunks = nr * 3 * s4;
+        for (int i = threadIdx.x; i < chunks; i += (int)blockDim.x) {
+            const int row = i / (3 * s4);
+            const int rem = i - row * (3 * s4);
+            const int seg_i = rem / s4;
+            const int c4 = (rem - seg_i * s4) * 4;
+            const int pos = t0 - k_last + row;
+            float4 v;
+            if (pos >= 0) {
+                const float* src = x + (size_t)pos * (size_t)conv_dim
+                    + (size_t)(seg_off[seg_i] + c4);
+                v = *reinterpret_cast<const float4*>(src);
+            } else {
+                const int si = pos + k_last;
+                const int ch0 = seg_off[seg_i] + c4;
+                v.x = conv_state[(size_t)(ch0 + 0) * k_last + si];
+                v.y = conv_state[(size_t)(ch0 + 1) * k_last + si];
+                v.z = conv_state[(size_t)(ch0 + 2) * k_last + si];
+                v.w = conv_state[(size_t)(ch0 + 3) * k_last + si];
+            }
+            float* dst = sx + (size_t)row * (size_t)(3 * s) + (size_t)(seg_i * s + c4);
+            *reinterpret_cast<float4*>(dst) = v;
+        }
+        if (threadIdx.x < c) {
+            const int gtt = t0 + threadIdx.x;
+            seg[threadIdx.x] = expf(g[(size_t)gtt * (size_t)hv + (size_t)head]);
+            sbeta[threadIdx.x] = beta[(size_t)gtt * (size_t)hv + (size_t)head];
+        }
+        __syncthreads();
+        // conv+silu+l2norm(q/k) по варпу на токен.
+        for (int tt = warp; tt < c; tt += nwarps) {
+            float qv[4], kv[4];
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                float aq = 0.0f, ak = 0.0f, av = 0.0f;
+                for (int j = 0; j < conv_k; ++j) {
+                    const float* rj = sx + (size_t)(tt + j) * (size_t)(3 * s);
+                    aq += scw[(size_t)j * (size_t)s + d] * rj[d];
+                    ak += scw[(size_t)(conv_k + j) * (size_t)s + d] * rj[s + d];
+                    av += scw[(size_t)(2 * conv_k + j) * (size_t)s + d] * rj[2 * s + d];
+                }
+                qv[kk] = aq / (1.0f + __expf(-aq));
+                kv[kk] = ak / (1.0f + __expf(-ak));
+                const float yv = av / (1.0f + __expf(-av));
+                sv[tt * s + d] = yv;
+            }
+            float qss = qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2] + qv[3] * qv[3];
+            float kss = kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2] + kv[3] * kv[3];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                qss += __shfl_xor_sync(0xffffffffu, qss, off);
+                kss += __shfl_xor_sync(0xffffffffu, kss, off);
+            }
+            const float qinv = 1.0f / sqrtf(qss + 1e-6f);
+            const float kinv = 1.0f / sqrtf(kss + 1e-6f);
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                const int d = lane + 32 * kk;
+                const int ll = d >> 4;
+                const int kk2 = d & 15;
+                sq[(tt * 8 + ll) * 20 + kk2] = (qv[kk] * qinv) * qscale;
+                sk[(tt * 8 + ll) * 20 + kk2] = kv[kk] * kinv;
+            }
+        }
+        __syncthreads();
+        for (int tt = 0; tt < c; ++tt) {
+            const int gtt = t0 + tt;
+            const float* qp = sq + (tt * 8 + l) * 20;
+            const float* kp = sk + (tt * 8 + l) * 20;
+            float kvv[16], qvv[16];
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk += 4) {
+                const float4 q4 = *reinterpret_cast<const float4*>(qp + kk);
+                const float4 k4 = *reinterpret_cast<const float4*>(kp + kk);
+                qvv[kk + 0] = q4.x; qvv[kk + 1] = q4.y;
+                qvv[kk + 2] = q4.z; qvv[kk + 3] = q4.w;
+                kvv[kk + 0] = k4.x; kvv[kk + 1] = k4.y;
+                kvv[kk + 2] = k4.z; kvv[kk + 3] = k4.w;
+            }
+            float dot = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) dot += st[kk] * kvv[kk];
+            dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+            dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+            const float eg = seg[tt];
+            const float b = sbeta[tt];
+            const float vv = (jbase < s) ? sv[tt * s + jbase] : 0.0f;
+            const float delta = (vv - dot * eg) * b;
+            float o = 0.0f;
+            #pragma unroll
+            for (int kk = 0; kk < 16; ++kk) {
+                st[kk] = st[kk] * eg + delta * kvv[kk];
+                o += st[kk] * qvv[kk];
+            }
+            o += __shfl_xor_sync(0xffffffffu, o, 1);
+            o += __shfl_xor_sync(0xffffffffu, o, 2);
+            o += __shfl_xor_sync(0xffffffffu, o, 4);
+            if (l == 0 && jbase < s) {
+                out[((size_t)gtt * (size_t)hv + (size_t)head) * (size_t)s + (size_t)jbase] = o;
+            }
+        }
+        __syncthreads();
+    }
+    if (jbase < s) {
+        float* dst = out_state + ((size_t)head * (size_t)s + (size_t)jbase) * (size_t)s
+                   + (size_t)l * 16;
+        #pragma unroll
+        for (int kk = 0; kk < 16; ++kk) dst[kk] = st[kk];
+    }
+    // Новый conv_state (только один блок на голову и один на пару q/k).
+    if (yblock == 0) {
+        const bool write_qk = (head % rep) == 0;
+        const int nseg = write_qk ? 3 : 1;
+        for (int i = threadIdx.x; i < nseg * s * k_last; i += (int)blockDim.x) {
+            const int seg_i = (write_qk ? (i / (s * k_last)) : 2);
+            const int rem = write_qk ? (i - seg_i * s * k_last) : i;
+            const int d = rem / k_last;
+            const int si = rem - d * k_last;
+            const int ch = seg_off[seg_i] + d;
+            const int p = t + si;
+            float v;
+            if (p < k_last) {
+                v = conv_state[(size_t)ch * k_last + p];
+            } else {
+                v = x[(size_t)(p - k_last) * (size_t)conv_dim + (size_t)ch];
+            }
+            ns[(size_t)ch * k_last + si] = v;
+        }
     }
 }
 
@@ -909,4 +1569,44 @@ extern "C" __global__ void gdn_gates_row_f32(
     const float sp = x > 20.0f ? x : log1pf(expf(x));
     g[i] = sp * a[hh];
     b[i] = 1.0f / (1.0f + expf(-row[h + hh]));
+}
+
+// RMSNormGated (hd=128) по одному варпу на строку (8 строк/блок, без
+// shared/барьеров). Порядок сложения squares бит-в-бит как в
+// gdn_norm_sigmoid_bf16_f32: (x_l+x_{l+64}) + (x_{l+32}+x_{l+96}), затем
+// shfl_down 16..1 = та же пара дерева.
+extern "C" __global__ void gdn_norm_sigmoid_bf16_multirow_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ z,
+    const float* __restrict__ w,
+    __nv_bfloat16* __restrict__ y,
+    int rows, float eps, int z_is_bf16)
+{
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const size_t base = (size_t)row * 128;
+    const float x0 = x[base + lane];
+    const float x1 = x[base + lane + 32];
+    const float x2 = x[base + lane + 64];
+    const float x3 = x[base + lane + 96];
+    float b = (x0 * x0 + x2 * x2) + (x1 * x1 + x3 * x3);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        b += __shfl_down_sync(0xffffffffu, b, off);
+    const float inv = rsqrtf(__shfl_sync(0xffffffffu, b, 0) / 128.0f + eps);
+    const int xs[4] = {lane, lane + 32, lane + 64, lane + 96};
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int i = xs[q];
+        const float xv = (q == 0) ? x0 : (q == 1 ? x1 : (q == 2 ? x2 : x3));
+        const float zz = (z_is_bf16 == 1)
+            ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(z)[base + i])
+            : ((z_is_bf16 == 2)
+                ? __half2float(reinterpret_cast<const __half*>(z)[base + i])
+                : z[base + i]);
+        const float v = xv * inv * w[i] * (1.0f / (1.0f + __expf(-zz)));
+        y[base + i] = __float2bfloat16_rn(v);
+    }
 }

@@ -23,6 +23,18 @@ extern "C" __global__ void cast_f32_f16_slice(
     y[i] = __float2half(x[off + (long long)i]);
 }
 
+/// bf16 → f16 cast (row-major activations) — точное сохранение значений
+/// bf16 в f16-диапазоне (для f16 GEMM с f16-проекциями GDN).
+extern "C" __global__ void cast_bf16_f16(
+    const __nv_bfloat16* __restrict__ x,
+    __half* __restrict__ y,
+    int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    y[i] = __float2half_rn(__bfloat162float(x[i]));
+}
+
 /// f32 → fp16 cast (weights/activations for fp16 GEMMs).
 extern "C" __global__ void cast_f32_f16(
     const float* __restrict__ x,

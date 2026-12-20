@@ -138,6 +138,15 @@ pub struct OclPacked {
     /// пришедшие блобы, а не весь буфер на каждый вызов.
     #[allow(clippy::type_complexity)]
     pub slots: Option<std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<OclTensor>>>>>,
+    /// Кэш карты эксперт→слот (E2S): после прогрева раскладка слотов не
+    /// меняется, и буфер с host-копией переиспользуется без blocking-заливки
+    /// на каждый вызов экспертного gemv.
+    #[allow(clippy::type_complexity)]
+    pub e2s: Option<
+        std::sync::Arc<
+            std::sync::Mutex<Option<(std::sync::Arc<OclTensor>, Vec<i32>)>>,
+        >,
+    >,
 }
 
 impl Clone for OclPacked {
@@ -148,6 +157,7 @@ impl Clone for OclPacked {
             row_bytes: self.row_bytes,
             store: self.store.clone(),
             slots: self.slots.clone(),
+            e2s: self.e2s.clone(),
         }
     }
 }

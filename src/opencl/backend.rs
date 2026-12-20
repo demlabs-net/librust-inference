@@ -41,7 +41,7 @@ impl OclBackend {
     ) -> Result<
         (
             Option<std::sync::Arc<super::tensor::OclTensor>>,
-            Option<super::tensor::OclTensor>,
+            Option<std::sync::Arc<super::tensor::OclTensor>>,
         ),
         BackendError,
     > {
@@ -85,8 +85,9 @@ impl OclBackend {
                 .filter_map(|(slot, _)| st.take_bytes(*slot).map(|b| (*slot, b)))
                 .collect()
         };
-        let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
-        for v in &sp.e2s {
+        let e2s_vec = sp.e2s.clone();
+        let mut e2s = Vec::with_capacity(e2s_vec.len() * 4);
+        for v in &e2s_vec {
             e2s.extend_from_slice(&v.to_le_bytes());
         }
         let full: Option<Vec<u8>> = if need_full {
@@ -108,7 +109,26 @@ impl OclBackend {
                 repins
             );
         }
-        let e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
+        let e2s_buf = if let Some(cell_e2s) = &p.e2s {
+            let mut g = cell_e2s.lock().unwrap_or_else(|e| e.into_inner());
+            let reuse = g
+                .as_ref()
+                .filter(|(_, h)| h == &e2s_vec)
+                .map(|(t, _)| t.clone());
+            if let Some(t) = reuse {
+                Some(t)
+            } else {
+                let t = std::sync::Arc::new(
+                    self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?,
+                );
+                *g = Some((t.clone(), e2s_vec));
+                Some(t)
+            }
+        } else {
+            Some(std::sync::Arc::new(
+                self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?,
+            ))
+        };
         let slots_buf = if let Some(bytes) = full {
             let t = std::sync::Arc::new(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
             if let Some(c) = &cell {
@@ -273,7 +293,7 @@ impl OclBackend {
         let res = super::moe_dev::experts_gemm_dev(
             &self.ocl,
             wdev,
-            e2s_buf.as_ref(),
+            e2s_buf.as_deref(),
             a.as_ocl(),
             out.as_ocl(),
             &plan,
@@ -753,6 +773,7 @@ impl Backend for OclBackend {
                 row_bytes: rb,
                 store: None,
                 slots: None,
+                e2s: None,
             },
             shape,
         ))
@@ -772,6 +793,7 @@ impl Backend for OclBackend {
                 row_bytes,
                 store: None,
                 slots: None,
+                e2s: None,
             },
             shape,
         ))
@@ -824,6 +846,7 @@ impl Backend for OclBackend {
                 row_bytes,
                 store: Some(Arc::new(Mutex::new(store))),
                 slots: Some(Arc::new(Mutex::new(None))),
+                e2s: Some(Arc::new(Mutex::new(None))),
             },
             shape,
         ))
@@ -2139,7 +2162,7 @@ impl Backend for OclBackend {
                 super::moe_dev::iq4nl_experts_final_dev(
                     &self.ocl,
                     wdev,
-                    e2s_buf.as_ref(),
+                    e2s_buf.as_deref(),
                     &plan,
                     act.as_ocl(),
                     w.as_ocl(),
@@ -2331,6 +2354,7 @@ mod tests {
                 row_bytes: rb,
                 store: Some(store.clone()),
                 slots: Some(Arc::new(Mutex::new(None))),
+                e2s: None,
             },
             vec![e_total * out_rows, k],
         );

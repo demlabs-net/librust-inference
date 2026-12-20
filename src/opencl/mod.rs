@@ -246,6 +246,9 @@ pub struct Ocl {
     /// держим до следующего `finish()`, иначе драйвер читает освобождённую
     /// память. Сейчас используется догрузкой слотов тира.
     pub pending_uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Постоянный буфер сетки IQ3S_GRID: не перезаливаем таблицу на каждый
+    /// вызов экспертного ядра (раньше 4 КБ + clCreateBuffer × каждое гемв).
+    iq3s_grid: std::sync::Mutex<Option<std::sync::Arc<tensor::OclTensor>>>,
 }
 
 fn ck(rc: i32, what: &str) -> Result<(), String> {
@@ -463,6 +466,7 @@ impl Ocl {
                 progs: std::sync::Mutex::new(std::collections::HashMap::new()),
                 kernels: std::sync::Mutex::new(std::collections::HashMap::new()),
                 pending_uploads: std::sync::Mutex::new(Vec::new()),
+                iq3s_grid: std::sync::Mutex::new(None),
                 pool,
             })
         }
@@ -900,6 +904,26 @@ impl Ocl {
     pub fn upload_bytes(&self, data: &[u8]) -> Result<tensor::OclTensor, String> {
         let t = self.alloc(data.len(), 1)?;
         self.write_buf(&t, data)?;
+        Ok(t)
+    }
+
+    /// Буфер сетки IQ3S_GRID (4 КБ) — создаётся один раз на контекст и живёт
+    /// до его конца (кэш не отдаёт его в пул).
+    pub fn iq3s_grid_buf(&self) -> Result<std::sync::Arc<tensor::OclTensor>, String> {
+        let mut g = self
+            .iq3s_grid
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = g.as_ref() {
+            return Ok(t.clone());
+        }
+        let grid = crate::weights_map::IQ3S_GRID;
+        let mut bytes = Vec::with_capacity(grid.len() * 8);
+        for v in grid {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let t = std::sync::Arc::new(self.upload_bytes(&bytes)?);
+        *g = Some(t.clone());
         Ok(t)
     }
 

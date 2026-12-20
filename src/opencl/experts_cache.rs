@@ -95,6 +95,8 @@ pub struct ExpertStore {
     calls: usize,
     /// сколько раз состав горячего набора менялся (диагностика)
     pub repins: u64,
+    /// Файл персистентности горячего набора (None — не сохраняем).
+    pin_file: Option<std::path::PathBuf>,
 }
 
 impl ExpertStore {
@@ -159,6 +161,7 @@ impl ExpertStore {
             counts: vec![0; n_experts],
             calls: 0,
             repins: 0,
+            pin_file: None,
         })
     }
 
@@ -173,6 +176,41 @@ impl ExpertStore {
         }
         self.n_pin = n_pin;
         Ok(self)
+    }
+
+    /// Включить персистентность горячего набора: при старте подхватить
+    /// сохранённый набор из `path` (если валиден), а при смене набора —
+    /// перезаписать его. Убирает холодный старт и вспышку догрузок после
+    /// перезапуска inferd.
+    pub fn with_pin_persist(mut self, path: std::path::PathBuf) -> Self {
+        if self.n_pin > 0 && let Ok(s) = std::fs::read_to_string(&path) {
+            let ids: Vec<usize> = s
+                .split_whitespace()
+                .filter_map(|x| x.parse::<usize>().ok())
+                .collect();
+            let valid = ids.len() == self.n_pin
+                && ids.iter().all(|&e| e < self.n_experts)
+                && ids.iter().enumerate().all(|(i, e)| !ids[..i].contains(e));
+            if valid {
+                self.pinned = ids;
+            }
+        }
+        self.pin_file = Some(path);
+        self
+    }
+
+    fn save_pins(&self) {
+        if let Some(p) = &self.pin_file {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let mut s = String::new();
+            for e in &self.pinned {
+                s.push_str(&format!("{e} "));
+            }
+            s.push('\n');
+            let _ = std::fs::write(p, s);
+        }
     }
 
     /// Состав горячего набора (по возрастанию id; индекс = слот).
@@ -204,10 +242,13 @@ impl ExpertStore {
     /// `None` — свободных и старых слотов нет вообще (не бывает: разных
     /// экспертов на вызов не больше слотов).
     fn alloc_slot(&self) -> Option<usize> {
-        if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
+        let first = self.pinned.len();
+        // Сначала свободные/старые LRU-слоты ВНЕ закреплённой зоны: иначе
+        // не-закреплённый эксперт займёт слот, куда в этом же вызове должен
+        // встать закреплённый (важно при старте с загруженным набором).
+        if let Some(i) = self.slots.iter().enumerate().skip(first).find_map(|(i, s)| s.is_none().then_some(i)) {
             return Some(i);
         }
-        let first = self.pinned.len();
         let stale = |from: usize| -> Option<usize> {
             self.slots
                 .iter()
@@ -216,7 +257,9 @@ impl ExpertStore {
                 .filter_map(|(i, s)| s.filter(|(_, t)| *t < self.tick).map(|_| i))
                 .min_by_key(|i| self.slots[*i].map_or(u64::MAX, |(_, t)| t))
         };
-        stale(first).or_else(|| stale(0))
+        stale(first)
+            .or_else(|| self.slots.iter().position(|s| s.is_none()))
+            .or_else(|| stale(0))
     }
 
     /// Учёт выборов и пересмотр горячего набора в конце окна. Слоты, чей
@@ -276,6 +319,7 @@ impl ExpertStore {
             }
             self.pinned = next;
             self.repins += 1;
+            self.save_pins();
         }
         // История тает: счётчики делятся пополам — дрейф виден за 1–2 окна.
         for c in self.counts.iter_mut() {
@@ -637,5 +681,40 @@ mod tests {
         let p3 = st.plan(&[0]).unwrap();
         assert_eq!(p3.loads.len(), 1);
         assert!(!p3.all_hits);
+    }
+
+    /// Персистентность горячего набора: после окна набор сохранён, новый стор
+    /// стартует с ним (без 128 холодных вызовов) и кладёт закреплённых в их
+    /// слоты, не сталкивая с LRU-экспертами первого вызова.
+    #[test]
+    fn pin_persist_roundtrip_and_seeded_slots() {
+        let path = std::env::temp_dir().join(format!(
+            "ri-pins-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let hot = [1usize, 4, 7];
+        let mut st = mem_store(20, 8, 3).with_pin_persist(path.clone());
+        run_window(&mut st, &hot, 2);
+        assert_eq!(st.pinned(), &hot[..]);
+        let saved = std::fs::read_to_string(&path).expect("файл набора");
+        assert_eq!(
+            saved.split_whitespace().collect::<Vec<_>>(),
+            vec!["1", "4", "7"]
+        );
+
+        let mut st2 = mem_store(20, 8, 3).with_pin_persist(path.clone());
+        assert_eq!(st2.pinned(), &hot[..]);
+        // первый вызов: закреплённые — в слоты своих рангов, холодные — вне зоны
+        let p = st2.plan(&[1, 4, 7, 9, 11]).unwrap();
+        for (rank, &e) in hot.iter().enumerate() {
+            assert_eq!(p.e2s[e], rank as i32, "эксперт {e} ранг {rank}");
+        }
+        assert!(p.e2s[9] >= 3 && p.e2s[11] >= 3, "холодные не в закреплённой зоне");
+        let p2 = st2.plan(&[1, 4, 7]).unwrap();
+        assert!(p2.all_hits && p2.loads.is_empty());
+        assert_eq!(st2.repins, 0);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -12,7 +12,6 @@
 
 use super::Ocl;
 use super::tensor::OclTensor;
-use crate::weights_map::IQ3S_GRID;
 use std::ffi::c_void;
 
 /// `kvalues_iq4nl` из ggml (ровно тот порядок, что в `weights_map`).
@@ -67,8 +66,7 @@ __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 void iq3s_experts_gemm_dev(__global const ulong* IQ3S_GRID,
                            __global const uchar* W,
                            __global const int* E2S,
-                           __global const int* GEXP, __global const int* GTOK,
-                           __global const int* GPAIR, __global const int* GN,
+                           __global const int* PLAN,
                            __global const float* X, __global float* Y,
                            const int out_rows, const int K, const int bpr,
                            const int row0, const int n_rows, const long row_bytes)
@@ -76,13 +74,14 @@ void iq3s_experts_gemm_dev(__global const ulong* IQ3S_GRID,
     __local float red[MAXTOK][NT];
     const int lid = get_local_id(0);
     const int g = (int)get_global_id(1);
+    const int ngp = (int)get_global_size(1);
     const int rbase = (int)get_group_id(0) * ROWS;
     if (rbase >= n_rows) return;
-    const int e = GEXP[g];
+    const int e = PLAN[g];
     // слот эксперта в буфере весов: E2S = NULL — полный буфер (identity),
     // иначе компактный буфер LRU-слотов дискового тира.
     const int es = (E2S != 0) ? E2S[e] : e;
-    const int ntok = GN[g];
+    const int ntok = PLAN[ngp + 2 * ngp * MAXTOK + g];
 
     const __global uchar* rowp[ROWS];
     for (int r = 0; r < ROWS; ++r) {
@@ -93,7 +92,7 @@ void iq3s_experts_gemm_dev(__global const ulong* IQ3S_GRID,
     }
     const __global float* xp[MAXTOK];
     for (int tt = 0; tt < ntok; ++tt) {
-        xp[tt] = X + (size_t)GTOK[g * MAXTOK + tt] * (size_t)K;
+        xp[tt] = X + (size_t)PLAN[ngp + g * MAXTOK + tt] * (size_t)K;
     }
 
     float acc[ROWS][MAXTOK];
@@ -160,7 +159,7 @@ void iq3s_experts_gemm_dev(__global const ulong* IQ3S_GRID,
                 if (tt < ntok) {
                     float s = 0.0f;
                     for (int i = 0; i < NT; ++i) s += red[tt][i];
-                    const int p = GPAIR[g * MAXTOK + tt];
+                    const int p = PLAN[ngp + ngp * MAXTOK + g * MAXTOK + tt];
                     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] = s;
                 }
             }
@@ -179,11 +178,9 @@ __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 #undef ROWS
 #define ROWS ROWS_IQ4
 
-void iq4nl_experts_gemm_dev(__global const float* KVTAB,
-                            __global const uchar* W,
+void iq4nl_experts_gemm_dev(__global const uchar* W,
                             __global const int* E2S,
-                            __global const int* GEXP, __global const int* GTOK,
-                            __global const int* GPAIR, __global const int* GN,
+                            __global const int* PLAN,
                             __global const float* X, __global float* Y,
                             const int out_rows, const int K, const int bpr,
                             const int row0, const int n_rows, const long row_bytes)
@@ -191,13 +188,14 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
     __local float red[MAXTOK][NT];
     const int lid = get_local_id(0);
     const int g = (int)get_global_id(1);
+    const int ngp = (int)get_global_size(1);
     const int rbase = (int)get_group_id(0) * ROWS;
     if (rbase >= n_rows) return;
-    const int e = GEXP[g];
+    const int e = PLAN[g];
     // слот эксперта в буфере весов: E2S = NULL — полный буфер (identity),
     // иначе компактный буфер LRU-слотов дискового тира.
     const int es = (E2S != 0) ? E2S[e] : e;
-    const int ntok = GN[g];
+    const int ntok = PLAN[ngp + 2 * ngp * MAXTOK + g];
 
     const __global uchar* rowp[ROWS];
     for (int r = 0; r < ROWS; ++r) {
@@ -208,7 +206,7 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
     }
     const __global float* xp[MAXTOK];
     for (int tt = 0; tt < ntok; ++tt) {
-        xp[tt] = X + (size_t)GTOK[g * MAXTOK + tt] * (size_t)K;
+        xp[tt] = X + (size_t)PLAN[ngp + g * MAXTOK + tt] * (size_t)K;
     }
 
     float acc[ROWS][MAXTOK];
@@ -267,7 +265,7 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
                 if (tt < ntok) {
                     float s = 0.0f;
                     for (int i = 0; i < NT; ++i) s += red[tt][i];
-                    const int p = GPAIR[g * MAXTOK + tt];
+                    const int p = PLAN[ngp + ngp * MAXTOK + g * MAXTOK + tt];
                     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] = s;
                 }
             }
@@ -286,8 +284,7 @@ void iq4nl_experts_gemm_dev(__global const float* KVTAB,
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 void f32_experts_gemm_dev(__global const uchar* W,
                           __global const int* E2S,
-                          __global const int* GEXP, __global const int* GTOK,
-                          __global const int* GPAIR, __global const int* GN,
+                          __global const int* PLAN,
                           __global const float* X, __global float* Y,
                           const int out_rows, const int K, const int bpr,
                           const int row0, const int n_rows, const long row_bytes)
@@ -295,13 +292,14 @@ void f32_experts_gemm_dev(__global const uchar* W,
     __local float red[MAXTOK][NT];
     const int lid = get_local_id(0);
     const int g = (int)get_global_id(1);
+    const int ngp = (int)get_global_size(1);
     const int rbase = (int)get_group_id(0) * ROWS;
     if (rbase >= n_rows) return;
-    const int e = GEXP[g];
+    const int e = PLAN[g];
     // слот эксперта в буфере весов: E2S = NULL — полный буфер (identity),
     // иначе компактный буфер LRU-слотов дискового тира.
     const int es = (E2S != 0) ? E2S[e] : e;
-    const int ntok = GN[g];
+    const int ntok = PLAN[ngp + 2 * ngp * MAXTOK + g];
 
     const __global float* rowp[ROWS];
     for (int r = 0; r < ROWS; ++r) {
@@ -312,7 +310,7 @@ void f32_experts_gemm_dev(__global const uchar* W,
     }
     const __global float* xp[MAXTOK];
     for (int tt = 0; tt < ntok; ++tt) {
-        xp[tt] = X + (size_t)GTOK[g * MAXTOK + tt] * (size_t)K;
+        xp[tt] = X + (size_t)PLAN[ngp + g * MAXTOK + tt] * (size_t)K;
     }
 
     float acc[ROWS][MAXTOK];
@@ -347,7 +345,7 @@ void f32_experts_gemm_dev(__global const uchar* W,
                 if (tt < ntok) {
                     float s = 0.0f;
                     for (int i = 0; i < NT; ++i) s += red[tt][i];
-                    const int p = GPAIR[g * MAXTOK + tt];
+                    const int p = PLAN[ngp + ngp * MAXTOK + g * MAXTOK + tt];
                     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] = s;
                 }
             }
@@ -362,8 +360,7 @@ void f32_experts_gemm_dev(__global const uchar* W,
 __kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
                                    __global const uchar* W,
                                    __global const int* E2S,
-                                   __global const int* GEXP, __global const int* GTOK,
-                                   __global const int* GPAIR, __global const int* GN,
+                                   __global const int* PLAN,
                                    __global const float* X, __global float* Y,
                                    const int out_rows, const int K, const int bpr,
                                    const int row0, const int n_rows, const long row_bytes,
@@ -373,9 +370,9 @@ __kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
     if (gid >= n_groups * n_rows) return;
     const int g = gid / n_rows;
     const int rr = gid - g * n_rows;
-    const int e = GEXP[g];
+    const int e = PLAN[g];
     const int es = (E2S != 0) ? E2S[e] : e;
-    const int tt = GTOK[g * MAXTOK];
+    const int tt = PLAN[n_groups + g * MAXTOK];
     const __global float* xp = X + (size_t)tt * (size_t)K;
     const __global uchar* rp = W + ((size_t)es * (size_t)out_rows +
                                     (size_t)(row0 + rr)) * (size_t)row_bytes;
@@ -414,16 +411,14 @@ __kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
             }
         }
     }
-    const int p = GPAIR[g * MAXTOK];
+    const int p = PLAN[n_groups + n_groups * MAXTOK + g * MAXTOK];
     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] =
         ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
-__kernel void iq4nl_experts_row_dev(__global const float* KVTAB,
-                                    __global const uchar* W,
+__kernel void iq4nl_experts_row_dev(__global const uchar* W,
                                     __global const int* E2S,
-                                    __global const int* GEXP, __global const int* GTOK,
-                                    __global const int* GPAIR, __global const int* GN,
+                                    __global const int* PLAN,
                                     __global const float* X, __global float* Y,
                                     const int out_rows, const int K, const int bpr,
                                     const int row0, const int n_rows, const long row_bytes,
@@ -433,9 +428,9 @@ __kernel void iq4nl_experts_row_dev(__global const float* KVTAB,
     if (gid >= n_groups * n_rows) return;
     const int g = gid / n_rows;
     const int rr = gid - g * n_rows;
-    const int e = GEXP[g];
+    const int e = PLAN[g];
     const int es = (E2S != 0) ? E2S[e] : e;
-    const int tt = GTOK[g * MAXTOK];
+    const int tt = PLAN[n_groups + g * MAXTOK];
     const __global float* xp = X + (size_t)tt * (size_t)K;
     const __global uchar* rp = W + ((size_t)es * (size_t)out_rows +
                                     (size_t)(row0 + rr)) * (size_t)row_bytes;
@@ -463,7 +458,7 @@ __kernel void iq4nl_experts_row_dev(__global const float* KVTAB,
         a6 += d * IQ4NL_KVC[nib.s6] * xp[k0 + 6];
         a7 += d * IQ4NL_KVC[nib.s7] * xp[k0 + 7];
     }
-    const int p = GPAIR[g * MAXTOK];
+    const int p = PLAN[n_groups + n_groups * MAXTOK + g * MAXTOK];
     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] =
         ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
@@ -490,10 +485,10 @@ pub fn experts_gemm_dev(
     n_rows: usize,
     opts: &str,
 ) -> Result<(), String> {
-    let (name, table): (&str, Option<&[f32]>) = match fmt {
-        3 => ("iq3s_experts_gemm_dev", None),
-        2 => ("iq4nl_experts_gemm_dev", Some(&IQ4NL_KV)),
-        0 => ("f32_experts_gemm_dev", None),
+    let name: &str = match fmt {
+        3 => "iq3s_experts_gemm_dev",
+        2 => "iq4nl_experts_gemm_dev",
+        0 => "f32_experts_gemm_dev",
         other => return Err(format!("experts_gemm_dev: формат {other} не поддержан")),
     };
     let bpr = match fmt {
@@ -560,18 +555,19 @@ pub fn experts_gemm_dev(
         );
     }
     let gridb = if fmt == 3 {
-        Some(o.buffer(IQ3S_GRID.as_slice(), false)?)
+        Some(o.iq3s_grid_buf()?)
     } else {
         None
     };
-    let tabb = match table {
-        Some(t) => Some(o.buffer(t, false)?),
-        None => None,
-    };
-    let gexpb = o.buffer(&plan.gexp, false)?;
-    let gtokb = o.buffer(&plan.gtok, false)?;
-    let gpairb = o.buffer(&plan.gpair, false)?;
-    let gnb = o.buffer(&plan.gn, false)?;
+    // План групп — один компактный буфер [GEXP | GTOK | GPAIR | GN]
+    // (вместо четырёх отдельных буферов и четырёх blocking-заливок на вызов).
+    let ng = plan.gexp.len();
+    let mut plan_arr = Vec::with_capacity(ng * (2 + 2 * plan.max_tok));
+    plan_arr.extend_from_slice(&plan.gexp);
+    plan_arr.extend_from_slice(&plan.gtok);
+    plan_arr.extend_from_slice(&plan.gpair);
+    plan_arr.extend_from_slice(&plan.gn);
+    let planb = o.buffer(&plan_arr, false)?;
 
     let sz = std::mem::size_of::<super::ClMem>();
     let (orows, kk, bpri) = (out_rows as i32, k as i32, bpr as i32);
@@ -579,10 +575,7 @@ pub fn experts_gemm_dev(
     let rb = row_bytes as i64;
     let mut args: Vec<(usize, *const c_void)> = Vec::new();
     if let Some(g) = &gridb {
-        args.push((sz, g as *const _ as *const _));
-    }
-    if let Some(t) = &tabb {
-        args.push((sz, t as *const _ as *const _));
+        args.push((sz, &g.buf as *const _ as *const _));
     }
     args.push((sz, &w.buf as *const _ as *const _));
     let null_mem: super::ClMem = std::ptr::null_mut();
@@ -590,10 +583,7 @@ pub fn experts_gemm_dev(
         Some(t) => args.push((sz, &t.buf as *const _ as *const _)),
         None => args.push((sz, &null_mem as *const _ as *const _)),
     }
-    args.push((sz, &gexpb as *const _ as *const _));
-    args.push((sz, &gtokb as *const _ as *const _));
-    args.push((sz, &gpairb as *const _ as *const _));
-    args.push((sz, &gnb as *const _ as *const _));
+    args.push((sz, &planb as *const _ as *const _));
     args.push((sz, &x.buf as *const _ as *const _));
     args.push((sz, &y.buf as *const _ as *const _));
     args.push((std::mem::size_of::<i32>(), &orows as *const _ as *const _));
@@ -638,16 +628,9 @@ pub fn experts_gemm_dev(
     // переиспользуются следующими вызовами (иначе use-after-free → SIGSEGV).
     let (_rk, _rp, rm) = o.release_fns();
     unsafe {
-        for b in [gexpb, gtokb, gpairb, gnb] {
-            rm(b);
-        }
-        if let Some(b) = gridb {
-            rm(b);
-        }
-        if let Some(b) = tabb {
-            rm(b);
-        }
+        rm(planb);
     }
+    let _ = gridb;
     res
 }
 

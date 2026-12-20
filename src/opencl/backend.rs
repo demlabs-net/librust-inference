@@ -806,7 +806,13 @@ impl Backend for OclBackend {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0);
-        let store = store.with_pin(pin).map_err(Self::kerr)?;
+        let mut store = store.with_pin(pin).map_err(Self::kerr)?;
+        if pin > 0 && let Ok(dir) = std::env::var("INKLING_EXPERT_PIN_DIR") {
+            let path = std::path::Path::new(&dir).join(format!(
+                "pin-{file_offset:x}-{n_experts}-{row_bytes}.txt"
+            ));
+            store = store.with_pin_persist(path);
+        }
         // данных в VRAM нет: заглушка на 1 элемент, веса поднимаются из стора
         let dummy = self.ocl.upload_bytes(&[0u8; 4]).map_err(Self::kerr)?;
         Ok(Tensor::from_ocl_packed(

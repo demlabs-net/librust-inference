@@ -74,6 +74,140 @@ void attn_reduce(__global const float* SC, __global const float* V, __global flo
     }
     Y[(size_t)j * (size_t)(h * d) + (size_t)hh * (size_t)d + i] = acc / z;
 }
+
+// Fused-внимание по слитной проекции: clip q/rel, rel-таблица на месте и
+// softmax+V одним запуском. Одна work-group на (j, hh). SRC[T, srcstride]:
+// q — [0, h*d), rel — [h*d, h*d+h*nr), sink — [sink_off, sink_off+h)
+// (сырые проекции; клип и tau применяются здесь).
+#define AB_MAXD 128
+#define AB_MAXNR 32
+#define AB_MAXS 1024
+__kernel __attribute__((reqd_work_group_size(NTD, 1, 1)))
+void attn_bundle(__global const float* SRC, __global const float* KC,
+                 __global const float* VC, __global const float* SQ,
+                 __global const float* SR, __global const float* BIAS,
+                 __global const float* TAU, __global float* Y,
+                 const int t, const int h, const int hkv, const int d,
+                 const int nr, const int s, const int x_ext, const int pos0,
+                 const int window, const int srcstride, const int sink_off,
+                 const float tq, const float tr, const float scale,
+                 const int has_tau)
+{
+    __local float ql[AB_MAXD];
+    __local float rl[AB_MAXNR];
+    __local float sc[AB_MAXS];
+    __local float red[NTD];
+    const int j = (int)get_group_id(0);
+    const int hh = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int kvh = hh * hkv / h;
+    const size_t base = (size_t)j * (size_t)srcstride;
+    const __global float* qp = SRC + base;
+    const __global float* rp = SRC + base + (size_t)h * (size_t)d;
+    const float sink = SRC[base + (size_t)sink_off + (size_t)hh];
+    const float tau = (has_tau != 0) ? TAU[j] : 1.0f;
+
+    // клип q по головам (dim=d)
+    float qs = 0.0f;
+    if (lid < d) {
+        const float v = qp[hh * d + lid] * SQ[hh * d + lid];
+        qs = v * v;
+    }
+    red[lid] = qs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NTD / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float nq = sqrt(red[0]);
+    const float fq = tq / fmax(nq, tq);
+    if (lid < d) {
+        ql[lid] = qp[hh * d + lid] * SQ[hh * d + lid] * fq * tau;
+    }
+    // клип rel по головам (dim=nr)
+    float rs = 0.0f;
+    if (lid < nr) {
+        const float v = rp[hh * nr + lid] * SR[hh * nr + lid];
+        rs = v * v;
+    }
+    red[lid] = rs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NTD / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float nrnorm = sqrt(red[0]);
+    const float fr = tr / fmax(nrnorm, tr);
+    if (lid < nr) {
+        rl[lid] = rp[hh * nr + lid] * SR[hh * nr + lid] * fr * tau;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int pos_q = pos0 + j;
+    for (int kv = lid; kv < s; kv += NTD) {
+        const int dist = pos_q - kv;
+        float sv = -INFINITY;
+        if (!(dist < 0 || (window > 0 && dist >= window))) {
+            const __global float* kp =
+                KC + (size_t)kv * (size_t)(hkv * d) + (size_t)kvh * (size_t)d;
+            float dot = 0.0f;
+            for (int i = 0; i < d; ++i) dot += ql[i] * kp[i];
+            const int bin = (dist < x_ext) ? dist : x_ext;
+            float bias = 0.0f;
+            if (bin < x_ext) {
+                const __global float* bp = BIAS + (size_t)bin * (size_t)nr;
+                for (int r = 0; r < nr; ++r) bias += bp[r] * rl[r];
+            }
+            sv = dot * scale + bias - sink;
+        }
+        sc[kv] = sv;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // m = max(0, max scores) — sink-логит 0 участвует в максимуме
+    float lm = 0.0f;
+    for (int kv = lid; kv < s; kv += NTD) lm = fmax(lm, sc[kv]);
+    red[lid] = lm;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NTD / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] = fmax(red[lid], red[lid + step]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float m = red[0];
+
+    float lz = 0.0f;
+    for (int kv = lid; kv < s; kv += NTD) {
+        const float v = sc[kv];
+        if (v != -INFINITY) lz += exp(v - m);
+    }
+    red[lid] = lz;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NTD / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) red[0] += exp(-m);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float z = red[0];
+
+    for (int kv = lid; kv < s; kv += NTD) {
+        const float v = sc[kv];
+        sc[kv] = (v == -INFINITY) ? 0.0f : exp(v - m);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (lid < d) {
+        float acc = 0.0f;
+        for (int kv = 0; kv < s; ++kv) {
+            const float p = sc[kv];
+            if (p != 0.0f) {
+                acc += p * VC[(size_t)kv * (size_t)(hkv * d) +
+                              (size_t)kvh * (size_t)d + (size_t)lid];
+            }
+        }
+        Y[(size_t)j * (size_t)(h * d) + (size_t)hh * (size_t)d + (size_t)lid] = acc / z;
+    }
+}
 "#;
 
 /// `o = attn(q, k, v, table)` — см. контракт `Backend::inkling_attn`.
@@ -216,6 +350,74 @@ pub fn attn_dev(
     o.run2d(k_reduce, t * 128, h, &[128, 1])
 }
 
+/// Fused-внимание по слитной проекции (см. `Backend::inkling_attn_bundle`).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_bundle_dev(
+    o: &Ocl,
+    src: &super::tensor::OclTensor,
+    kc: &super::tensor::OclTensor,
+    vc: &super::tensor::OclTensor,
+    sq: &super::tensor::OclTensor,
+    sr: &super::tensor::OclTensor,
+    bias: &super::tensor::OclTensor,
+    tau: Option<&super::tensor::OclTensor>,
+    y: &super::tensor::OclTensor,
+    t: usize,
+    h: usize,
+    hkv: usize,
+    d: usize,
+    nr: usize,
+    x_ext: usize,
+    pos0: usize,
+    window: Option<usize>,
+    s: usize,
+    srcstride: usize,
+    sink_off: usize,
+    tq: f32,
+    tr: f32,
+) -> Result<(), String> {
+    assert!(d <= 128, "attn_bundle: d ≤ 128");
+    assert!(nr <= 32, "attn_bundle: nr ≤ 32");
+    assert!(s <= 1024, "attn_bundle: s ≤ 1024");
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "attn_bundle")?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let (ti, hi, hkvi, di) = (t as i32, h as i32, hkv as i32, d as i32);
+    let (nri, si, xe, p0) = (nr as i32, s as i32, x_ext as i32, pos0 as i32);
+    let win = window.map(|w| w as i32).unwrap_or(0);
+    let (sstride, soff) = (srcstride as i32, sink_off as i32);
+    let has_tau = i32::from(tau.is_some());
+    let tau_buf = tau.unwrap_or(src);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let args: [(usize, *const c_void); 23] = [
+        (sz, &src.buf as *const _ as *const _),
+        (sz, &kc.buf as *const _ as *const _),
+        (sz, &vc.buf as *const _ as *const _),
+        (sz, &sq.buf as *const _ as *const _),
+        (sz, &sr.buf as *const _ as *const _),
+        (sz, &bias.buf as *const _ as *const _),
+        (sz, &tau_buf.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hkvi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &di as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nri as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &si as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xe as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &p0 as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &win as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &sstride as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &soff as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &tq as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &tr as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &scale as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has_tau as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run2d(kern, t * 128, h, &[128, 1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +538,150 @@ mod tests {
             }
             eprintln!("attn t={t} s={s} окно={window:?}: max|Δ|={max:.3e} (|y|max={scale:.2})");
             assert!(max < 1e-6, "attn: {max}");
+        }
+    }
+
+    /// Fused-внимание по слитной проекции (clip q/rel, rel-таблица на месте,
+    /// softmax+V одним ядром) сверяется с эталоном: клип → tau → таблица →
+    /// `reference` (тот же CPU-эталон, что у двухъядерного пути).
+    #[test]
+    fn opencl_attn_bundle_matches_reference() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (h, hkv, d, nr, x_ext) = (4usize, 2usize, 16usize, 8usize, 8usize);
+        let (tq, tr) = (6.0f32, 2.5f32);
+        let cases: [(usize, usize, Option<usize>, bool); 3] = [
+            (1, 6, None, false),
+            (3, 10, Some(4), false),
+            (2, 20, None, true),
+        ];
+        for (t, s, window, with_tau) in cases {
+            let hd = h * d;
+            let hnr = h * nr;
+            let g = hkv * d;
+            let sink_off = hd + hnr;
+            let stride = sink_off + h + g; // +запас, чтобы поймать ошибки шага
+            let pos0 = s.saturating_sub(t);
+            let q_raw = lcg(t * hd, 0x1111 + s as u64);
+            let r_raw = lcg(t * hnr, 0x2222 + s as u64);
+            let sink_raw = lcg(t * h, 0x3333 + s as u64);
+            let sq = lcg(hd, 0x4444 + s as u64);
+            let sr = lcg(hnr, 0x5555 + s as u64);
+            let bias = lcg((x_ext + 1) * nr, 0x6666 + s as u64);
+            let k = lcg(s * g, 0x7777 + s as u64);
+            let v = lcg(s * g, 0x8888 + s as u64);
+            let mut src = vec![0f32; t * stride];
+            for j in 0..t {
+                src[j * stride..j * stride + hd].copy_from_slice(&q_raw[j * hd..(j + 1) * hd]);
+                src[j * stride + hd..j * stride + hd + hnr]
+                    .copy_from_slice(&r_raw[j * hnr..(j + 1) * hnr]);
+                src[j * stride + sink_off..j * stride + sink_off + h]
+                    .copy_from_slice(&sink_raw[j * h..(j + 1) * h]);
+            }
+            let tau: Vec<f32> = (0..t)
+                .map(|j| {
+                    if with_tau {
+                        1.0 + 0.1 * (((pos0 + j + 1) as f32 / 64.0).max(1.0)).ln()
+                    } else {
+                        1.0
+                    }
+                })
+                .collect();
+            // CPU-эталон: клип по головам, tau, таблица, attention.
+            let clip = |x: &[f32], sc: &[f32], heads: usize, dim: usize, thr: f32| -> Vec<f32> {
+                let mut y = vec![0f32; x.len()];
+                for row in 0..t {
+                    for hh in 0..heads {
+                        let mut nrm = 0f32;
+                        for i in 0..dim {
+                            let z = x[row * heads * dim + hh * dim + i] * sc[hh * dim + i];
+                            nrm += z * z;
+                        }
+                        let f = thr / nrm.sqrt().max(thr);
+                        for i in 0..dim {
+                            let z = x[row * heads * dim + hh * dim + i] * sc[hh * dim + i];
+                            y[row * heads * dim + hh * dim + i] = z * f * tau[row];
+                        }
+                    }
+                }
+                y
+            };
+            let q = clip(&q_raw, &sq, h, d, tq);
+            let r = clip(&r_raw, &sr, h, nr, tr);
+            let mut table = vec![0f32; (x_ext + 1) * h * t];
+            for x in 0..x_ext {
+                for hh in 0..h {
+                    for j in 0..t {
+                        let mut acc = 0f32;
+                        for rr in 0..nr {
+                            acc += bias[x * nr + rr] * r[j * hnr + hh * nr + rr];
+                        }
+                        table[(x * h + hh) * t + j] = acc - sink_raw[j * h + hh];
+                    }
+                }
+            }
+            for hh in 0..h {
+                for j in 0..t {
+                    table[(x_ext * h + hh) * t + j] = -sink_raw[j * h + hh];
+                }
+            }
+            let want = reference(&q, &k, &v, &table, h, hkv, d, x_ext, pos0, t, window, s);
+
+            let src_b = o.upload_f32(&src).unwrap();
+            let k_b = o.upload_f32(&k).unwrap();
+            let v_b = o.upload_f32(&v).unwrap();
+            let sq_b = o.upload_f32(&sq).unwrap();
+            let sr_b = o.upload_f32(&sr).unwrap();
+            let bias_b = o.upload_f32(&bias).unwrap();
+            let tau_b = if with_tau {
+                Some(o.upload_f32(&tau).unwrap())
+            } else {
+                None
+            };
+            let y_b = o.alloc(t * hd, 4).unwrap();
+            attn_bundle_dev(
+                &o,
+                &src_b,
+                &k_b,
+                &v_b,
+                &sq_b,
+                &sr_b,
+                &bias_b,
+                tau_b.as_ref(),
+                &y_b,
+                t,
+                h,
+                hkv,
+                d,
+                nr,
+                x_ext,
+                pos0,
+                window,
+                s,
+                stride,
+                sink_off,
+                tq,
+                tr,
+            )
+            .expect("attn_bundle_dev");
+            let got = o.download_f32(&y_b).unwrap();
+            let mut max = 0f32;
+            for (a, b) in got.iter().zip(&want) {
+                max = max.max((a - b).abs());
+            }
+            let mut acc = 0f32;
+            for w in &want {
+                acc = acc.max(w.abs());
+            }
+            eprintln!(
+                "attn_bundle t={t} s={s} окно={window:?} tau={with_tau}: max|Δ|={max:.3e} (|y|max={acc:.2})"
+            );
+            assert!(max < 2e-5, "attn_bundle: {max}");
         }
     }
 }

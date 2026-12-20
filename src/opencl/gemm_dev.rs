@@ -69,7 +69,7 @@ const SRC: &str = r#"
 // y[t, m] = Σ_k deqQ8_0(b[m,k])·x[t,k]
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 void q8_0_gemm_nt(__global const uchar* B, __global const float* X, __global float* Y,
-                  const int n_rows, const int k, const int t)
+                  const int n_rows, const int k, const int t, const int row_off)
 {
     __local float red[NT];
     // 08.12: одна работа-группа на GROWS строк. У gemv на строку приходится
@@ -98,8 +98,9 @@ void q8_0_gemm_nt(__global const uchar* B, __global const float* X, __global flo
             const float xo = x[base + 24], xp = x[base + 25], xq = x[base + 26], xr = x[base + 27];
             const float xs = x[base + 28], xt = x[base + 29], xu = x[base + 30], xv = x[base + 31];
             for (int r = 0; r < GROWS; ++r) {
-                const int m = m0 + r;
-                if (m >= n_rows) continue;
+                const int ml = m0 + r;
+                if (ml >= n_rows) continue;
+                const int m = row_off + ml;
                 const __global uchar* blk = B + ((size_t)m * (size_t)nb + (size_t)b) * 34u;
                 const uint hb = (uint)blk[0] | ((uint)blk[1] << 8);
                 const uint sign = (hb & 0x8000u) << 16;
@@ -143,14 +144,14 @@ void q8_0_gemm_nt(__global const uchar* B, __global const float* X, __global flo
             }
         }
         for (int r = 0; r < GROWS; ++r) {
-            const int m = m0 + r;
+            const int ml = m0 + r;
             red[lid] = acc[r];
             barrier(CLK_LOCAL_MEM_FENCE);
             for (int step = NT / 2; step > 0; step >>= 1) {
                 if (lid < step) red[lid] += red[lid + step];
                 barrier(CLK_LOCAL_MEM_FENCE);
             }
-            if (lid == 0 && m < n_rows) Y[(size_t)tt * (size_t)n_rows + (size_t)m] = red[0];
+            if (lid == 0 && ml < n_rows) Y[(size_t)tt * (size_t)n_rows + (size_t)ml] = red[0];
             barrier(CLK_LOCAL_MEM_FENCE);
         }
     }
@@ -181,12 +182,13 @@ inline float q8_h2f(ushort h) {
 #endif
 }
 __kernel void q8_0_gemm_nt_row(__global const uchar* B, __global const float* X,
-                               __global float* Y, const int n_rows, const int k)
+                               __global float* Y, const int n_rows, const int k,
+                               const int row_off)
 {
     const int m = (int)get_global_id(0);
     if (m >= n_rows) return;
     const int nb = k >> 5;
-    const __global uchar* rp = B + (size_t)m * (size_t)nb * 34u;
+    const __global uchar* rp = B + (size_t)(row_off + m) * (size_t)nb * 34u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     for (int b = 0; b < nb; ++b) {
@@ -237,6 +239,54 @@ __kernel void q8_0_gemm_nt_row_sigmul(__global const uchar* B, __global const fl
     Y[m] = SIG[m] / (1.0f + exp(-g));
 }
 
+// Q8_0 gemv (t=1, item на строку) + причинная свёртка ширины kc с остатком
+// (attn_output → conv+add одним запуском; minus буфер wo и conv_add).
+__kernel void q8_0_gemm_nt_row_conv_add(__global const uchar* B,
+                                        __global const float* X,
+                                        __global const float* WC,
+                                        __global const float* S,
+                                        __global const float* RES,
+                                        __global float* Y,
+                                        __global float* NS,
+                                        const int n_rows, const int k,
+                                        const int kc, const int has_res)
+{
+    const int m = (int)get_global_id(0);
+    if (m >= n_rows) return;
+    const int nb = k >> 5;
+    const __global uchar* rp = B + (size_t)m * (size_t)nb * 34u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const __global uchar* blk = rp + b * 34;
+        const float d = q8_h2f((ushort)(blk[0] | (blk[1] << 8)));
+        const __global char* q = (const __global char*)(blk + 2);
+        const __global float* xb = X + (b << 5);
+        a0 += d * dot(convert_float4(vload4(0, q)),      vload4(0, xb));
+        a1 += d * dot(convert_float4(vload4(0, q + 4)),  vload4(0, xb + 4));
+        a2 += d * dot(convert_float4(vload4(0, q + 8)),  vload4(0, xb + 8));
+        a3 += d * dot(convert_float4(vload4(0, q + 12)), vload4(0, xb + 12));
+        a4 += d * dot(convert_float4(vload4(0, q + 16)), vload4(0, xb + 16));
+        a5 += d * dot(convert_float4(vload4(0, q + 20)), vload4(0, xb + 20));
+        a6 += d * dot(convert_float4(vload4(0, q + 24)), vload4(0, xb + 24));
+        a7 += d * dot(convert_float4(vload4(0, q + 28)), vload4(0, xb + 28));
+    }
+    const float wo = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    const int k1 = kc - 1;
+    float acc = wo; // xcur в numerators свёртки
+    for (int j = 0; j < kc; ++j) {
+        const float a = (j < k1) ? S[(size_t)m * k1 + j] : wo;
+        acc += WC[(size_t)m * kc + j] * a;
+    }
+    float yv = acc / sqrt((float)(kc + 1));
+    if (has_res != 0) yv += RES[m];
+    Y[m] = yv;
+    for (int j = 0; j < k1; ++j) {
+        NS[(size_t)m * k1 + j] =
+            (j + 1 < k1) ? S[(size_t)m * k1 + j + 1] : wo;
+    }
+}
+
 // то же по f32-весам (отладочные и «не-квантованные» тензоры)
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 void f32_gemm_nt(__global const float* B, __global const float* X, __global float* Y,
@@ -271,12 +321,14 @@ pub fn q8_0_gemm_nt(
     n_rows: usize,
     k: usize,
     t: usize,
+    row_off: usize,
 ) -> Result<(), String> {
-    if w.len != n_rows * (k / 32) * 34 {
+    let row_bytes = (k / 32) * 34;
+    if w.len < (row_off + n_rows) * row_bytes {
         return Err(format!(
-            "q8_0_gemm_nt: веса {} Б, ожидалось {}",
+            "q8_0_gemm_nt: веса {} Б, ожидалось ≥ {}",
             w.len,
-            n_rows * (k / 32) * 34
+            (row_off + n_rows) * row_bytes
         ));
     }
     let prog = prog(o)?;
@@ -288,14 +340,15 @@ pub fn q8_0_gemm_nt(
         .unwrap_or(false);
     if row_mode && t == 1 {
         let kern = o.kernel(prog, "q8_0_gemm_nt_row")?;
-        let (nr, kk) = (n_rows as i32, k as i32);
+        let (nr, kk, ro) = (n_rows as i32, k as i32, row_off as i32);
         let sz = std::mem::size_of::<super::ClMem>();
-        let args: [(usize, *const c_void); 5] = [
+        let args: [(usize, *const c_void); 6] = [
             (sz, &w.buf as *const _ as *const _),
             (sz, &x.buf as *const _ as *const _),
             (sz, &y.buf as *const _ as *const _),
             (std::mem::size_of::<i32>(), &nr as *const _ as *const _),
             (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+            (std::mem::size_of::<i32>(), &ro as *const _ as *const _),
         ];
         o.set_args(kern, &args)?;
         let local = 64usize;
@@ -303,15 +356,16 @@ pub fn q8_0_gemm_nt(
         return o.run(kern, global, local);
     }
     let kern = o.kernel(prog, "q8_0_gemm_nt")?;
-    let (nr, kk, ti) = (n_rows as i32, k as i32, t as i32);
+    let (nr, kk, ti, ro) = (n_rows as i32, k as i32, t as i32, row_off as i32);
     let sz = std::mem::size_of::<super::ClMem>();
-    let args: [(usize, *const c_void); 6] = [
+    let args: [(usize, *const c_void); 7] = [
         (sz, &w.buf as *const _ as *const _),
         (sz, &x.buf as *const _ as *const _),
         (sz, &y.buf as *const _ as *const _),
         (std::mem::size_of::<i32>(), &nr as *const _ as *const _),
         (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ro as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     let nt = nt();
@@ -348,6 +402,61 @@ pub fn q8_0_gemm_nt_sigmul(
         (sz, &y.buf as *const _ as *const _),
         (std::mem::size_of::<i32>(), &nr as *const _ as *const _),
         (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    let local = 64usize;
+    let global = n_rows.div_ceil(local) * local;
+    o.run(kern, global, local)
+}
+
+/// Q8_0 gemv (t=1) + свёртка/остаток: `y, ns = conv_add(gemm_nt_t(x, w))`.
+#[allow(clippy::too_many_arguments)]
+pub fn q8_0_gemm_nt_conv_add(
+    o: &Ocl,
+    w: &OclTensor,
+    x: &OclTensor,
+    wc: &OclTensor,
+    s: &OclTensor,
+    res: Option<&OclTensor>,
+    y: &OclTensor,
+    ns: &OclTensor,
+    n_rows: usize,
+    k: usize,
+    kc: usize,
+) -> Result<(), String> {
+    let row_bytes = (k / 32) * 34;
+    let k1 = kc.saturating_sub(1).max(1);
+    if w.len != n_rows * row_bytes
+        || x.len < k
+        || wc.len != n_rows * kc
+        || s.len != n_rows * k1
+        || ns.len != n_rows * k1
+        || y.len < n_rows
+        || kc < 2
+    {
+        return Err(format!(
+            "q8_0_gemm_nt_conv_add: формы w={} x={} wc={} s={} ns={} y={} (n_rows={n_rows} k={k} kc={kc})",
+            w.len, x.len, wc.len, s.len, ns.len, y.len
+        ));
+    }
+    let prog = prog(o)?;
+    let kern = o.kernel(prog, "q8_0_gemm_nt_row_conv_add")?;
+    let (nr, kk, kci) = (n_rows as i32, k as i32, kc as i32);
+    let has_res = i32::from(res.is_some());
+    let res_buf = res.unwrap_or(y);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 11] = [
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &wc.buf as *const _ as *const _),
+        (sz, &s.buf as *const _ as *const _),
+        (sz, &res_buf.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (sz, &ns.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nr as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     let local = 64usize;

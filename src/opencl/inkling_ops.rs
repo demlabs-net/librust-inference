@@ -206,6 +206,36 @@ __kernel void moe_acc_k(__global const float* SRC, __global const float* W,
     OUT[(size_t)j * (size_t)e + i] = acc;
 }
 
+// Fused-финал MoE (t=1): взвешенная сумма слотов + post-conv с остатком.
+// Один поток на канал; избавляет от отдельного запуска moe_acc и буфера f.
+__kernel void moe_acc_conv_add_k(__global const float* SRC, __global const float* W,
+                                 __global const float* WC, __global const float* S,
+                                 __global const float* RES, __global float* Y,
+                                 __global float* NS,
+                                 const int e, const int k, const int kc,
+                                 const int has_res)
+{
+    const int m = (int)get_global_id(0);
+    if (m >= e) return;
+    float acc = 0.0f;
+    for (int s = 0; s < k; ++s) {
+        acc += W[s] * SRC[(size_t)s * (size_t)e + (size_t)m];
+    }
+    const int k1 = kc - 1;
+    float conv = acc;
+    for (int j = 0; j < kc; ++j) {
+        const float a = (j < k1) ? S[(size_t)m * k1 + j] : acc;
+        conv += WC[(size_t)m * kc + j] * a;
+    }
+    float yv = conv / sqrt((float)(kc + 1));
+    if (has_res != 0) yv += RES[m];
+    Y[m] = yv;
+    for (int j = 0; j < k1; ++j) {
+        NS[(size_t)m * k1 + j] =
+            (j + 1 < k1) ? S[(size_t)m * k1 + j + 1] : acc;
+    }
+}
+
 // ── стек block-start'ов одним запуском: dst [ns, elems]; rows 0..ns-1 —
 // источники в порядке dst (новейший блок первым, текущее последним).
 __kernel void stack_copy5(__global float* DST,
@@ -618,6 +648,44 @@ pub fn moe_acc_dev(
     ];
     o.set_args(kern, &args)?;
     o.run(kern, ceil(t * e, 256) * 256, 256)
+}
+
+/// Fused-финал MoE (t=1): взвешенная сумма слотов + post-conv (+остаток).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_acc_conv_add_dev(
+    o: &Ocl,
+    src: &super::tensor::OclTensor,
+    w: &super::tensor::OclTensor,
+    wc: &super::tensor::OclTensor,
+    s: &super::tensor::OclTensor,
+    res: Option<&super::tensor::OclTensor>,
+    y: &super::tensor::OclTensor,
+    ns: &super::tensor::OclTensor,
+    e: usize,
+    k: usize,
+    kc: usize,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "moe_acc_conv_add_k")?;
+    let (ei, ki, kci) = (e as i32, k as i32, kc as i32);
+    let has_res = i32::from(res.is_some());
+    let res_buf = res.unwrap_or(y);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 11] = [
+        (sz, &src.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &wc.buf as *const _ as *const _),
+        (sz, &s.buf as *const _ as *const _),
+        (sz, &res_buf.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (sz, &ns.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ei as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ki as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil(e, 256) * 256, 256)
 }
 
 /// Собрать стек состояний одним запуском: `srcs` — источники в порядке строк

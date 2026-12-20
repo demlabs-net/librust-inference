@@ -257,6 +257,82 @@ void post_kv_cache(__global const float* KC, __global const float* VC, __global 
     }
 }
 
+// Fused SWA K/V: свёртка K и V из общего входа X (окна xoff_k/xoff_v) +
+// QK-клип K / rmsnorm_head V + запись в KV-кэш. Одна work-group на голову
+// (K и V — отдельные группы), потоки делят d каналов; t строк идут
+// последовательно, состояние свёртки обновляется в конце.
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void conv_kv_post_cache(__global const float* X,
+                        __global const float* WK, __global const float* WV,
+                        __global const float* SK, __global const float* SV,
+                        __global float* NSK, __global float* NSV,
+                        __global const float* VW,
+                        __global float* KCK, __global float* VCK,
+                        const int t, const int c, const int k, const int hkv,
+                        const int d, const int xstride, const int xoffk,
+                        const int xoffv, const int cap, const int pos,
+                        const float clip_t, const float eps)
+{
+    __local float red[NT];
+    __local float cv[128];
+    const int lid = (int)get_local_id(0);
+    const int gidx = (int)get_group_id(0);
+    const int is_v = (gidx >= hkv) ? 1 : 0;
+    const int hh = is_v ? (gidx - hkv) : gidx;
+    const int k1 = k - 1;
+    const int cbase = hh * d;
+    const int xoff = is_v ? xoffv : xoffk;
+    const __global float* W = is_v ? WV : WK;
+    const __global float* S = is_v ? SV : SK;
+    __global float* NS = is_v ? NSV : NSK;
+    __global float* KC = is_v ? VCK : KCK;
+    const float inv = 1.0f / sqrt((float)(k + 1));
+    for (int tt = 0; tt < t; ++tt) {
+        for (int i = lid; i < d; i += NT) {
+            const int ch = cbase + i;
+            float acc = 0.0f;
+            for (int j = 0; j < k; ++j) {
+                const int p = tt + j;
+                const float a = (p < k1) ? S[(size_t)ch * k1 + p]
+                    : X[(size_t)(p - k1) * (size_t)xstride + (size_t)xoff + (size_t)ch];
+                acc += W[(size_t)ch * k + j] * a;
+            }
+            const float xcur =
+                X[(size_t)tt * (size_t)xstride + (size_t)xoff + (size_t)ch];
+            cv[i] = (xcur + acc) * inv;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float ss = 0.0f;
+        for (int i = lid; i < d; i += NT) ss += cv[i] * cv[i];
+        red[lid] = ss;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int step = NT / 2; step > 0; step >>= 1) {
+            if (lid < step) red[lid] += red[lid + step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        __global float* row =
+            KC + (size_t)(pos + tt) * (size_t)c + (size_t)cbase;
+        if (is_v) {
+            const float invr = 1.0f / sqrt(red[0] / (float)d + eps);
+            for (int i = lid; i < d; i += NT) row[i] = cv[i] * invr * VW[i];
+        } else {
+            const float nrm = sqrt(red[0]);
+            const float f = clip_t / fmax(nrm, clip_t);
+            for (int i = lid; i < d; i += NT) row[i] = cv[i] * f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    for (int i = lid; i < d; i += NT) {
+        const int ch = cbase + i;
+        for (int j = 0; j < k1; ++j) {
+            const int p = t + j;
+            const float a = (p < k1) ? S[(size_t)ch * k1 + p]
+                : X[(size_t)(p - k1) * (size_t)xstride + (size_t)xoff + (size_t)ch];
+            NS[(size_t)ch * k1 + j] = a;
+        }
+    }
+}
+
 // embedding: y[r,:] = table[idx[r],:]
 __kernel void gather_rows(__global const int* IDX, __global const float* T,
                           __global float* Y, const int rows, const int cols)
@@ -731,6 +807,67 @@ pub fn post_kv_cache_dev(
     o.run2d(kern, rows * 64, 2 * hkv, &[64, 1])
 }
 
+/// Fused SWA K/V: свёртки из общего входа + пост-обработка + запись в кэш.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_kv_post_cache_dev(
+    o: &Ocl,
+    x: &OclTensor,
+    wk: &OclTensor,
+    wv: &OclTensor,
+    sk: &OclTensor,
+    sv: &OclTensor,
+    nsk: &OclTensor,
+    nsv: &OclTensor,
+    vw: &OclTensor,
+    kck: &OclTensor,
+    vck: &OclTensor,
+    t: usize,
+    c: usize,
+    k_args: usize,
+    hkv: usize,
+    d: usize,
+    xstride: usize,
+    xoffk: usize,
+    xoffv: usize,
+    cap: usize,
+    pos: usize,
+    clip_t: f32,
+    eps: f32,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "conv_kv_post_cache")?;
+    let (ti, ci, ki, hi) = (t as i32, c as i32, k_args as i32, hkv as i32);
+    let (di, xsi, xok, xov) = (d as i32, xstride as i32, xoffk as i32, xoffv as i32);
+    let (capi, pi) = (cap as i32, pos as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 22] = [
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &wk.buf as *const _ as *const _),
+        (sz, &wv.buf as *const _ as *const _),
+        (sz, &sk.buf as *const _ as *const _),
+        (sz, &sv.buf as *const _ as *const _),
+        (sz, &nsk.buf as *const _ as *const _),
+        (sz, &nsv.buf as *const _ as *const _),
+        (sz, &vw.buf as *const _ as *const _),
+        (sz, &kck.buf as *const _ as *const _),
+        (sz, &vck.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ki as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &di as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xsi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xok as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &xov as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &capi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &pi as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &clip_t as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &eps as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, 2 * hkv * 64, 64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,5 +1218,120 @@ mod tests {
         }
         eprintln!("post_kv_cache: max|Δ|={max:.3e}");
         assert!(max < 1e-6, "post_kv_cache: {max}");
+    }
+
+    /// Fused SWA K/V (свёртка K/V из общего входа с окнами + клип K /
+    /// rmsnorm V + запись в кэш) против CPU-эталона, включая состояния.
+    #[test]
+    fn opencl_conv_kv_post_cache_matches_cpu() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        for (t, pos) in [(1usize, 4usize), (3usize, 2usize)] {
+            let (hkv, d, k, cap) = (3usize, 8usize, 4usize, 8usize);
+            let g = hkv * d;
+            let k1 = k - 1;
+            let stride = 2 * g + 7;
+            let xoff_k = 3usize;
+            let xoff_v = xoff_k + g;
+            let x = lcg(t * stride, 0xA11 + t as u64);
+            let wk = lcg(g * k, 0xB22 + t as u64);
+            let wv = lcg(g * k, 0xC33 + t as u64);
+            let sk = lcg(g * k1, 0xD44 + t as u64);
+            let sv = lcg(g * k1, 0xE55 + t as u64);
+            let vw = lcg(d, 0xF66 + t as u64);
+            let (clip_t, eps) = (22.63f32, 1e-6f32);
+
+            // CPU-эталон
+            let inv = 1.0f32 / ((k + 1) as f32).sqrt();
+            let conv = |w: &[f32], s: &[f32], xoff: usize| -> (Vec<f32>, Vec<f32>) {
+                let mut y = vec![0f32; t * g];
+                for tt in 0..t {
+                    for ch in 0..g {
+                        let mut acc = 0f32;
+                        for j in 0..k {
+                            let p = tt + j;
+                            let a = if p < k1 {
+                                s[ch * k1 + p]
+                            } else {
+                                x[(p - k1) * stride + xoff + ch]
+                            };
+                            acc += w[ch * k + j] * a;
+                        }
+                        y[tt * g + ch] = (x[tt * stride + xoff + ch] + acc) * inv;
+                    }
+                }
+                let mut ns = vec![0f32; g * k1];
+                for ch in 0..g {
+                    for j in 0..k1 {
+                        let p = t + j;
+                        ns[ch * k1 + j] = if p < k1 {
+                            s[ch * k1 + p]
+                        } else {
+                            x[(p - k1) * stride + xoff + ch]
+                        };
+                    }
+                }
+                (y, ns)
+            };
+            let (kc, nsk_ref) = conv(&wk, &sk, xoff_k);
+            let (vc, nsv_ref) = conv(&wv, &sv, xoff_v);
+            let mut want_k = vec![0f32; cap * g];
+            let mut want_v = vec![0f32; cap * g];
+            for tt in 0..t {
+                for hh in 0..hkv {
+                    let base = tt * g + hh * d;
+                    let mut ss_k = 0f32;
+                    let mut ss_v = 0f32;
+                    for i in 0..d {
+                        ss_k += kc[base + i] * kc[base + i];
+                        ss_v += vc[base + i] * vc[base + i];
+                    }
+                    let fk = clip_t / ss_k.sqrt().max(clip_t);
+                    let iv = 1.0f32 / (ss_v / d as f32 + eps).sqrt();
+                    for i in 0..d {
+                        want_k[(pos + tt) * g + hh * d + i] = kc[base + i] * fk;
+                        want_v[(pos + tt) * g + hh * d + i] = vc[base + i] * iv * vw[i];
+                    }
+                }
+            }
+
+            let xb = o.upload_f32(&x).unwrap();
+            let wkb = o.upload_f32(&wk).unwrap();
+            let wvb = o.upload_f32(&wv).unwrap();
+            let skb = o.upload_f32(&sk).unwrap();
+            let svb = o.upload_f32(&sv).unwrap();
+            let nskb = o.alloc(g * k1, 4).unwrap();
+            let nsvb = o.alloc(g * k1, 4).unwrap();
+            let vwb = o.upload_f32(&vw).unwrap();
+            let kck = o.upload_f32(&vec![0f32; cap * g]).unwrap();
+            let vck = o.upload_f32(&vec![0f32; cap * g]).unwrap();
+            conv_kv_post_cache_dev(
+                &o, &xb, &wkb, &wvb, &skb, &svb, &nskb, &nsvb, &vwb, &kck, &vck, t, g, k, hkv,
+                d, stride, xoff_k, xoff_v, cap, pos, clip_t, eps,
+            )
+            .expect("conv_kv_post_cache");
+            let got_k = o.download_f32(&kck).unwrap();
+            let got_v = o.download_f32(&vck).unwrap();
+            let got_nsk = o.download_f32(&nskb).unwrap();
+            let got_nsv = o.download_f32(&nsvb).unwrap();
+            let mut max = 0f32;
+            for i in 0..cap * g {
+                max = max
+                    .max((got_k[i] - want_k[i]).abs())
+                    .max((got_v[i] - want_v[i]).abs());
+            }
+            for i in 0..g * k1 {
+                max = max
+                    .max((got_nsk[i] - nsk_ref[i]).abs())
+                    .max((got_nsv[i] - nsv_ref[i]).abs());
+            }
+            eprintln!("conv_kv_post_cache t={t} pos={pos}: max|Δ|={max:.3e}");
+            assert!(max < 1e-5, "conv_kv_post_cache t={t}: {max}");
+        }
     }
 }

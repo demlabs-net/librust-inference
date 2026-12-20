@@ -482,11 +482,159 @@ impl Backend for OclBackend {
                 n_rows,
                 k,
                 t,
+                0,
             )
             .map_err(Self::kerr);
         }
         super::gemm_dev::f32_gemm_nt(&self.ocl, b.as_ocl(), a.as_ocl(), c.as_ocl(), n_rows, k, t)
             .map_err(Self::kerr)
+    }
+
+    fn gemm_nt_rows(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        row_off: usize,
+        n_rows: usize,
+        c: &Tensor,
+    ) -> Result<(), BackendError> {
+        let (t, k) = (a.shape()[0], a.shape()[1]);
+        let (b_rows, kb) = (b.shape()[0], b.shape()[1]);
+        if kb != k || c.shape() != [t, n_rows] || row_off + n_rows > b_rows {
+            return Err(BackendError::Shape(format!(
+                "gemm_nt_rows: a{:?} b{:?} off={row_off} n_rows={n_rows} c{:?} (k={k})",
+                a.shape(),
+                b.shape(),
+                c.shape()
+            )));
+        }
+        if b.is_ocl_packed() {
+            let p = b.as_ocl_packed();
+            if p.fmt != 1 {
+                return Err(BackendError::UnsupportedFormat(format!(
+                    "gemm_nt_rows: формат {} на OpenCL не поддержан (есть Q8_0=1)",
+                    p.fmt
+                )));
+            }
+            return super::gemm_dev::q8_0_gemm_nt(
+                &self.ocl,
+                &p.data,
+                a.as_ocl(),
+                c.as_ocl(),
+                n_rows,
+                k,
+                t,
+                row_off,
+            )
+            .map_err(Self::kerr);
+        }
+        if row_off == 0 && b_rows == n_rows {
+            return super::gemm_dev::f32_gemm_nt(
+                &self.ocl,
+                b.as_ocl(),
+                a.as_ocl(),
+                c.as_ocl(),
+                n_rows,
+                k,
+                t,
+            )
+            .map_err(Self::kerr);
+        }
+        Err(BackendError::UnsupportedFormat(
+            "gemm_nt_rows: срез строк f32-тензора не поддержан".into(),
+        ))
+    }
+
+    fn supports_attn_bundle(&self) -> bool {
+        true
+    }
+
+    fn inkling_attn_bundle(
+        &self,
+        req: &crate::backend::InklingAttnBundle<'_>,
+    ) -> Result<Tensor, BackendError> {
+        let (t, srcstride) = (req.src.shape()[0], *req.src.shape().last().unwrap_or(&0));
+        let h = req.h;
+        let hkv = req.hkv;
+        let d = req.d;
+        let nr = req.nr;
+        let g = hkv * d;
+        if t != req.t || srcstride != req.srcstride {
+            return Err(BackendError::Shape(format!(
+                "inkling_attn_bundle: src {:?}, ожидалось [{}, {}]",
+                req.src.shape(),
+                req.t,
+                req.srcstride
+            )));
+        }
+        if srcstride < h * d + h * nr || req.sink_off + h > srcstride {
+            return Err(BackendError::Shape(format!(
+                "inkling_attn_bundle: srcstride={srcstride}, sink_off={}, h={h}",
+                req.sink_off
+            )));
+        }
+        if req.q_clip.numel() != h * d || req.rel_clip.numel() != h * nr {
+            return Err(BackendError::Shape(
+                "inkling_attn_bundle: размеры q_clip/rel_clip не совпадают с h,d,nr".into(),
+            ));
+        }
+        if req.rel_bias.numel() < req.x_ext * nr || req.x_ext == 0 {
+            return Err(BackendError::Shape(format!(
+                "inkling_attn_bundle: rel_bias {} < x_ext·nr = {}",
+                req.rel_bias.numel(),
+                req.x_ext * nr
+            )));
+        }
+        if req.k.numel() < req.s_keys * g || req.v.numel() < req.s_keys * g {
+            return Err(BackendError::Shape(format!(
+                "inkling_attn_bundle: k/v {} / {} < s·g = {}",
+                req.k.numel(),
+                req.v.numel(),
+                req.s_keys * g
+            )));
+        }
+        if req.d > 128 || nr > 32 || req.s_keys > 1024 {
+            return Err(BackendError::UnsupportedFormat(format!(
+                "inkling_attn_bundle: d={} nr={} s={} вне пределов ядра (128/32/1024)",
+                req.d, nr, req.s_keys
+            )));
+        }
+        if let Some(tau) = req.tau {
+            if tau.numel() != req.t {
+                return Err(BackendError::Shape(format!(
+                    "inkling_attn_bundle: tau {} != t {}",
+                    tau.numel(),
+                    req.t
+                )));
+            }
+        }
+        let y = self.zeros(vec![req.t, h * d])?;
+        super::attn::attn_bundle_dev(
+            &self.ocl,
+            req.src.as_ocl(),
+            req.k.as_ocl(),
+            req.v.as_ocl(),
+            req.q_clip.as_ocl(),
+            req.rel_clip.as_ocl(),
+            req.rel_bias.as_ocl(),
+            req.tau.map(|x| x.as_ocl()),
+            y.as_ocl(),
+            req.t,
+            h,
+            hkv,
+            d,
+            nr,
+            req.x_ext,
+            req.pos0,
+            req.window,
+            req.s_keys,
+            srcstride,
+            req.sink_off,
+            req.tq,
+            req.tr,
+        )
+        .map_err(Self::kerr)?;
+        Ok(y)
     }
     fn gemm_nt_sigmul(
         &self,
@@ -527,6 +675,54 @@ impl Backend for OclBackend {
         let gate = self.zeros(vec![t, n_rows])?;
         self.gemm_nt(a, b, &gate)?;
         self.sigmoid_mul(sig, &gate, y)
+    }
+    fn gemm_nt_conv_add(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        w_conv: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let t = x.shape()[0];
+        let (rows, k) = (w.shape()[0], w.shape()[1]);
+        if t == 1 && w.is_ocl_packed() {
+            let p = w.as_ocl_packed();
+            let kc = w_conv.shape()[1];
+            let k1 = kc.saturating_sub(1).max(1);
+            let add_ok = match add {
+                Some(a) => a.shape() == [t, rows],
+                None => true,
+            };
+            if p.fmt == 1
+                && x.shape() == [1, k]
+                && w_conv.shape() == [rows, kc]
+                && state.shape() == [rows, k1]
+                && kc >= 2
+                && add_ok
+            {
+                let y = self.zeros(vec![1, rows])?;
+                let ns = self.zeros(vec![rows, k1])?;
+                crate::opencl::gemm_dev::q8_0_gemm_nt_conv_add(
+                    &self.ocl,
+                    &p.data,
+                    x.as_ocl(),
+                    w_conv.as_ocl(),
+                    state.as_ocl(),
+                    add.map(|a| a.as_ocl()),
+                    y.as_ocl(),
+                    ns.as_ocl(),
+                    rows,
+                    k,
+                    kc,
+                )
+                .map_err(Self::kerr)?;
+                return Ok((y, ns));
+            }
+        }
+        let wo = self.zeros(vec![t, rows])?;
+        self.gemm_nt(x, w, &wo)?;
+        self.inkling_conv_add(&wo, w_conv, None, state, add)
     }
     fn from_quantized(
         &self,
@@ -1361,6 +1557,90 @@ impl Backend for OclBackend {
         .map_err(Self::kerr)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_conv_kv_post_cache(
+        &self,
+        x: &Tensor,
+        xoff_k: usize,
+        xoff_v: usize,
+        xstride: usize,
+        k_conv: &Tensor,
+        v_conv: &Tensor,
+        state_k: &Tensor,
+        state_v: &Tensor,
+        v_weight: &Tensor,
+        kck: &Tensor,
+        vck: &Tensor,
+        hkv: usize,
+        d: usize,
+        pos0: usize,
+        clip_t: f32,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (t, row) = (x.shape()[0], *x.shape().last().unwrap_or(&0));
+        let g = hkv * d;
+        let kc = k_conv.shape()[1];
+        let k1 = kc.saturating_sub(1).max(1);
+        if row < xstride
+            || xstride < xoff_k + g
+            || xstride < xoff_v + g
+            || k_conv.shape() != [g, kc]
+            || v_conv.shape() != [g, kc]
+            || state_k.shape() != [g, k1]
+            || state_v.shape() != [g, k1]
+            || v_weight.numel() != d
+            || kck.shape().len() != 3
+            || kck.shape()[0] != 1
+            || kck.shape()[2] != g
+            || vck.shape() != kck.shape()
+        {
+            return Err(BackendError::Shape(format!(
+                "inkling_conv_kv_post_cache: x{:?} stride={xstride} off={xoff_k}/{xoff_v} \
+                 w{:?}/{:?} state{:?} kck{:?}",
+                x.shape(),
+                k_conv.shape(),
+                v_conv.shape(),
+                state_k.shape(),
+                kck.shape()
+            )));
+        }
+        let cap = kck.shape()[1];
+        if pos0 + t > cap {
+            return Err(BackendError::Shape(format!(
+                "inkling_conv_kv_post_cache: pos={pos0}+t={t} > cap={cap}"
+            )));
+        }
+        let nsk = self.zeros(vec![g, k1])?;
+        let nsv = self.zeros(vec![g, k1])?;
+        super::ops::conv_kv_post_cache_dev(
+            &self.ocl,
+            x.as_ocl(),
+            k_conv.as_ocl(),
+            v_conv.as_ocl(),
+            state_k.as_ocl(),
+            state_v.as_ocl(),
+            nsk.as_ocl(),
+            nsv.as_ocl(),
+            v_weight.as_ocl(),
+            kck.as_ocl(),
+            vck.as_ocl(),
+            t,
+            g,
+            kc,
+            hkv,
+            d,
+            xstride,
+            xoff_k,
+            xoff_v,
+            cap,
+            pos0,
+            clip_t,
+            eps,
+        )
+        .map_err(Self::kerr)?;
+        Ok((nsk, nsv))
+    }
+
     fn inkling_clip_heads_off(
         &self,
         x: &Tensor,
@@ -1734,6 +2014,53 @@ impl Backend for OclBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn inkling_moe_acc_conv_add(
+        &self,
+        src: &Tensor,
+        w: &Tensor,
+        w_conv: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+        t: usize,
+        k: usize,
+        e: usize,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        if t == 1 && src.numel() == k * e && w.numel() == k {
+            let kc = w_conv.shape()[1];
+            let k1 = kc.saturating_sub(1).max(1);
+            let add_ok = match add {
+                Some(a) => a.shape() == [1, e],
+                None => true,
+            };
+            if w_conv.shape() == [e, kc]
+                && state.shape() == [e, k1]
+                && kc >= 2
+                && add_ok
+            {
+                let y = self.zeros(vec![1, e])?;
+                let ns = self.zeros(vec![e, k1])?;
+                super::inkling_ops::moe_acc_conv_add_dev(
+                    &self.ocl,
+                    src.as_ocl(),
+                    w.as_ocl(),
+                    w_conv.as_ocl(),
+                    state.as_ocl(),
+                    add.map(|a| a.as_ocl()),
+                    y.as_ocl(),
+                    ns.as_ocl(),
+                    e,
+                    k,
+                    kc,
+                )
+                .map_err(Self::kerr)?;
+                return Ok((y, ns));
+            }
+        }
+        let acc = self.inkling_moe_acc(src, w, t, k, e)?;
+        self.inkling_conv_add(&acc, w_conv, None, state, add)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn inkling_experts_mv_q(
         &self,
         a: &Tensor,
@@ -1994,5 +2321,85 @@ mod tests {
         }
         eprintln!("gemm_nt_sigmul: max|Δ|={maxd:.3e}");
         assert!(maxd < 1e-4, "gemm_nt_sigmul: {maxd}");
+    }
+
+    #[test]
+    fn opencl_gemm_nt_conv_add_matches_reference() {
+        let b = match OclBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (n_rows, k, kc) = (16usize, 64usize, 4usize);
+        let k1 = kc - 1;
+        let (nb, rb) = (k / 32, (k / 32) * 34);
+        let mut raw = vec![0u8; n_rows * rb];
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for row in 0..n_rows {
+            for blk in 0..nb {
+                let o = (row * nb + blk) * 34;
+                raw[o] = 0x00;
+                raw[o + 1] = 0x3c;
+                for j in 0..32 {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    raw[o + 2 + j] = (seed >> 33) as u8;
+                }
+            }
+        }
+        let x = lcg(k, 0xA1);
+        let wc = lcg(n_rows * kc, 0xB2);
+        let st = lcg(n_rows * k1, 0xC3);
+        let res = lcg(n_rows, 0xD4);
+        let a = b.from_cpu_f32(&x, vec![1, k]).unwrap();
+        let w = b.from_cpu_packed(&raw, 1, rb, vec![n_rows, k]).unwrap();
+        let wc_t = b.from_cpu_f32(&wc, vec![n_rows, kc]).unwrap();
+        let st_t = b.from_cpu_f32(&st, vec![n_rows, k1]).unwrap();
+        let res_t = b.from_cpu_f32(&res, vec![1, n_rows]).unwrap();
+        let (y_t, ns_t) = b
+            .gemm_nt_conv_add(&a, &w, &wc_t, &st_t, Some(&res_t))
+            .expect("gemm_nt_conv_add");
+        let got = b.to_cpu_f32(&y_t).unwrap();
+        let got_ns = b.to_cpu_f32(&ns_t).unwrap();
+        let mut want = vec![0f32; n_rows];
+        let mut want_ns = vec![0f32; n_rows * k1];
+        for row in 0..n_rows {
+            let mut wo = 0f32;
+            for blk in 0..nb {
+                let o = (row * nb + blk) * 34;
+                for j in 0..32 {
+                    wo += (raw[o + 2 + j] as i8) as f32 * x[blk * 32 + j];
+                }
+            }
+            let mut acc = wo;
+            for j in 0..kc {
+                let aa = if j < k1 {
+                    st[row * k1 + j]
+                } else {
+                    wo
+                };
+                acc += wc[row * kc + j] * aa;
+            }
+            want[row] = acc / ((kc + 1) as f32).sqrt() + res[row];
+            for j in 0..k1 {
+                want_ns[row * k1 + j] = if j + 1 < k1 {
+                    st[row * k1 + j + 1]
+                } else {
+                    wo
+                };
+            }
+        }
+        let mut maxd = 0f32;
+        for row in 0..n_rows {
+            maxd = maxd.max((got[row] - want[row]).abs());
+        }
+        for i in 0..n_rows * k1 {
+            maxd = maxd.max((got_ns[i] - want_ns[i]).abs());
+        }
+        eprintln!("gemm_nt_conv_add: max|Δ|={maxd:.3e}");
+        assert!(maxd < 1e-4, "gemm_nt_conv_add: {maxd}");
     }
 }

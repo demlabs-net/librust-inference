@@ -50,6 +50,11 @@ pub struct DeviceLayer {
     /// режима ik == iv == iq, поэтому k и v считаются одним gemm; окна
     /// режутся в свёртке (`inkling_conv_off`). `None` — формат не совпал.
     pub kv: Option<Tensor>,
+    /// 20.12: слитная проекция внимания q‖rel‖sink‖k‖v (Q8_0) для OpenCL:
+    /// строки [q(h·d), rel(h·nr), sink(h), k(g), v(g)]. Один GEMM на слой
+    /// (SWA без cross — весь бандл, иначе срезы) и fused-attention читают
+    /// сырые q/rel/sink прямо из выхода (клип и rel-таблица на месте).
+    pub attn_bundle: Option<Tensor>,
     pub attn_rel_bias: Tensor,
     pub q_clip: Tensor,
     pub rel_clip: Tensor,
@@ -765,82 +770,182 @@ impl<'a> InklingDevice<'a> {
         }
         stage!(b, stage_t, "1_mix+norm");
         // ── проекции ──
-        // 08.12: q‖rel — ОДНИМ gemm (у Adreno запуск ядра ~5 мс). Слитная
-        // матрица есть только на квантованных весах с равной шириной строки;
-        // иначе — прежние два вызова.
-        let (mut q, mut r) = if let Some(qrel) = lw.qrel.as_ref() {
-            let both = b.zeros(vec![t, h * d + h * nr])?;
-            b.gemm_nt(&iq, qrel, &both)?;
-            // 16.12: оба клипа (q и rel) одним ядром
-            b.inkling_clip_qr(
-                &both,
-                &lw.q_clip,
-                &lw.rel_clip,
-                h,
-                d,
-                nr,
-                cfg.qk_clip,
-                cfg.relative_clip,
-            )?
-        } else {
-            let qp = b.zeros(vec![t, h * d])?;
-            b.gemm_nt(&iq, &lw.attn_q, &qp)?;
-            let rp = b.zeros(vec![t, h * nr])?;
-            b.gemm_nt(&iq, &lw.attn_rel, &rp)?;
-            (
-                b.inkling_clip_heads(&qp, Some(&lw.q_clip), h, d, cfg.qk_clip)?,
-                b.inkling_clip_heads(&rp, Some(&lw.rel_clip), h, nr, cfg.relative_clip)?,
-            )
-        };
-        // ── проекции K/V + conv ──
-        // 16.12: на SWA-слоях без кросс-прохода ik == iv == iq, поэтому k‖v
-        // считаются ОДНИМ gemm по склеенной матрице (как q‖rel), а свёртки
-        // читают свои окна (xoff 0 / g) прямо из слитного выхода.
+        #[cfg(test)]
+        let trace2 = std::env::var("INKLING_TRACE2").is_ok();
+        #[cfg(not(test))]
+        let trace2 = false;
         let kv_same = swa && !(msg.is_some() && pas > 0);
-        let (kc, vc, kstate, vstate) = if let (true, Some(kv)) = (kv_same, lw.kv.as_ref()) {
-            let both = b.zeros(vec![t, 2 * g])?;
-            b.gemm_nt(&iq, kv, &both)?;
-            let (kc, kstate) =
-                b.inkling_conv_off(&both, 0, 2 * g, &lw.k_conv, None, &st.conv[slot][0])?;
-            let (vc, vstate) =
-                b.inkling_conv_off(&both, g, 2 * g, &lw.v_conv, None, &st.conv[slot][1])?;
-            (kc, vc, kstate, vstate)
-        } else {
-            let kp = b.zeros(vec![t, g])?;
-            b.gemm_nt(&ik, &lw.attn_k, &kp)?;
-            let vp = b.zeros(vec![t, g])?;
-            b.gemm_nt(&iv, &lw.attn_v, &vp)?;
-            // conv K/V (с динамическими кранами на full-слоях)
-            let (kdyn, vdyn) = if swa {
-                (None, None)
+        // Раскладка слитного бандла внимания (см. `attn_bundle`).
+        let b_sink_off = h * d + h * nr;
+        let b_k_off = b_sink_off + h;
+        let b_v_off = b_k_off + g;
+        let b_total = b_v_off + g;
+        let mut attn_src: Option<Tensor> = None;
+        let mut attn_src_stride = 0usize;
+        let mut attn_sink_off = b_sink_off;
+        let mut q_opt: Option<Tensor> = None;
+        let mut r_opt: Option<Tensor> = None;
+        let mut kv_cache_done = false;
+        let fused_attn = lw.attn_bundle.is_some();
+        let (kc_opt, vc_opt, kstate, vstate): (Option<Tensor>, Option<Tensor>, Tensor, Tensor) =
+            if let Some(bundle) = lw.attn_bundle.as_ref() {
+            if kv_same {
+                // SWA без cross: весь бандл (q,rel,sink,k,v) одним GEMM.
+                let both = b.zeros(vec![t, b_total])?;
+                b.gemm_nt(&iq, bundle, &both)?;
+                attn_src_stride = b_total;
+                attn_sink_off = b_sink_off;
+                if !trace2 {
+                    // 20.12: свёртка K/V + клип/rmsnorm + запись в KV-кэш
+                    // одним ядром (минус два запуска на визит).
+                    let (ks, vs) = b.inkling_conv_kv_post_cache(
+                        &both,
+                        b_k_off,
+                        b_v_off,
+                        b_total,
+                        &lw.k_conv,
+                        &lw.v_conv,
+                        &st.conv[slot][0],
+                        &st.conv[slot][1],
+                        &self.ones,
+                        &st.kv[slot].0,
+                        &st.kv[slot].1,
+                        hkv,
+                        d,
+                        pos0,
+                        cfg.qk_clip,
+                        cfg.rms_eps,
+                    )?;
+                    kv_cache_done = true;
+                    attn_src = Some(both);
+                    (None, None, ks, vs)
+                } else {
+                    let (kc, ks) = b.inkling_conv_off(
+                        &both,
+                        b_k_off,
+                        b_total,
+                        &lw.k_conv,
+                        None,
+                        &st.conv[slot][0],
+                    )?;
+                    let (vc, vs) = b.inkling_conv_off(
+                        &both,
+                        b_v_off,
+                        b_total,
+                        &lw.v_conv,
+                        None,
+                        &st.conv[slot][1],
+                    )?;
+                    attn_src = Some(both);
+                    (Some(kc), Some(vc), ks, vs)
+                }
             } else {
-                let kd = b.zeros(vec![t, k_conv * hkv])?;
-                b.gemm_nt(&ik, lw.k_conv_proj.as_ref().unwrap(), &kd)?;
-                let vd = b.zeros(vec![t, k_conv * hkv])?;
-                b.gemm_nt(&iv, lw.v_conv_proj.as_ref().unwrap(), &vd)?;
-                (Some(kd), Some(vd))
-            };
-            let (kc, kstate) = b.inkling_conv(&kp, &lw.k_conv, kdyn.as_ref(), &st.conv[slot][0])?;
-            let (vc, vstate) = b.inkling_conv(&vp, &lw.v_conv, vdyn.as_ref(), &st.conv[slot][1])?;
-            (kc, vc, kstate, vstate)
-        };
-
-        // ── tau на full-слоях: q и r растягиваются по позиции ──
-        if !swa {
-            let mut tau = vec![0.0f32; t];
-            for (j, tv) in tau.iter_mut().enumerate() {
-                *tv = 1.0
-                    + cfg.log_scale_alpha
-                        * (((pos0 + j + 1) as f32 / cfg.log_scale_floor as f32).max(1.0)).ln();
+                // Срезы бандла: q‖rel‖sink от iq, k и v — от своих входов.
+                let qrs_rows = b_k_off;
+                let qrs = b.zeros(vec![t, qrs_rows])?;
+                b.gemm_nt_rows(&iq, bundle, 0, qrs_rows, &qrs)?;
+                let kp = b.zeros(vec![t, g])?;
+                b.gemm_nt_rows(&ik, bundle, b_k_off, g, &kp)?;
+                let vp = b.zeros(vec![t, g])?;
+                b.gemm_nt_rows(&iv, bundle, b_v_off, g, &vp)?;
+                let (kdyn, vdyn) = if swa {
+                    (None, None)
+                } else {
+                    let kd = b.zeros(vec![t, k_conv * hkv])?;
+                    b.gemm_nt(&ik, lw.k_conv_proj.as_ref().unwrap(), &kd)?;
+                    let vd = b.zeros(vec![t, k_conv * hkv])?;
+                    b.gemm_nt(&iv, lw.v_conv_proj.as_ref().unwrap(), &vd)?;
+                    (Some(kd), Some(vd))
+                };
+                let (kc, kstate) =
+                    b.inkling_conv(&kp, &lw.k_conv, kdyn.as_ref(), &st.conv[slot][0])?;
+                let (vc, vstate) =
+                    b.inkling_conv(&vp, &lw.v_conv, vdyn.as_ref(), &st.conv[slot][1])?;
+                attn_src_stride = qrs_rows;
+                attn_sink_off = b_sink_off;
+                attn_src = Some(qrs);
+                (Some(kc), Some(vc), kstate, vstate)
             }
-            let tau_t = b.from_cpu_f32(&tau, vec![t])?;
-            let q2 = b.zeros(vec![t, h * d])?;
-            b.mul_rows(&q, &tau_t, &q2)?;
-            q = q2;
-            let r2 = b.zeros(vec![t, h * nr])?;
-            b.mul_rows(&r, &tau_t, &r2)?;
-            r = r2;
-        }
+        } else {
+            // 08.12: q‖rel — ОДНИМ gemm. Слитная матрица есть только на
+            // квантованных весах с равной шириной строки; иначе — два вызова.
+            let (mut q, mut r) = if let Some(qrel) = lw.qrel.as_ref() {
+                let both = b.zeros(vec![t, h * d + h * nr])?;
+                b.gemm_nt(&iq, qrel, &both)?;
+                // 16.12: оба клипа (q и rel) одним ядром
+                b.inkling_clip_qr(
+                    &both,
+                    &lw.q_clip,
+                    &lw.rel_clip,
+                    h,
+                    d,
+                    nr,
+                    cfg.qk_clip,
+                    cfg.relative_clip,
+                )?
+            } else {
+                let qp = b.zeros(vec![t, h * d])?;
+                b.gemm_nt(&iq, &lw.attn_q, &qp)?;
+                let rp = b.zeros(vec![t, h * nr])?;
+                b.gemm_nt(&iq, &lw.attn_rel, &rp)?;
+                (
+                    b.inkling_clip_heads(&qp, Some(&lw.q_clip), h, d, cfg.qk_clip)?,
+                    b.inkling_clip_heads(&rp, Some(&lw.rel_clip), h, nr, cfg.relative_clip)?,
+                )
+            };
+            // ── проекции K/V + conv ──
+            // 16.12: на SWA-слоях без кросс-прохода ik == iv == iq, поэтому k‖v
+            // считаются ОДНИМ gemm по склеенной матрице (как q‖rel), а свёртки
+            // читают свои окна (xoff 0 / g) прямо из слитного выхода.
+            let (kc, vc, kstate, vstate) = if let (true, Some(kv)) = (kv_same, lw.kv.as_ref()) {
+                let both = b.zeros(vec![t, 2 * g])?;
+                b.gemm_nt(&iq, kv, &both)?;
+                let (kc, kstate) =
+                    b.inkling_conv_off(&both, 0, 2 * g, &lw.k_conv, None, &st.conv[slot][0])?;
+                let (vc, vstate) =
+                    b.inkling_conv_off(&both, g, 2 * g, &lw.v_conv, None, &st.conv[slot][1])?;
+                (kc, vc, kstate, vstate)
+            } else {
+                let kp = b.zeros(vec![t, g])?;
+                b.gemm_nt(&ik, &lw.attn_k, &kp)?;
+                let vp = b.zeros(vec![t, g])?;
+                b.gemm_nt(&iv, &lw.attn_v, &vp)?;
+                // conv K/V (с динамическими кранами на full-слоях)
+                let (kdyn, vdyn) = if swa {
+                    (None, None)
+                } else {
+                    let kd = b.zeros(vec![t, k_conv * hkv])?;
+                    b.gemm_nt(&ik, lw.k_conv_proj.as_ref().unwrap(), &kd)?;
+                    let vd = b.zeros(vec![t, k_conv * hkv])?;
+                    b.gemm_nt(&iv, lw.v_conv_proj.as_ref().unwrap(), &vd)?;
+                    (Some(kd), Some(vd))
+                };
+                let (kc, kstate) =
+                    b.inkling_conv(&kp, &lw.k_conv, kdyn.as_ref(), &st.conv[slot][0])?;
+                let (vc, vstate) =
+                    b.inkling_conv(&vp, &lw.v_conv, vdyn.as_ref(), &st.conv[slot][1])?;
+                (kc, vc, kstate, vstate)
+            };
+            // ── tau на full-слоях: q и r растягиваются по позиции ──
+            if !swa {
+                let mut tau = vec![0.0f32; t];
+                for (j, tv) in tau.iter_mut().enumerate() {
+                    *tv = 1.0
+                        + cfg.log_scale_alpha
+                            * (((pos0 + j + 1) as f32 / cfg.log_scale_floor as f32).max(1.0)).ln();
+                }
+                let tau_t = b.from_cpu_f32(&tau, vec![t])?;
+                let q2 = b.zeros(vec![t, h * d])?;
+                b.mul_rows(&q, &tau_t, &q2)?;
+                q = q2;
+                let r2 = b.zeros(vec![t, h * nr])?;
+                b.mul_rows(&r, &tau_t, &r2)?;
+                r = r2;
+            }
+            q_opt = Some(q);
+            r_opt = Some(r);
+            (Some(kc), Some(vc), kstate, vstate)
+        };
 
         // ── KV-кэш: пост-обработка K/V и запись в кэш ──
         let s_now = pos0 + t;
@@ -848,16 +953,14 @@ impl<'a> InklingDevice<'a> {
         let mut k_trace: Option<Tensor> = None;
         #[cfg(test)]
         let mut v_trace: Option<Tensor> = None;
-        #[cfg(test)]
-        let trace2 = std::env::var("INKLING_TRACE2").is_ok();
-        #[cfg(not(test))]
-        let trace2 = false;
-        {
+        if !kv_cache_done {
             let (kck, vck) = &st.kv[slot];
+            let kc = kc_opt.as_ref().expect("K/V без kc (kv_cache_done=false)");
+            let vc = vc_opt.as_ref().expect("K/V без vc (kv_cache_done=false)");
             if trace2 {
                 // Только для INKLING_TRACE2: прежний путь с промежуточными K/V.
                 let (k, v) =
-                    b.inkling_post_kv(&kc, &vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
+                    b.inkling_post_kv(kc, vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
                 let ksrc = k.view(vec![1, t, g]);
                 let vsrc = v.view(vec![1, t, g]);
                 b.kv_update2(kck, vck, &ksrc, &vsrc, pos0)?;
@@ -869,8 +972,8 @@ impl<'a> InklingDevice<'a> {
             } else {
                 // 20.12: клип K + rmsnorm V + запись в KV-кэш одним ядром.
                 b.inkling_post_kv_cache(
-                    &kc,
-                    &vc,
+                    kc,
+                    vc,
                     &self.ones,
                     kck,
                     vck,
@@ -891,57 +994,106 @@ impl<'a> InklingDevice<'a> {
         } else {
             cfg.relative_extent as usize
         };
-        let sink = b.zeros(vec![t, h])?;
-        b.gemm_nt(&iq, &lw.sink_proj, &sink)?;
-        let table = b.inkling_rel_table(&r, &lw.attn_rel_bias, &sink, nr, x_ext)?;
         let window = if swa {
             Some(cfg.sliding_window as usize)
         } else {
             None
         };
-        let o = b.inkling_attn(
-            &q, kck, vck, &table, h, hkv, d, x_ext, pos0, t, window, s_now,
-        )?;
-
-        #[cfg(test)]
-        if std::env::var("INKLING_TRACE2").is_ok() {
-            let n = |x: &crate::Tensor| -> f32 {
-                b.to_cpu_f32(x)
-                    .unwrap()
-                    .iter()
-                    .map(|v| v * v)
-                    .sum::<f32>()
-                    .sqrt()
+        let o = if fused_attn {
+            let src = attn_src.as_ref().expect("fused_attn без attn_src");
+            let tau_t = if swa {
+                None
+            } else {
+                let mut tau = vec![0.0f32; t];
+                for (j, tv) in tau.iter_mut().enumerate() {
+                    *tv = 1.0
+                        + cfg.log_scale_alpha
+                            * (((pos0 + j + 1) as f32 / cfg.log_scale_floor as f32).max(1.0)).ln();
+                }
+                Some(b.from_cpu_f32(&tau, vec![t])?)
             };
-            eprintln!(
-                "D{phys}: |iq|={:.8} |qp|={:.6} |q|={:.8} |r|={:.6} |k|={:.6} |v|={:.6} |o|={:.6} |sink|={:.6} |tab|={:.6}",
-                n(&iq),
-                // qp/rp больше не отдельные тензоры при слитной q‖rel —
-                // в отладочной трассе печатаем клипнутые q/r.
-                n(&q),
-                n(&q),
-                n(&r),
-                k_trace.as_ref().map(&n).unwrap_or(0.0),
-                v_trace.as_ref().map(&n).unwrap_or(0.0),
-                n(&o),
-                n(&sink),
-                n(&table)
-            );
-        }
+            let req = crate::backend::InklingAttnBundle {
+                src,
+                k: kck,
+                v: vck,
+                q_clip: &lw.q_clip,
+                rel_clip: &lw.rel_clip,
+                rel_bias: &lw.attn_rel_bias,
+                tau: tau_t.as_ref(),
+                h,
+                hkv,
+                d,
+                nr,
+                x_ext,
+                pos0,
+                t,
+                window,
+                s_keys: s_now,
+                srcstride: attn_src_stride,
+                sink_off: attn_sink_off,
+                tq: cfg.qk_clip,
+                tr: cfg.relative_clip,
+            };
+            b.inkling_attn_bundle(&req)?
+        } else {
+            let q = q_opt.as_ref().expect("old путь без q");
+            let r = r_opt.as_ref().expect("old путь без r");
+            let sink = b.zeros(vec![t, h])?;
+            b.gemm_nt(&iq, &lw.sink_proj, &sink)?;
+            let table = b.inkling_rel_table(r, &lw.attn_rel_bias, &sink, nr, x_ext)?;
+            let o = b.inkling_attn(
+                q, kck, vck, &table, h, hkv, d, x_ext, pos0, t, window, s_now,
+            )?;
+            #[cfg(test)]
+            if std::env::var("INKLING_TRACE2").is_ok() {
+                let n = |x: &crate::Tensor| -> f32 {
+                    b.to_cpu_f32(x)
+                        .unwrap()
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f32>()
+                        .sqrt()
+                };
+                eprintln!(
+                    "D{phys}: |iq|={:.8} |qp|={:.6} |q|={:.8} |r|={:.6} |k|={:.6} |v|={:.6} |o|={:.6} |sink|={:.6} |tab|={:.6}",
+                    n(&iq),
+                    n(q),
+                    n(q),
+                    n(r),
+                    k_trace.as_ref().map(&n).unwrap_or(0.0),
+                    v_trace.as_ref().map(&n).unwrap_or(0.0),
+                    n(&o),
+                    n(&sink),
+                    n(&table)
+                );
+            }
+            o
+        };
         stage!(b, stage_t, "3_attn");
         // ── выходной гейт + post-conv ──
         // 17.12: гейт внимания одним ядром (gemm + sigmoid-эпилог, без gate-буфера)
         let og = b.zeros(vec![t, h * d])?;
         b.gemm_nt_sigmul(&iq, &lw.attn_gate, &o, &og)?;
-        let wo = b.zeros(vec![t, e])?;
-        b.gemm_nt(&og, &lw.attn_output, &wo)?;
         // ── блок: первый слой блока не прибавляет остаток ──
         let block_start = phys.is_multiple_of(cfg.attn_res_block_size as usize);
         // 16.12: на остальных слоях остаток прибавляет ядро свёртки (conv+add).
+        // 20.12: attn_output GEMM + post-conv на декоде — одним ядром.
         let (a, astate) = if block_start {
-            b.inkling_conv(&wo, &lw.attn_post_conv, None, &st.conv[slot][2])?
+            b.gemm_nt_conv_add(
+                &og,
+                &lw.attn_output,
+                &lw.attn_post_conv,
+                &st.conv[slot][2],
+                None,
+            )?
         } else {
-            b.inkling_conv_add(&wo, &lw.attn_post_conv, None, &st.conv[slot][2], Some(x))?
+            b.gemm_nt_conv_add(
+                &og,
+                &lw.attn_output,
+                &lw.attn_post_conv,
+                &st.conv[slot][2],
+                Some(x),
+            )?
         };
         st.conv[slot][0] = kstate;
         st.conv[slot][1] = vstate;
@@ -999,7 +1151,15 @@ impl<'a> InklingDevice<'a> {
             )?;
         }
         stage!(b, stage_t, "5_ffn_in");
-        let f_moe = self.moe(lw, &m_in, s_exp, k_used, f, e, t, phys)?;
+        // 20.12: на декоде финал MoE (acc + post-conv с остатком) — одним
+        // ядром; при отладочной трассе оставляем прежний путь.
+        let post_fuse = if trace2 {
+            None
+        } else {
+            Some((&lw.ffn_post_conv, &st.conv[slot][3], Some(&h_mid)))
+        };
+        let (f_moe, fstate_opt) =
+            self.moe(lw, &m_in, s_exp, k_used, f, e, t, phys, post_fuse)?;
         stage!(b, stage_t, "6_moe");
         #[cfg(test)]
         if std::env::var("INKLING_TRACE2").is_ok() {
@@ -1018,13 +1178,17 @@ impl<'a> InklingDevice<'a> {
                 n(&f_moe)
             );
         }
-        let (y_out, fstate) = b.inkling_conv_add(
-            &f_moe,
-            &lw.ffn_post_conv,
-            None,
-            &st.conv[slot][3],
-            Some(&h_mid),
-        )?;
+        let (y_out, fstate) = if let Some(fs) = fstate_opt {
+            (f_moe, fs)
+        } else {
+            b.inkling_conv_add(
+                &f_moe,
+                &lw.ffn_post_conv,
+                None,
+                &st.conv[slot][3],
+                Some(&h_mid),
+            )?
+        };
         st.conv[slot][3] = fstate;
         stage!(b, stage_t, "7_ffn_out");
         let _ = stage_t;
@@ -1073,6 +1237,8 @@ impl<'a> InklingDevice<'a> {
     }
 
     /// MoE посещения: роутер на устройстве + эксперты по слотам.
+    /// `post` — опциональный fused-финал `(w_conv, state, add)`: тогда выход
+    /// сразу после post-conv (+остаток), а вторым элементом — новое состояние.
     #[allow(clippy::too_many_arguments)]
     fn moe(
         &self,
@@ -1084,7 +1250,8 @@ impl<'a> InklingDevice<'a> {
         e: usize,
         t: usize,
         layer: usize,
-    ) -> Result<Tensor, BackendError> {
+        post: Option<(&Tensor, &Tensor, Option<&Tensor>)>,
+    ) -> Result<(Tensor, Option<Tensor>), BackendError> {
         let b = self.b;
         let cfg = &self.cfg;
         // EP: узел владеет только частью экспертов. Роутер по-прежнему видит
@@ -1131,7 +1298,13 @@ impl<'a> InklingDevice<'a> {
             }
             // 4) Взвешенная сумма слотов — как в обычном пути.
             let w_dev = b.from_cpu_f32(&wts, vec![t * k_used])?;
-            return b.inkling_moe_acc(&sum, &w_dev, t, k_used, e);
+            return if let Some((wc, state, add)) = post {
+                let (y, ns) =
+                    b.inkling_moe_acc_conv_add(&sum, &w_dev, wc, state, add, t, k_used, e)?;
+                Ok((y, Some(ns)))
+            } else {
+                Ok((b.inkling_moe_acc(&sum, &w_dev, t, k_used, e)?, None))
+            };
         }
         // логиты роутера [T, S]
         let logits = b.zeros(vec![t, s_exp])?;
@@ -1265,10 +1438,17 @@ impl<'a> InklingDevice<'a> {
             lw.dn_row_bytes,
         )?;
         // взвешенная сумма слотов: 1 запуск вместо k на токен
+        if let Some((wc, state, add)) = post {
+            let (y, ns) =
+                b.inkling_moe_acc_conv_add(&dn_batch, &w_flat, wc, state, add, t, k_used, e)?;
+            stage!(b, moe_t, "6d_down+acc");
+            let _ = moe_t;
+            return Ok((y, Some(ns)));
+        }
         let out = b.inkling_moe_acc(&dn_batch, &w_flat, t, k_used, e)?;
         stage!(b, moe_t, "6d_down+acc");
         let _ = moe_t;
-        Ok(out)
+        Ok((out, None))
     }
 
     /// Маршрутизация MoE на ХОСТ: глобальные id топ-k и веса слотов.
@@ -1625,6 +1805,7 @@ pub fn upload_from_host(
             // f32-фикстура: слитная матрица не строится (путь для тестов).
             qrel: None,
             kv: None,
+            attn_bundle: None,
             // [X_rows, nr]: строк бинов столько, сколько в тензоре (X = W
             // для SWA, Xf для full; в модели они совпадают)
             attn_rel_bias: up(&l.attn_rel_bias, l.attn_rel_bias.len() / nr, nr)?,
@@ -2001,10 +2182,49 @@ pub fn load_device_range(
             exp(&nm("ffn_gate_up_exps.weight"), s_exp, 2 * f, e)?;
         let (dn, dn_fmt, dn_rb, _, _) = exp(&nm("ffn_down_exps.weight"), s_exp, e, f)?;
         let gate_inp = q(&nm("ffn_gate_inp.weight"), s_exp, e)?;
+        // 20.12: слитная проекция внимания q‖rel‖sink‖k‖v. На OpenCL все
+        // пять — Q8_0 с общей шириной строки; склейка сырых байтов даёт одну
+        // матрицу, из которой q/rel/sink/k/v читаются срезами строк. На
+        // SWA без cross весь бандл считается ОДНИМ gemm, а fused-attention
+        // читает сырые q/rel/sink прямо из выхода.
+        let attn_bundle = if b.supports_attn_bundle() {
+            let names = [
+                nm("attn_q.weight"),
+                nm("attn_rel.weight"),
+                nm("attn_sink_proj.weight"),
+                nm("attn_k.weight"),
+                nm("attn_v.weight"),
+            ];
+            let rows = [h * d, h * nr, h, hkv * d, hkv * d];
+            let wts: Vec<_> = names.iter().map(|n| wm.get(n)).collect();
+            let ok = wts.iter().enumerate().all(|(k, w)| {
+                w.is_some_and(|w| {
+                    w.format == crate::dtype::WeightFormat::Q8_0
+                        && w.raw().len() == rows[k] * e / 32 * 34
+                })
+            });
+            if ok {
+                let mut bytes = Vec::with_capacity(rows.iter().sum::<usize>() * e / 32 * 34);
+                for w in wts.iter().flatten() {
+                    bytes.extend_from_slice(w.raw());
+                    drop_page_cache_range(fadvise_file.as_ref(), w.offset, w.raw().len());
+                }
+                let total: usize = rows.iter().sum();
+                b.from_cpu_packed(&bytes, 1, e / 32 * 34, vec![total, e])
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let use_bundle = attn_bundle.is_some();
         // 08.12: слитная q‖rel. Склейка валидна только при ОДНОМ квант-формате
         // и одинаковой ширине строки: строки row-major, поэтому конкатенация
         // сырых байтов = матрица [(h·d + h·nr), e] того же формата.
-        let qrel = {
+        let qrel = if use_bundle {
+            None
+        } else {
             let (an, rn) = (nm("attn_q.weight"), nm("attn_rel.weight"));
             match (wm.get(&an), wm.get(&rn)) {
                 (Some(qa), Some(qr)) if qa.format == qr.format => {
@@ -2025,7 +2245,9 @@ pub fn load_device_range(
         };
         // 16.12: слитная k‖v тем же приёмом; на SWA-слоях (20 из 24) в
         // однопассовом режиме ik == iv == iq — один gemm вместо двух.
-        let kv = {
+        let kv = if use_bundle {
+            None
+        } else {
             let (kn, vn) = (nm("attn_k.weight"), nm("attn_v.weight"));
             match (wm.get(&kn), wm.get(&vn)) {
                 (Some(ka), Some(kv_)) if ka.format == kv_.format => {
@@ -2045,22 +2267,31 @@ pub fn load_device_range(
             }
         };
         layers.push(DeviceLayer {
-            attn_q: if qrel.is_some() {
+            attn_q: if use_bundle || qrel.is_some() {
                 b.zeros(vec![1, 1])?
             } else {
                 q(&nm("attn_q.weight"), h * d, e)?
             },
-            attn_k: q(&nm("attn_k.weight"), hkv * d, e)?,
-            attn_v: q(&nm("attn_v.weight"), hkv * d, e)?,
+            attn_k: if use_bundle {
+                b.zeros(vec![1, 1])?
+            } else {
+                q(&nm("attn_k.weight"), hkv * d, e)?
+            },
+            attn_v: if use_bundle {
+                b.zeros(vec![1, 1])?
+            } else {
+                q(&nm("attn_v.weight"), hkv * d, e)?
+            },
             attn_output: q(&nm("attn_output.weight"), e, h * d)?,
             attn_gate: q(&nm("attn_gate.weight"), h * d, e)?,
-            attn_rel: if qrel.is_some() {
+            attn_rel: if use_bundle || qrel.is_some() {
                 b.zeros(vec![1, 1])?
             } else {
                 q(&nm("attn_rel.weight"), h * nr, e)?
             },
             qrel,
             kv,
+            attn_bundle,
             attn_rel_bias: {
                 let wt = wm.get(&nm("attn_rel_bias.weight")).ok_or_else(|| {
                     BackendError::Shape(format!("missing {}", nm("attn_rel_bias.weight")))
@@ -2076,7 +2307,11 @@ pub fn load_device_range(
                 let wt = wm.get(&nm("attn_rel_clip.weight")).unwrap();
                 b.from_cpu_f32(&crate::weights_map::dequant_f32(wt), vec![h * nr])?
             },
-            sink_proj: q(&nm("attn_sink_proj.weight"), h, e)?,
+            sink_proj: if use_bundle {
+                b.zeros(vec![1, 1])?
+            } else {
+                q(&nm("attn_sink_proj.weight"), h, e)?
+            },
             k_conv: {
                 b.from_cpu_f32(
                     &crate::weights_map::dequant_f32(wm.get(&nm("attn_k_conv.weight")).unwrap()),
@@ -2349,7 +2584,7 @@ mod tests {
         let m_in_v: Vec<f32> = (0..t * e).map(|i| ((i * 29 % 97) as f32) * 0.01).collect();
         let m_in = b.from_cpu_f32(&m_in_v, vec![t, e]).unwrap();
         let want = b
-            .to_cpu_f32(&dev.moe(lw, &m_in, s_exp, k, f, e, t, 0).unwrap())
+            .to_cpu_f32(&dev.moe(lw, &m_in, s_exp, k, f, e, t, 0, None).unwrap().0)
             .unwrap();
         let (ids, wts) = dev.moe_route(lw, &m_in, s_exp, k, f, t).unwrap();
         let got = b

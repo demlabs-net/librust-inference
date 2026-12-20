@@ -1118,6 +1118,32 @@ pub struct MoeLtRequest<'a> {
     pub inject_fuse: Option<MoeInjectFuse<'a>>,
 }
 
+/// Параметры fused-внимания Inkling по слитной проекции внимания:
+/// `src[T, srcstride]` — сырые q (off 0), rel (off h·d), sink (off sink_off).
+pub struct InklingAttnBundle<'a> {
+    pub src: &'a Tensor,
+    pub k: &'a Tensor,
+    pub v: &'a Tensor,
+    pub q_clip: &'a Tensor,
+    pub rel_clip: &'a Tensor,
+    pub rel_bias: &'a Tensor,
+    /// Множитель tau на токен (full-слои); None — единицы.
+    pub tau: Option<&'a Tensor>,
+    pub h: usize,
+    pub hkv: usize,
+    pub d: usize,
+    pub nr: usize,
+    pub x_ext: usize,
+    pub pos0: usize,
+    pub t: usize,
+    pub window: Option<usize>,
+    pub s_keys: usize,
+    pub srcstride: usize,
+    pub sink_off: usize,
+    pub tq: f32,
+    pub tr: f32,
+}
+
 pub trait Backend: Send + Sync {
     /// Allocate a zero-initialized tensor of `shape`.
     fn zeros(&self, shape: Vec<usize>) -> Result<Tensor, BackendError>;
@@ -1957,6 +1983,39 @@ pub trait Backend: Send + Sync {
         self.inkling_conv(&sl, w, dyn_taps, state)
     }
 
+    /// Fused-путь SWA: свёртка K и V из общего входа `x` (окна `[xoff_k/xoff_v,
+    /// +hkv·d)`) + пост-обработка (QK-клип K, rmsnorm_head V с весом
+    /// `v_weight`) + запись в KV-кэш одним проходом. Возвращает новые
+    /// состояния свёрток; кэш `kck`/`vck` обновляется на месте.
+    /// Дефолт — прежние три шага (conv K/V + inkling_post_kv_cache).
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_conv_kv_post_cache(
+        &self,
+        x: &Tensor,
+        xoff_k: usize,
+        xoff_v: usize,
+        xstride: usize,
+        k_conv: &Tensor,
+        v_conv: &Tensor,
+        state_k: &Tensor,
+        state_v: &Tensor,
+        v_weight: &Tensor,
+        kck: &Tensor,
+        vck: &Tensor,
+        hkv: usize,
+        d: usize,
+        pos0: usize,
+        clip_t: f32,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (kc, kstate) = self.inkling_conv_off(x, xoff_k, xstride, k_conv, None, state_k)?;
+        let (vc, vstate) = self.inkling_conv_off(x, xoff_v, xstride, v_conv, None, state_v)?;
+        self.inkling_post_kv_cache(
+            &kc, &vc, v_weight, kck, vck, hkv, d, clip_t, eps, pos0,
+        )?;
+        Ok((kstate, vstate))
+    }
+
     /// Свёртка с опциональным остатком ПОСЛЕ нормировки: `y = conv(x) + add`.
     /// Дефолт — conv + отдельный add; OpenCL склеивает в одно ядро.
     fn inkling_conv_add(
@@ -2091,6 +2150,20 @@ pub trait Backend: Send + Sync {
     ///
     /// Логит ключа: q·k/√d + table[бин·h+hh, t]; sinks уже в таблице
     /// (последний бин), а неявный sink-логит 0 участвует в softmax:
+    /// Fused-внимание по слитной проекции `src [T, srcstride]`:
+    /// столбцы `[0, h·d)` — сырой q, `[h·d, h·d + h·nr)` — сырой rel,
+    /// `sink_off + hh` — сырой sink (без клипа и без rel-таблицы).
+    /// Дефолт — честный отказ: вызывающий идёт старым путём (clip + rel_table
+    /// + inkling_attn).
+    fn inkling_attn_bundle(
+        &self,
+        _req: &InklingAttnBundle<'_>,
+    ) -> Result<Tensor, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "inkling_attn_bundle: fused-attention по слитной проекции не поддержан".into(),
+        ))
+    }
+
     /// `p = exp(s − m) / (Σ exp(s − m) + exp(−m))`, m = max(0, max s).
     /// inkling2.cpp:267-320.
     #[allow(clippy::too_many_arguments)]
@@ -2307,6 +2380,31 @@ pub trait Backend: Send + Sync {
     /// C (M,N) = A (M,K) · Bᵀ (N,K).
     fn gemm_nt(&self, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), BackendError>;
 
+    /// C (M,N) = A (M,K) · Bᵀ (N,K), где N-строки берутся из B начиная со
+    /// строки `row_off` (слитные проекции внимания). Дефолт — полный B или
+    /// честный отказ.
+    fn gemm_nt_rows(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        row_off: usize,
+        n_rows: usize,
+        c: &Tensor,
+    ) -> Result<(), BackendError> {
+        if row_off == 0 && b.shape().first().copied() == Some(n_rows) {
+            return self.gemm_nt(a, b, c);
+        }
+        Err(BackendError::UnsupportedFormat(
+            "gemm_nt_rows: срез строк тензора не поддержан этим бэкендом".into(),
+        ))
+    }
+
+    /// Поддерживает ли бэкенд слитную проекцию внимания (q‖rel‖sink‖k‖v) и
+    /// fused-attention по ней. Только OpenCL (см. `inkling_attn_bundle`).
+    fn supports_attn_bundle(&self) -> bool {
+        false
+    }
+
     /// Upload квантованных весов (Q4_0/Q8_0/Q4_K/Q6_K) из сырых GGUF-байтов.
     /// Default (CPU/CUDA-оракул): деквант → f32; Metal — нативный формат.
     fn from_quantized(
@@ -2350,6 +2448,23 @@ pub trait Backend: Send + Sync {
         let gate = self.zeros(y.shape().to_vec())?;
         self.gemm_nt(a, b, &gate)?;
         self.sigmoid_mul(sig, &gate, y)
+    }
+
+    /// Fused `attn_output` GEMM + post-conv (+остаток): `y, ns =
+    /// conv_add(gemm_nt(x, w), w_conv, state, add)`. Дефолт — три шага;
+    /// OpenCL на декоде (t=1) склеивает GEMM и свёртку в одно ядро.
+    fn gemm_nt_conv_add(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        w_conv: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (t, rows) = (x.shape()[0], w.shape()[0]);
+        let wo = self.zeros(vec![t, rows])?;
+        self.gemm_nt(x, w, &wo)?;
+        self.inkling_conv_add(&wo, w_conv, None, state, add)
     }
 
     /// Загрузить квантованный тензор СЫРЫМИ байтами в РОДНОМ row-major
@@ -4436,6 +4551,26 @@ pub trait Backend: Send + Sync {
             }
         }
         self.from_cpu_f32(&acc, vec![t, e])
+    }
+
+    /// Fused-финал MoE: взвешенная сумма слотов + post-conv (+остаток).
+    /// `src` — dn_batch [t·k, e], `w` — веса слотов [t·k], `w_conv` [e, kc],
+    /// `state` [e, kc−1], `add` — остаток [t, e]. Дефолт — `inkling_moe_acc`
+    /// + `inkling_conv_add`; OpenCL на декоде (t=1) делает это одним ядром.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_moe_acc_conv_add(
+        &self,
+        src: &Tensor,
+        w: &Tensor,
+        w_conv: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+        t: usize,
+        k: usize,
+        e: usize,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let acc = self.inkling_moe_acc(src, w, t, k, e)?;
+        self.inkling_conv_add(&acc, w_conv, None, state, add)
     }
 
     /// Роутер Inkling-2 НА УСТРОЙСТВЕ (ADR-ИНК-1, этап 1.4): sigmoid по

@@ -4072,6 +4072,27 @@ pub trait Backend: Send + Sync {
     /// а наивный `clCreateSubBuffer` ломает владение буфером в пуле).
     /// Дефолт: `off == 0` делегирует в обычный клип; `off != 0` — честный
     /// отказ (GPU-бэкенд не считает на CPU). Реализация — в OpenCL.
+    /// Пост-обработка K/V после свёрток одним шагом: QK-клип K
+    /// (`scale=None`, порог `clip_t`) и `rmsnorm_head` V (вес `w`, eps `eps`).
+    /// Дефолт — два вызова (`inkling_clip_heads` + `rmsnorm_head`); OpenCL
+    /// склеивает в одно ядро `post_kv`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_post_kv(
+        &self,
+        kc: &Tensor,
+        vc: &Tensor,
+        w: &Tensor,
+        hkv: usize,
+        d: usize,
+        clip_t: f32,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let k = self.inkling_clip_heads(kc, None, hkv, d, clip_t)?;
+        let v = self.zeros(vc.shape().to_vec())?;
+        self.rmsnorm_head(vc, w, &v, hkv, eps)?;
+        Ok((k, v))
+    }
+
     fn inkling_clip_heads_off(
         &self,
         x: &Tensor,

@@ -757,9 +757,9 @@ impl<'a> InklingDevice<'a> {
                 b.inkling_conv_off(&both, 0, 2 * g, &lw.k_conv, None, &st.conv[slot][0])?;
             let (vc, vstate) =
                 b.inkling_conv_off(&both, g, 2 * g, &lw.v_conv, None, &st.conv[slot][1])?;
-            let k = b.inkling_clip_heads(&kc, None, hkv, d, cfg.qk_clip)?;
-            let v = b.zeros(vec![t, g])?;
-            b.rmsnorm_head(&vc, &self.ones, &v, hkv, cfg.rms_eps)?;
+            // 17.12: клип K и rmsnorm_head V одним ядром post_kv
+            let (k, v) =
+                b.inkling_post_kv(&kc, &vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
             (k, v, kstate, vstate)
         } else {
             let kp = b.zeros(vec![t, g])?;
@@ -778,10 +778,9 @@ impl<'a> InklingDevice<'a> {
             };
             let (kc, kstate) = b.inkling_conv(&kp, &lw.k_conv, kdyn.as_ref(), &st.conv[slot][0])?;
             let (vc, vstate) = b.inkling_conv(&vp, &lw.v_conv, vdyn.as_ref(), &st.conv[slot][1])?;
-            let k = b.inkling_clip_heads(&kc, None, hkv, d, cfg.qk_clip)?;
-            // v: RMS без веса по головам (единичный вес)
-            let v = b.zeros(vec![t, g])?;
-            b.rmsnorm_head(&vc, &self.ones, &v, hkv, cfg.rms_eps)?;
+            // 17.12: клип K и rmsnorm_head V одним ядром post_kv
+            let (k, v) =
+                b.inkling_post_kv(&kc, &vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
             (k, v, kstate, vstate)
         };
 

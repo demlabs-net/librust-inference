@@ -183,6 +183,42 @@ void clip_heads_pair(__global const float* X, __global const float* SQ,
     }
 }
 
+// Парная пост-обработка K/V после свёрток одним запуском:
+// группа (row, hh< hkv) — QK-клип K (scale=None): v·t/max(‖v‖,t);
+// группа (row, hh>=hkv) — rmsnorm_head V: v/sqrt(mean(v²)+eps)·w.
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void post_kv(__global const float* KC, __global const float* VC, __global const float* W,
+             __global float* K, __global float* V,
+             const int rows, const int hkv, const int d, const float clip_t, const float eps)
+{
+    __local float red[NT];
+    const int r = (int)get_group_id(0);
+    if (r >= rows) return;
+    const int g = (int)get_group_id(1);
+    const int is_v = (g >= hkv) ? 1 : 0;
+    const int hh = is_v ? (g - hkv) : g;
+    const int lid = (int)get_local_id(0);
+    const size_t base = ((size_t)r * (size_t)hkv + (size_t)hh) * (size_t)d;
+    const __global float* x = (is_v ? VC : KC) + base;
+    __global float* y = (is_v ? V : K) + base;
+    float ssum = 0.0f;
+    for (int j = lid; j < d; j += NT) ssum += x[j] * x[j];
+    red[lid] = ssum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NT / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (is_v) {
+        const float inv = 1.0f / sqrt(red[0] / (float)d + eps);
+        for (int j = lid; j < d; j += NT) y[j] = x[j] * inv * W[j];
+    } else {
+        const float nrm = sqrt(red[0]);
+        const float f = clip_t / fmax(nrm, clip_t);
+        for (int j = lid; j < d; j += NT) y[j] = x[j] * f;
+    }
+}
+
 // embedding: y[r,:] = table[idx[r],:]
 __kernel void gather_rows(__global const int* IDX, __global const float* T,
                           __global float* Y, const int rows, const int cols)
@@ -576,6 +612,41 @@ pub fn clip_heads_pair_dev(
     o.run2d(kern, rows * 64, 2 * h, &[64, 1])
 }
 
+/// Парная пост-обработка K/V одним запуском: QK-клип K + rmsnorm_head V.
+#[allow(clippy::too_many_arguments)]
+pub fn post_kv_dev(
+    o: &Ocl,
+    kc: &OclTensor,
+    vc: &OclTensor,
+    w: &OclTensor,
+    k: &OclTensor,
+    v: &OclTensor,
+    rows: usize,
+    hkv: usize,
+    d: usize,
+    clip_t: f32,
+    eps: f32,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "post_kv")?;
+    let (ri, hi, di) = (rows as i32, hkv as i32, d as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 10] = [
+        (sz, &kc.buf as *const _ as *const _),
+        (sz, &vc.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &k.buf as *const _ as *const _),
+        (sz, &v.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ri as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &di as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &clip_t as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &eps as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run2d(kern, rows * 64, 2 * hkv, &[64, 1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,5 +888,60 @@ mod tests {
             .fold(0f32, f32::max);
         eprintln!("rmsnorm_head: max|Δ|={max:.3e}");
         assert!(max < 1e-5, "rmsnorm_head: {max}");
+    }
+
+    #[test]
+    fn opencl_post_kv_matches_separate_ops() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (rows, hkv, d) = (2usize, 3usize, 8usize);
+        let kc = lcg(rows * hkv * d, 0xD11);
+        let vc = lcg(rows * hkv * d, 0xD22);
+        let ones = vec![1.0f32; d];
+        let (clip_t, eps) = (22.63f32, 1e-6f32);
+        let kcb = o.upload_f32(&kc).expect("kc");
+        let vcb = o.upload_f32(&vc).expect("vc");
+        let wb = o.upload_f32(&ones).expect("w");
+        // эталон: отдельные ядра clip_heads_dev и rmsnorm_head_dev
+        let kref = o.alloc(rows * hkv * d, 4).expect("kref");
+        let vref = o.alloc(rows * hkv * d, 4).expect("vref");
+        let dummy_s = o.upload_f32(&vec![1.0f32; hkv * d]).expect("dummy");
+        clip_heads_dev(
+            &o,
+            &kcb,
+            &dummy_s,
+            &kref,
+            rows,
+            hkv,
+            d,
+            clip_t,
+            false,
+            hkv * d,
+            0,
+        )
+        .expect("clip k");
+        rmsnorm_head_dev(&o, &vcb, &wb, &vref, rows, hkv, d, eps).expect("rms v");
+        let kb = o.alloc(rows * hkv * d, 4).expect("k");
+        let vb = o.alloc(rows * hkv * d, 4).expect("v");
+        post_kv_dev(&o, &kcb, &vcb, &wb, &kb, &vb, rows, hkv, d, clip_t, eps).expect("post_kv");
+        let gk = o.download_f32(&kb).expect("read k");
+        let gv = o.download_f32(&vb).expect("read v");
+        let rk = o.download_f32(&kref).expect("read kref");
+        let rv = o.download_f32(&vref).expect("read vref");
+        let mdiff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+        };
+        let mk = mdiff(&gk, &rk);
+        let mv = mdiff(&gv, &rv);
+        eprintln!("post_kv: max|Δ| k={mk:.3e} v={mv:.3e}");
+        assert!(mk < 1e-6 && mv < 1e-6, "post_kv: k={mk} v={mv}");
     }
 }

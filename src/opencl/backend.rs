@@ -1202,6 +1202,49 @@ impl Backend for OclBackend {
     /// Клип со смещением столбца: вход `x` может быть шире [T, xstride], клип
     /// берёт окно `[off, off + heads·dim)` — так режется слитная проекция q‖rel
     /// (у OpenCL нет вид-тензоров со смещением). Выход всегда [T, heads·dim].
+    fn inkling_post_kv(
+        &self,
+        kc: &Tensor,
+        vc: &Tensor,
+        w: &Tensor,
+        hkv: usize,
+        d: usize,
+        clip_t: f32,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let (rows, c) = (kc.shape()[0], kc.shape()[1]);
+        if vc.shape() != kc.shape() || c != hkv * d {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv: kc{:?} vc{:?} при hkv={hkv} d={d}",
+                kc.shape(),
+                vc.shape()
+            )));
+        }
+        if w.numel() != d {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv: вес {} != d={d}",
+                w.numel()
+            )));
+        }
+        let k = self.zeros(vec![rows, c])?;
+        let v = self.zeros(vec![rows, c])?;
+        super::ops::post_kv_dev(
+            &self.ocl,
+            kc.as_ocl(),
+            vc.as_ocl(),
+            w.as_ocl(),
+            k.as_ocl(),
+            v.as_ocl(),
+            rows,
+            hkv,
+            d,
+            clip_t,
+            eps,
+        )
+        .map_err(Self::kerr)?;
+        Ok((k, v))
+    }
+
     fn inkling_clip_heads_off(
         &self,
         x: &Tensor,

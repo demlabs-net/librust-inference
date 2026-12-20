@@ -28,6 +28,131 @@ impl OclBackend {
         self.ocl.device_info(0x102B)
     }
 
+    /// Подготовка дискового тира перед экспертным gemv: план LRU-слотов,
+    /// неблокирующая догрузка промахов, карта экспертов в слоты E2S.
+    /// Возвращает (буфер слотов или None для полного буфера, буфер E2S).
+    fn prepare_moe_store(
+        &self,
+        packed: Option<&super::tensor::OclPacked>,
+        idv: &[i32],
+        out_rows: usize,
+        rb: usize,
+        n_pairs: usize,
+    ) -> Result<
+        (
+            Option<std::sync::Arc<super::tensor::OclTensor>>,
+            Option<super::tensor::OclTensor>,
+        ),
+        BackendError,
+    > {
+        let (Some(p), Some(arc)) = (
+            packed,
+            packed.and_then(|p| p.store.clone()),
+        ) else {
+            return Ok((None, None));
+        };
+        let mut st = arc
+            .lock()
+            .map_err(|_| BackendError::Shape("ExpertStore: отравленный мьютекс".into()))?;
+        let blob = st.blob_bytes();
+        if blob != out_rows * rb {
+            return Err(BackendError::Shape(format!(
+                "ExpertStore: блоб {blob} против out_rows·row_bytes = {}",
+                out_rows * rb
+            )));
+        }
+        let cap = st.cap().0;
+        let slot_sz = out_rows * rb;
+        let stats = std::env::var("INKLING_EXPERT_STATS").is_ok();
+        let cell = p.slots.clone();
+        let cached = cell
+            .as_ref()
+            .and_then(|c| c.lock().map(|g| g.clone()).ok())
+            .flatten();
+        let need_full = cached
+            .as_ref()
+            .map(|t| t.len * t.elem_bytes != slot_sz * cap)
+            .unwrap_or(true);
+        if need_full {
+            st.invalidate();
+        }
+        let sp = st.plan(idv).map_err(Self::kerr)?;
+        let uploads: Vec<(usize, Vec<u8>)> = if need_full {
+            Vec::new()
+        } else {
+            sp.loads
+                .iter()
+                .filter_map(|(slot, _)| st.take_bytes(*slot).map(|b| (*slot, b)))
+                .collect()
+        };
+        let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
+        for v in &sp.e2s {
+            e2s.extend_from_slice(&v.to_le_bytes());
+        }
+        let full: Option<Vec<u8>> = if need_full {
+            Some(st.slots_bytes())
+        } else {
+            None
+        };
+        let npin = st.pinned().len();
+        let repins = st.repins;
+        drop(st);
+        if stats {
+            eprintln!(
+                "тир: пар {} слоты {} догрузок {} полный={} закреплено {} смен {}",
+                n_pairs,
+                cap,
+                sp.loads.len(),
+                need_full,
+                npin,
+                repins
+            );
+        }
+        let e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
+        let slots_buf = if let Some(bytes) = full {
+            let t = std::sync::Arc::new(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
+            if let Some(c) = &cell {
+                *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+            }
+            Some(t)
+        } else {
+            let t = cached.expect("need_full=false, а кэша нет");
+            {
+                let mut pend = self
+                    .ocl
+                    .pending_uploads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !pend.is_empty() {
+                    drop(pend);
+                    self.ocl.finish().map_err(Self::kerr)?;
+                    pend = self
+                        .ocl
+                        .pending_uploads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    pend.clear();
+                }
+            }
+            for (slot, bytes) in uploads {
+                self.ocl
+                    .write_at_nb(&t, slot * slot_sz, &bytes)
+                    .map_err(|e| {
+                        BackendError::Shape(format!(
+                            "ExpertStore: write_at_nb слота {slot}: {e}"
+                        ))
+                    })?;
+                self.ocl
+                    .pending_uploads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(bytes);
+            }
+            Some(t)
+        };
+        Ok((slots_buf, e2s_buf))
+    }
+
     /// Ядро экспертного gemv: план строится из готовых `idv` (числа id в f32),
     /// без чтения ids с устройства. `rb_ms` — учтённое время readback (0 для
     /// host-варианта), только для под-таймеров INKLING_MOE_T.
@@ -129,132 +254,9 @@ impl OclBackend {
         let t_plan = t1.elapsed();
         let t2 = std::time::Instant::now();
         let out = self.zeros(vec![n_pairs, out_rows])?;
-        // Дисковый тир: если к тензору прикреплён ExpertStore, веса слоя в VRAM
-        // не лежат — поднимаем только выбранных экспертов в LRU-слоты и отдаём
-        // ядру карту «эксперт → слот».
-        let store = packed.as_ref().and_then(|p| p.store.clone());
-        let mut slots_buf: Option<std::sync::Arc<super::tensor::OclTensor>> = None;
-        let mut e2s_buf = None;
-        if let Some(arc) = store {
-            let mut st = arc
-                .lock()
-                .map_err(|_| BackendError::Shape("ExpertStore: отравленный мьютекс".into()))?;
-            let blob = st.blob_bytes();
-            if blob != out_rows * rb {
-                return Err(BackendError::Shape(format!(
-                    "ExpertStore: блоб {blob} против out_rows·row_bytes = {}",
-                    out_rows * rb
-                )));
-            }
-            let cap = st.cap().0;
-            let slot_sz = out_rows * rb;
-            let stats = std::env::var("INKLING_EXPERT_STATS").is_ok();
-            // Кэш слот-буфера в OclPacked.slots: полный upload один раз,
-            // дальше — догрузка ТОЛЬКО промахов (write_at по смещению слота).
-            // Полный залив слотов на каждом визите = 73 МБ (gate_up, 32×2.28)
-            // + 36 МБ (down, 32×1.14) UMA-копий — это и съедало большую часть
-            // «медленного» MoE (TPS-профиль 02.12: gate_up 0,6 ГБ/с).
-            let cell = packed.as_ref().and_then(|p| p.slots.clone());
-            let cached = cell
-                .as_ref()
-                .and_then(|c| c.lock().map(|g| g.clone()).ok())
-                .flatten();
-            let need_full = cached
-                .as_ref()
-                .map(|t| t.len * t.elem_bytes != slot_sz * cap)
-                .unwrap_or(true);
-            // 10.12: зеркала слотов на хосте больше нет — оно удваивало память
-            // тира (48 слотов × 10 слоёв = 1,6 ГБ на S21). Буферы живут один
-            // вызов, поэтому буфер слотов в VRAM обязан быть непрерывным
-            // владельцем резидентов: нет буфера (или не того размера) —
-            // резидентов стора в нём нет, и стор сбрасывается до plan().
-            if need_full {
-                st.invalidate();
-            }
-            let sp = st.plan(&idv).map_err(Self::kerr)?;
-            // Промахи и полный снимок собираем под мьютексом (plan() уже
-            // прочитал блобы pread'ом), GPU-вызовы — после drop. Буфер промаха
-            // переезжает в pending_uploads движением, без копии.
-            let uploads: Vec<(usize, Vec<u8>)> = if need_full {
-                Vec::new()
-            } else {
-                sp.loads
-                    .iter()
-                    .filter_map(|(slot, _)| st.take_bytes(*slot).map(|b| (*slot, b)))
-                    .collect()
-            };
-            let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
-            for v in &sp.e2s {
-                e2s.extend_from_slice(&v.to_le_bytes());
-            }
-            let full: Option<Vec<u8>> = if need_full {
-                Some(st.slots_bytes())
-            } else {
-                None
-            };
-            let npin = st.pinned().len();
-            let repins = st.repins;
-            drop(st);
-            if stats {
-                eprintln!(
-                    "тир: пар {} слоты {} догрузок {} полный={} закреплено {} смен {}",
-                    n_pairs,
-                    cap,
-                    sp.loads.len(),
-                    need_full,
-                    npin,
-                    repins
-                );
-            }
-            e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
-            if let Some(bytes) = full {
-                let t = std::sync::Arc::new(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
-                if let Some(c) = &cell {
-                    *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
-                }
-                slots_buf = Some(t);
-            } else {
-                let t = cached.expect("need_full=false, а кэша нет");
-                // 08.12: неблокирующие записи. До 16 записей по 2,28 МБ на
-                // визит блокировали хост (десятки мс простоя у Adreno).
-                // Очередь in-order: ядро gemv стартует строго после записей,
-                // а хостовые буферы держим в `pending_uploads` до следующего
-                // finish(). Прежние — снимаем безопасно: finish() завершает
-                // и их команды, ведь они были в той же очереди раньше.
-                {
-                    let mut pend = self
-                        .ocl
-                        .pending_uploads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !pend.is_empty() {
-                        drop(pend);
-                        self.ocl.finish().map_err(Self::kerr)?;
-                        pend = self
-                            .ocl
-                            .pending_uploads
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        pend.clear();
-                    }
-                }
-                for (slot, bytes) in uploads {
-                    self.ocl
-                        .write_at_nb(&t, slot * slot_sz, &bytes)
-                        .map_err(|e| {
-                            BackendError::Shape(format!(
-                                "ExpertStore: write_at_nb слота {slot}: {e}"
-                            ))
-                        })?;
-                    self.ocl
-                        .pending_uploads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(bytes);
-                }
-                slots_buf = Some(t);
-            }
-        }
+        // Дисковый тир: готовим слоты/E2S (полный путь — общий с финалом MoE).
+        let (slots_buf, e2s_buf) =
+            self.prepare_moe_store(packed, &idv, out_rows, rb, n_pairs)?;
         let t_store = t2.elapsed();
         let t3 = std::time::Instant::now();
         let wdev: &super::tensor::OclTensor = match (&slots_buf, &packed) {
@@ -2064,6 +2066,101 @@ impl Backend for OclBackend {
         }
         let acc = self.inkling_moe_acc(src, w, t, k, e)?;
         self.inkling_conv_add(&acc, w_conv, None, state, add)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_moe_down_final(
+        &self,
+        act: &Tensor,
+        experts: &Tensor,
+        ids_host: &[i32],
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        fmt: u32,
+        row_bytes: usize,
+        w: &Tensor,
+        w_conv: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+        t: usize,
+        k: usize,
+        e: usize,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let row_mode = std::env::var("INKLING_MOE_ROW")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if row_mode
+            && t == 1
+            && fmt == 2
+            && n_pairs == k
+            && k_used == k
+            && out_rows == e
+            && act.shape().len() == 2
+            && act.shape()[0] == n_pairs
+            && act.shape()[1] > 0
+            && ids_host.len() >= n_pairs
+            && w.numel() >= n_pairs
+            && experts.is_ocl_packed()
+        {
+            let p = experts.as_ocl_packed();
+            let f = act.shape()[1];
+            let kc = w_conv.shape()[1];
+            let k1 = kc.saturating_sub(1).max(1);
+            let add_ok = add.is_none_or(|a| a.shape() == [1, e]);
+            if p.fmt == fmt
+                && kc >= 2
+                && f.is_multiple_of(32)
+                && w_conv.shape() == [e, kc]
+                && state.shape() == [e, k1]
+                && add_ok
+            {
+                let idv: Vec<i32> = ids_host[..n_pairs].to_vec();
+                let mut counts: std::collections::HashMap<i32, usize> = Default::default();
+                for &id in &idv {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+                let need = counts.values().copied().max().unwrap_or(1);
+                let mt = need.max(8);
+                let plan = super::iq3s::ExpertsPlan::from_ids(&idv, n_pairs, 1, mt);
+                let rb = if row_bytes != 0 {
+                    row_bytes
+                } else {
+                    p.row_bytes
+                };
+                let (slots_buf, e2s_buf) =
+                    self.prepare_moe_store(Some(p), &idv, out_rows, rb, n_pairs)?;
+                let wdev = slots_buf
+                    .as_deref()
+                    .map(|t| t as &super::tensor::OclTensor)
+                    .unwrap_or_else(|| p.data.as_ref());
+                let y = self.zeros(vec![1, e])?;
+                let ns = self.zeros(vec![e, k1])?;
+                super::moe_dev::iq4nl_experts_final_dev(
+                    &self.ocl,
+                    wdev,
+                    e2s_buf.as_ref(),
+                    &plan,
+                    act.as_ocl(),
+                    w.as_ocl(),
+                    w_conv.as_ocl(),
+                    state.as_ocl(),
+                    add.map(|a| a.as_ocl()),
+                    y.as_ocl(),
+                    ns.as_ocl(),
+                    e,
+                    f,
+                    rb,
+                    kc,
+                )
+                .map_err(Self::kerr)?;
+                return Ok((y, ns));
+            }
+        }
+        let dn = self.inkling_experts_mv_q_host(
+            act, experts, ids_host, n_pairs, k_used, out_rows, true, fmt, row_bytes,
+        )?;
+        self.inkling_moe_acc_conv_add(&dn, w, w_conv, state, add, t, k, e)
     }
 
     #[allow(clippy::too_many_arguments)]

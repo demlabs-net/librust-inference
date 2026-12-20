@@ -1425,6 +1425,30 @@ impl<'a> InklingDevice<'a> {
         stage!(b, moe_t, "6b_gate_up");
         let act = b.inkling_situ(&gu_batch, f, cfg.situ_beta, cfg.situ_linear_beta)?;
         stage!(b, moe_t, "6c_situ");
+        if let Some((wc, state, add)) = post {
+            // 21.12: down-проекция + взвешенная сумма + post-conv одним
+            // ядром на декоде (OpenCL IQ4_NL); прочие бэкенды — фолбэк.
+            let (y, ns) = b.inkling_moe_down_final(
+                &act,
+                &lw.down_exps,
+                &ids_i32,
+                n_pairs,
+                k_used,
+                e,
+                lw.dn_fmt,
+                lw.dn_row_bytes,
+                &w_flat,
+                wc,
+                state,
+                add,
+                t,
+                k_used,
+                e,
+            )?;
+            stage!(b, moe_t, "6d_down+acc");
+            let _ = moe_t;
+            return Ok((y, Some(ns)));
+        }
         // down: у каждой пары своя строка активации (per_slot = true)
         let dn_batch = b.inkling_experts_mv_q_host(
             &act,
@@ -1437,14 +1461,6 @@ impl<'a> InklingDevice<'a> {
             lw.dn_fmt,
             lw.dn_row_bytes,
         )?;
-        // взвешенная сумма слотов: 1 запуск вместо k на токен
-        if let Some((wc, state, add)) = post {
-            let (y, ns) =
-                b.inkling_moe_acc_conv_add(&dn_batch, &w_flat, wc, state, add, t, k_used, e)?;
-            stage!(b, moe_t, "6d_down+acc");
-            let _ = moe_t;
-            return Ok((y, Some(ns)));
-        }
         let out = b.inkling_moe_acc(&dn_batch, &w_flat, t, k_used, e)?;
         stage!(b, moe_t, "6d_down+acc");
         let _ = moe_t;

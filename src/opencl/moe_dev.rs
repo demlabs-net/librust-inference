@@ -462,6 +462,78 @@ __kernel void iq4nl_experts_row_dev(__global const uchar* W,
     Y[(size_t)p * (size_t)out_rows + (size_t)(row0 + rr)] =
         ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
+
+// Финальный fused-шаг MoE (t=1, IQ4_NL): для каждой выходной строки m считает
+// взвешенную сумму слотов (все группы плана × их токены) прямо из down-весов
+// и сразу применяет ffn post-conv + остаток. Убирает dn_batch, moe_acc и
+// отдельный conv_add-запуск.
+__kernel void iq4nl_experts_final_dev(
+    __global const uchar* W, __global const int* E2S,
+    __global const int* PLAN, __global const float* X,
+    __global const float* WW, __global const float* WC,
+    __global const float* S, __global const float* RES,
+    __global float* Y, __global float* NS,
+    const int out_rows, const int K, const int bpr,
+    const long row_bytes, const int ng, const int kc, const int has_res)
+{
+    const int m = (int)get_global_id(0);
+    if (m >= out_rows) return;
+    const int off_tok = ng;
+    const int off_pair = ng + ng * MAXTOK;
+    const int off_n = ng + 2 * ng * MAXTOK;
+    const int ngroups = bpr * 4;
+    float acc = 0.0f;
+    for (int g = 0; g < ng; ++g) {
+        const int e = PLAN[g];
+        const int es = (E2S != 0) ? E2S[e] : e;
+        const int ntok = PLAN[off_n + g];
+        const __global uchar* rp =
+            W + ((size_t)es * (size_t)out_rows + (size_t)m) * (size_t)row_bytes;
+        for (int tt = 0; tt < ntok; ++tt) {
+            const int tok = PLAN[off_tok + g * MAXTOK + tt];
+            const int pair = PLAN[off_pair + g * MAXTOK + tt];
+            const __global float* xp = X + (size_t)tok * (size_t)K;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (int gi = 0; gi < ngroups; ++gi) {
+                const int k0 = gi << 3;
+                const int blk = k0 >> 5;
+                const int j0 = k0 & 31;
+                const int high = (j0 >= 16) ? 1 : 0;
+                const int off = 2 + (j0 & 15);
+                const __global uchar* b = rp + blk * 18;
+                const float d = f16f_e((uint)b[0] | ((uint)b[1] << 8));
+                const uchar8 bb = vload8(0, b + off);
+                const uint8 b8 = (uint8)(bb.s0, bb.s1, bb.s2, bb.s3,
+                                         bb.s4, bb.s5, bb.s6, bb.s7);
+                const uint8 nib = high ? (b8 >> 4) : (b8 & 0xFu);
+                a0 += d * IQ4NL_KVC[nib.s0] * xp[k0 + 0];
+                a1 += d * IQ4NL_KVC[nib.s1] * xp[k0 + 1];
+                a2 += d * IQ4NL_KVC[nib.s2] * xp[k0 + 2];
+                a3 += d * IQ4NL_KVC[nib.s3] * xp[k0 + 3];
+                a4 += d * IQ4NL_KVC[nib.s4] * xp[k0 + 4];
+                a5 += d * IQ4NL_KVC[nib.s5] * xp[k0 + 5];
+                a6 += d * IQ4NL_KVC[nib.s6] * xp[k0 + 6];
+                a7 += d * IQ4NL_KVC[nib.s7] * xp[k0 + 7];
+            }
+            const float dot = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            acc += WW[pair] * dot;
+        }
+    }
+    const int k1 = kc - 1;
+    float conv = acc;
+    for (int j = 0; j < kc; ++j) {
+        const float a = (j < k1) ? S[(size_t)m * k1 + j] : acc;
+        conv += WC[(size_t)m * kc + j] * a;
+    }
+    float yv = conv / sqrt((float)(kc + 1));
+    if (has_res != 0) yv += RES[m];
+    Y[m] = yv;
+    for (int j = 0; j < k1; ++j) {
+        NS[(size_t)m * k1 + j] =
+            (j + 1 < k1) ? S[(size_t)m * k1 + j + 1] : acc;
+    }
+}
 "#;
 
 /// Запуск fused MoE по буферам VRAM: `w` — упакованные веса `[E·out_rows, K]`
@@ -631,6 +703,107 @@ pub fn experts_gemm_dev(
         rm(planb);
     }
     let _ = gridb;
+    res
+}
+
+/// Финальный fused-шаг MoE (t=1, IQ4_NL down): взвешенная сумма слотов +
+/// post-conv + остаток прямо из down-весов, без промежуточного dn_batch.
+#[allow(clippy::too_many_arguments)]
+pub fn iq4nl_experts_final_dev(
+    o: &Ocl,
+    w: &OclTensor,
+    e2s: Option<&OclTensor>,
+    plan: &super::iq3s::ExpertsPlan,
+    x: &OclTensor,
+    ww: &OclTensor,
+    wc: &OclTensor,
+    s: &OclTensor,
+    res: Option<&OclTensor>,
+    y: &OclTensor,
+    ns: &OclTensor,
+    out_rows: usize,
+    k: usize,
+    row_bytes: usize,
+    kc: usize,
+) -> Result<(), String> {
+    if !k.is_multiple_of(32) || out_rows == 0 || kc < 2 {
+        return Err(format!(
+            "iq4nl_experts_final_dev: K={k}, out_rows={out_rows}, kc={kc}"
+        ));
+    }
+    let bpr = k / 32;
+    let k1 = kc - 1;
+    let ng = plan.gexp.len();
+    let res_ok = res.is_none_or(|r| r.len >= out_rows);
+    if w.len < out_rows * row_bytes
+        || x.len < plan.n_rows * k
+        || ww.len < plan.n_pairs
+        || wc.len != out_rows * kc
+        || s.len != out_rows * k1
+        || ns.len != out_rows * k1
+        || y.len < out_rows
+        || ng == 0
+        || !res_ok
+    {
+        return Err(format!(
+            "iq4nl_experts_final_dev: w={} x={} ww={} wc={} s={} ns={} y={} ng={ng} (out_rows={out_rows} K={k} kc={kc})",
+            w.len, x.len, ww.len, wc.len, s.len, ns.len, y.len
+        ));
+    }
+    let mut all_opts = format!(
+        "-DMAXTOK={} -DNT=64 -DROWS_BASE=1 -DROWS_IQ4=1",
+        plan.max_tok
+    );
+    let ov = super::opts_override();
+    if !ov.is_empty() {
+        all_opts.push(' ');
+        all_opts.push_str(&ov);
+    }
+    let prog = o.program_opts(SRC, &all_opts)?;
+    let kern = o.kernel(prog, "iq4nl_experts_final_dev")?;
+    let mut plan_arr = Vec::with_capacity(ng * (2 + 2 * plan.max_tok));
+    plan_arr.extend_from_slice(&plan.gexp);
+    plan_arr.extend_from_slice(&plan.gtok);
+    plan_arr.extend_from_slice(&plan.gpair);
+    plan_arr.extend_from_slice(&plan.gn);
+    let planb = o.buffer(&plan_arr, false)?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let null_mem: super::ClMem = std::ptr::null_mut();
+    let (orows, kk, bpri) = (out_rows as i32, k as i32, bpr as i32);
+    let rb = row_bytes as i64;
+    let (ngi, kci) = (ng as i32, kc as i32);
+    let has_res = i32::from(res.is_some());
+    let res_buf = res.unwrap_or(y);
+    let args: [(usize, *const c_void); 17] = [
+        (sz, &w.buf as *const _ as *const _),
+        match e2s {
+            Some(t) => (sz, &t.buf as *const _ as *const _),
+            None => (sz, &null_mem as *const _ as *const _),
+        },
+        (sz, &planb as *const _ as *const _),
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &ww.buf as *const _ as *const _),
+        (sz, &wc.buf as *const _ as *const _),
+        (sz, &s.buf as *const _ as *const _),
+        (sz, &res_buf.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (sz, &ns.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &orows as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &bpri as *const _ as *const _),
+        (std::mem::size_of::<i64>(), &rb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ngi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    let local = 64usize;
+    let global = out_rows.div_ceil(local) * local;
+    let res = o.run(kern, global, local);
+    let (_rk, _rp, rm) = o.release_fns();
+    unsafe {
+        rm(planb);
+    }
     res
 }
 
@@ -909,5 +1082,105 @@ mod tests {
             );
             assert!(max < 1e-3, "fmt={fmt}: {max}");
         }
+    }
+
+    /// Финальный fused-шаг MoE (IQ4_NL down + acc + post-conv + остаток)
+    /// против CPU-эталона: одна строка на выход, все слоты и свёртка сразу.
+    #[test]
+    fn opencl_iq4nl_experts_final_matches_cpu() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (n_exp, out_rows, k_dim, kc) = (3usize, 8usize, 64usize, 3usize);
+        let k1 = kc - 1;
+        let n_pairs = 2usize;
+        let rb = (k_dim / 32) * 18;
+        let mut raw = vec![0u8; n_exp * out_rows * rb];
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for blk in raw.chunks_exact_mut(18) {
+            blk[0] = 0x00;
+            blk[1] = 0x3c; // d = 1.0
+            for b in blk[2..].iter_mut() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (seed >> 33) as u8;
+            }
+        }
+        let x = lcg(n_pairs * k_dim, 0xA1);
+        let ww = lcg(n_pairs, 0xB2);
+        let wc = lcg(out_rows * kc, 0xC3);
+        let st = lcg(out_rows * k1, 0xD4);
+        let res = lcg(out_rows, 0xE5);
+        let ids = [1i32, 2i32];
+        let plan = super::super::iq3s::ExpertsPlan::from_ids(&ids, n_pairs, 1, 8);
+        let wb = o.upload_bytes(&raw).unwrap();
+        let xb = o.upload_f32(&x).unwrap();
+        let wwb = o.upload_f32(&ww).unwrap();
+        let wcb = o.upload_f32(&wc).unwrap();
+        let sb = o.upload_f32(&st).unwrap();
+        let resb = o.upload_f32(&res).unwrap();
+        let yb = o.alloc(out_rows, 4).unwrap();
+        let nsb = o.alloc(out_rows * k1, 4).unwrap();
+        iq4nl_experts_final_dev(
+            &o,
+            &wb,
+            None,
+            &plan,
+            &xb,
+            &wwb,
+            &wcb,
+            &sb,
+            Some(&resb),
+            &yb,
+            &nsb,
+            out_rows,
+            k_dim,
+            rb,
+            kc,
+        )
+        .expect("iq4nl_experts_final_dev");
+        let got = o.download_f32(&yb).unwrap();
+        let got_ns = o.download_f32(&nsb).unwrap();
+        let mut want = vec![0f32; out_rows];
+        let mut want_ns = vec![0f32; out_rows * k1];
+        for m in 0..out_rows {
+            let mut acc = 0.0f32;
+            for (p, &e) in ids.iter().enumerate() {
+                let e = e as usize;
+                let off = (e * out_rows + m) * rb;
+                let w = iq4nl_host(&raw[off..off + rb]);
+                let dot: f32 = (0..k_dim)
+                    .map(|i| w[i] * x[p * k_dim + i])
+                    .sum();
+                acc += ww[p] * dot;
+            }
+            let mut conv = acc;
+            for j in 0..kc {
+                let a = if j < k1 { st[m * k1 + j] } else { acc };
+                conv += wc[m * kc + j] * a;
+            }
+            want[m] = conv / ((kc + 1) as f32).sqrt() + res[m];
+            for j in 0..k1 {
+                want_ns[m * k1 + j] = if j + 1 < k1 {
+                    st[m * k1 + j + 1]
+                } else {
+                    acc
+                };
+            }
+        }
+        let mut max = 0f32;
+        for m in 0..out_rows {
+            max = max.max((got[m] - want[m]).abs());
+        }
+        for i in 0..out_rows * k1 {
+            max = max.max((got_ns[i] - want_ns[i]).abs());
+        }
+        eprintln!("iq4nl_experts_final: max|Δ|={max:.3e}");
+        assert!(max < 1e-4, "iq4nl_experts_final: {max}");
     }
 }

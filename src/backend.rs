@@ -4573,6 +4573,34 @@ pub trait Backend: Send + Sync {
         self.inkling_conv_add(&acc, w_conv, None, state, add)
     }
 
+    /// Финальный fused-шаг MoE: down-проекция слотов экспертов + взвешенная
+    /// сумма + post-conv (+остаток) за один проход. Дефолт — прежние шаги:
+    /// `inkling_experts_mv_q_host(..., per_slot=true)` + `inkling_moe_acc_conv_add`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_moe_down_final(
+        &self,
+        act: &Tensor,
+        experts: &Tensor,
+        ids_host: &[i32],
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        fmt: u32,
+        row_bytes: usize,
+        w: &Tensor,
+        w_conv: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+        t: usize,
+        k: usize,
+        e: usize,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let dn = self.inkling_experts_mv_q_host(
+            act, experts, ids_host, n_pairs, k_used, out_rows, true, fmt, row_bytes,
+        )?;
+        self.inkling_moe_acc_conv_add(&dn, w, w_conv, state, add, t, k, e)
+    }
+
     /// Роутер Inkling-2 НА УСТРОЙСТВЕ (ADR-ИНК-1, этап 1.4): sigmoid по
     /// всем экспертам, `bias` (`exp_probs_b`) участвует ТОЛЬКО в выборе
     /// top-k, веса — из несмещённых вероятностей, нормировка их суммой

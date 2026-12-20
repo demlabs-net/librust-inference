@@ -74,6 +74,12 @@ pub struct DeviceLayer {
     pub ffn_norm: Tensor,
     pub gate_inp: Tensor,
     pub exp_probs_bias: Option<Tensor>,
+    /// Гостевые копии роутера для EP: на EP id/веса нужны на хосте, и
+    /// скачивать logits+bias с устройства на каждый слой — лишний sync.
+    /// Считаем gate·m_in на CPU из уже скачанного m_host (он всё равно нужен
+    /// соседям), без отдельного GPU GEMM и readback.
+    pub gate_inp_host: Option<Vec<f32>>,
+    pub exp_probs_bias_host: Option<Vec<f32>>,
     pub gate_up_exps: Tensor,
     pub down_exps: Tensor,
     /// Формат и байт-на-строку экспертных тензоров: 0 — f32 (фикстура),
@@ -256,6 +262,27 @@ pub trait EpClient: Send + Sync {
         f: usize,
         m_in: &Tensor,
     ) -> Result<Option<Tensor>, BackendError>;
+
+    /// Компактный взвешенный вклад своих экспертов за один вызов:
+    /// возвращает [t, e] (сумма w[p]·down_expert(ids[p])) вместо полного
+    /// dn_batch [t·k, e] с нулями. Дефолт — не поддержано (владелец уходит
+    /// на старый `partials`).
+    #[allow(clippy::too_many_arguments)]
+    fn partial_sum(
+        &self,
+        _layer: usize,
+        _ids: &[u32],
+        _wts: &[f32],
+        _t: usize,
+        _k: usize,
+        _e: usize,
+        _f: usize,
+        _m_host: &[f32],
+    ) -> Result<Option<Tensor>, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "EpClient::partial_sum: компактный EP-обмен не поддержан".into(),
+        ))
+    }
 }
 
 /// Маркер стадии: при выключенном `INKLING_PROF` — один атомарный флаг.
@@ -1267,9 +1294,84 @@ impl<'a> InklingDevice<'a> {
                     lw.e_base + lw.n_local
                 )));
             };
-            // 1) Роутер на хост: id нужны соседям.
-            let (ids, wts) = self.moe_route(lw, m_in, s_exp, k_used, f, t)?;
-            // 2) Свой вклад.
+            // 1) Роутер на хост: id нужны соседям. m_host всё равно нужен
+            // для запроса к соседям, поэтому при наличии гостевых весов
+            // роутер считаем на CPU из него — без GPU GEMM и лишнего readback.
+            let dbg = std::env::var_os("INFER_EP_DBG").is_some();
+            let t_mh = std::time::Instant::now();
+            let m_host = b.to_cpu_f32(m_in)?;
+            let mh_ms = t_mh.elapsed().as_secs_f64() * 1e3;
+            let t_rt = std::time::Instant::now();
+            let (ids, wts) = if lw.gate_inp_host.is_some() {
+                self.moe_route_host(lw, &m_host, s_exp, k_used, f, t)?
+            } else {
+                self.moe_route(lw, m_in, s_exp, k_used, f, t)?
+            };
+            let rt_ms = t_rt.elapsed().as_secs_f64() * 1e3;
+            // 2) Компактный взвешенный вклад: локальный счёт ставим в
+            // очередь GPU, затем параллельно спрашиваем соседей (их
+            // запросы идут в потоках) — сеть перекрывается с GPU.
+            let t_loc = std::time::Instant::now();
+            let local = moe_partial_sum_impl(
+                b,
+                &lw.gate_up_exps,
+                &lw.down_exps,
+                (lw.e_base, lw.e_base + lw.n_local),
+                lw.gu_fmt,
+                lw.gu_row_bytes,
+                lw.dn_fmt,
+                lw.dn_row_bytes,
+                cfg.situ_beta,
+                cfg.situ_linear_beta,
+                m_in,
+                &ids,
+                &wts,
+                k_used,
+                f,
+                e,
+                t,
+            )?;
+            let loc_ms = t_loc.elapsed().as_secs_f64() * 1e3;
+            // Отправляем локальные ядра в очередь устройства ДО сети: иначе
+            // драйвер держит их до первого блокирующего вызова (upload
+            // ответа), и локальный счёт не перекрывается с обменом.
+            b.flush()?;
+            let t_net = std::time::Instant::now();
+            let remote_res = ep.partial_sum(layer, &ids, &wts, t, k_used, e, f, &m_host);
+            let net_ms = t_net.elapsed().as_secs_f64() * 1e3;
+            match remote_res {
+                Ok(remote) => {
+                    let f_moe = match (local, remote) {
+                        (Some(l), Some(r)) => {
+                            let y = b.zeros(vec![t, e])?;
+                            b.add(&l, &r, &y)?;
+                            y
+                        }
+                        (Some(l), None) => l,
+                        (None, Some(r)) => r,
+                        (None, None) => b.zeros_clean(vec![t, e])?,
+                    };
+                    let out = if let Some((wc, state, add)) = post {
+                        let (y, ns) = b.inkling_conv_add(&f_moe, wc, None, state, add)?;
+                        Ok((y, Some(ns)))
+                    } else {
+                        Ok((f_moe, None))
+                    };
+                    if dbg {
+                        eprintln!(
+                            "[ep_moe] layer={layer} t={t} mh={mh_ms:.2} rt={rt_ms:.2} loc={loc_ms:.2} net={net_ms:.2} tot={:.2}",
+                            mh_ms + rt_ms + loc_ms + net_ms
+                        );
+                    }
+                    return out;
+                }
+                Err(BackendError::UnsupportedFormat(_)) => {
+                    // старый клиент/бэкенд: падаем на полный partials ниже
+                }
+                Err(err) => return Err(err),
+            }
+            // 2b) Старый путь (клиент без partial_sum): полный dn_batch
+            // [t·k,e] с маской, чужие строки нулевые.
             let (mut sum, _mask) = moe_partial_impl(
                 b,
                 &lw.gate_up_exps,
@@ -1517,6 +1619,80 @@ impl<'a> InklingDevice<'a> {
         Ok((ids, wts))
     }
 
+    /// Маршрутизация MoE по уже скачанному вектору на хост (`m_host [t, e]`)
+    /// и гостевым весам `gate_inp_host`. То же, что `moe_route`, но без
+    /// GPU GEMM и двух blocking-readback'ов (logits и bias).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_route_host(
+        &self,
+        lw: &DeviceLayer,
+        m_host: &[f32],
+        s_exp: usize,
+        k_used: usize,
+        f: usize,
+        t: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
+        let e = self.cfg.embedding_length as usize;
+        if m_host.len() != t * e {
+            return Err(BackendError::Shape(format!(
+                "moe_route_host: m_host {} != t·e {}",
+                m_host.len(),
+                t * e
+            )));
+        }
+        let hw = lw.gate_inp_host.as_ref().ok_or_else(|| {
+            BackendError::UnsupportedFormat("moe_route_host: нет host-весов роутера".into())
+        })?;
+        if hw.len() != s_exp * e {
+            return Err(BackendError::Shape(format!(
+                "moe_route_host: gate_inp_host {} != s_exp·e {}",
+                hw.len(),
+                s_exp * e
+            )));
+        }
+        let mut logits = vec![0f32; t * s_exp];
+        for j in 0..t {
+            let x = &m_host[j * e..(j + 1) * e];
+            let y = &mut logits[j * s_exp..(j + 1) * s_exp];
+            for (r, yr) in y.iter_mut().enumerate() {
+                let w = &hw[r * e..(r + 1) * e];
+                let mut acc = 0f32;
+                for i in 0..e {
+                    acc += x[i] * w[i];
+                }
+                *yr = acc;
+            }
+        }
+        let mc = crate::moe::MoeConfig {
+            n_expert: s_exp,
+            n_expert_used: k_used,
+            ffn_dim: f,
+            gating: crate::moe::Gating::Sigmoid,
+            norm_topk_prob: false,
+            expert_weights_scale: self.cfg.expert_weights_scale,
+            n_expert_groups: 0,
+            n_group_used: 0,
+            n_expert_shared: 0,
+            shared_ffn: 0,
+        };
+        let mut ids = Vec::with_capacity(t * k_used);
+        let mut wts = Vec::with_capacity(t * k_used);
+        let mut eids = Vec::with_capacity(k_used);
+        let mut ews = Vec::with_capacity(k_used);
+        let bv = lw.exp_probs_bias_host.as_deref();
+        for j in 0..t {
+            mc.route_row_with_bias(
+                &logits[j * s_exp..(j + 1) * s_exp],
+                bv,
+                &mut eids,
+                &mut ews,
+            );
+            ids.extend(eids.iter().copied());
+            wts.extend(ews.iter().copied());
+        }
+        Ok((ids, wts))
+    }
+
     /// Применить MoE по ГОТОВЫМ (глобальным) id/весам — локальные эксперты
     /// слоя. Владелец визита складывает результат с партиалами соседей.
     #[allow(clippy::too_many_arguments)]
@@ -1688,6 +1864,145 @@ pub fn moe_partial_impl(
     Ok((dn, mask))
 }
 
+/// Компактный взвешенный вклад своих экспертов (t≥1): считает только пары,
+/// чьи глобальные id попали в `range`, и возвращает сумму
+/// `Σ_s w_s · down_expert(ids_s)(act)` в виде `[t, e]` (None — своих пар нет).
+/// Экономит и вычисления (m≈t·k·share/128 вместо t·k), и сеть (один вектор
+/// [t,e] вместо dn_batch [t·k, e] с нулями).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_partial_sum_impl(
+    b: &dyn Backend,
+    gate_up_exps: &Tensor,
+    down_exps: &Tensor,
+    range: (usize, usize),
+    gu_fmt: u32,
+    gu_rb: usize,
+    dn_fmt: u32,
+    dn_rb: usize,
+    situ_beta: f32,
+    situ_linear_beta: f32,
+    m_in: &Tensor,
+    ids: &[u32],
+    wts: &[f32],
+    k_used: usize,
+    f: usize,
+    e: usize,
+    t: usize,
+) -> Result<Option<Tensor>, BackendError> {
+    if t == 0 || k_used == 0 {
+        return Err(BackendError::Shape(format!(
+            "moe_partial_sum: пустые t={t} k={k_used}"
+        )));
+    }
+    let n_pairs = t * k_used;
+    if ids.len() != n_pairs || wts.len() != n_pairs {
+        return Err(BackendError::Shape(format!(
+            "moe_partial_sum: ids {} / wts {} при t·k={n_pairs}",
+            ids.len(),
+            wts.len()
+        )));
+    }
+    let (lo, hi) = range;
+    let mut local_ids: Vec<i32> = Vec::new();
+    let mut w_owned: Vec<f32> = Vec::new();
+    let mut tok_of: Vec<usize> = Vec::new();
+    for (p, &g) in ids.iter().enumerate() {
+        let g = g as usize;
+        if g >= lo && g < hi {
+            local_ids.push((g - lo) as i32);
+            w_owned.push(wts[p]);
+            tok_of.push(p / k_used);
+        }
+    }
+    let m = local_ids.len();
+    if m == 0 {
+        return Ok(None);
+    }
+    if t == 1 {
+        // Веса заливаем ДО ядер: upload blocking, иначе он дождётся локальных
+        // ядер и не даст перекрыть локальный счёт с сетевым обменом с соседями.
+        let w_dev = b.from_cpu_f32(&w_owned, vec![m])?;
+        let gu = b.inkling_experts_mv_q_host(
+            m_in,
+            gate_up_exps,
+            &local_ids,
+            m,
+            m,
+            2 * f,
+            false,
+            gu_fmt,
+            gu_rb,
+        )?;
+        let act = b.inkling_situ(&gu, f, situ_beta, situ_linear_beta)?;
+        let out = b.inkling_moe_down_sum(
+            &act,
+            down_exps,
+            &local_ids,
+            m,
+            e,
+            dn_fmt,
+            dn_rb,
+            &w_dev,
+        )?;
+        return Ok(Some(out));
+    }
+    // t>1: свои пары разрежены по токенам. Собираем строки активаций для
+    // каждой своей пары (token_of[j] → строка m_in), считаем их одним
+    // per-pair проходом и складываем обратно в [t,e] на хосте (m и e малы).
+    let m_host = b.to_cpu_f32(m_in)?;
+    if m_host.len() != t * e {
+        return Err(BackendError::Shape(format!(
+            "moe_partial_sum: m_in {} != t·e {}",
+            m_host.len(),
+            t * e
+        )));
+    }
+    let mut a_owned = Vec::with_capacity(m * e);
+    for &tok in &tok_of {
+        a_owned.extend_from_slice(&m_host[tok * e..(tok + 1) * e]);
+    }
+    let a_dev = b.from_cpu_f32(&a_owned, vec![m, e])?;
+    let gu = b.inkling_experts_mv_q_host(
+        &a_dev,
+        gate_up_exps,
+        &local_ids,
+        m,
+        1,
+        2 * f,
+        false,
+        gu_fmt,
+        gu_rb,
+    )?;
+    let act = b.inkling_situ(&gu, f, situ_beta, situ_linear_beta)?;
+    let dn = b.inkling_experts_mv_q_host(
+        &act,
+        down_exps,
+        &local_ids,
+        m,
+        m,
+        e,
+        true,
+        dn_fmt,
+        dn_rb,
+    )?;
+    let vals = b.to_cpu_f32(&dn)?;
+    if vals.len() != m * e {
+        return Err(BackendError::Shape(format!(
+            "moe_partial_sum: dn {} != m·e {}",
+            vals.len(),
+            m * e
+        )));
+    }
+    let mut out = vec![0.0f32; t * e];
+    for (j, &tok) in tok_of.iter().enumerate() {
+        let w = w_owned[j];
+        for i in 0..e {
+            out[tok * e + i] += w * vals[j * e + i];
+        }
+    }
+    Ok(Some(b.from_cpu_f32(&out, vec![t, e])?))
+}
+
 /// Экспертный тензор слоя на узле-соседе EP-группы: только `gate_up`/`down`
 /// своего диапазона. Владелец визита присылает `ids`+`m_in`, сосед считает
 /// свой вклад через [`moe_partial_impl`]. Attention/ffn соседу не нужны —
@@ -1725,6 +2040,13 @@ pub fn load_ep_peer(
             "load_ep_peer: диапазон экспертов [{e_lo},{e_hi}) вне [0,{s_exp})"
         )));
     }
+    let paged_slots: usize = std::env::var("INKLING_EXPERT_SLOTS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let gguf_path = std::env::var("INFER_PIPELINE_GGUF")
+        .or_else(|_| std::env::var("INFER_INKLING_TEST_GGUF"))
+        .ok();
     let mut out = Vec::with_capacity(layers.len());
     for &i in layers {
         if i >= cfg.block_count as usize {
@@ -1748,16 +2070,32 @@ pub fn load_ep_peer(
             })?;
             let rb = wt.format.row_bytes(cols);
             let (r0, r1) = (e_lo * rows * rb, e_hi * rows * rb);
-            let raw = wt.raw().get(r0..r1).ok_or_else(|| {
-                BackendError::Shape(format!("{}: срез [{e_lo},{e_hi}) вне тензора", nm(name)))
-            })?;
-            let t = {
-                // f32 (фикстура/эталон) — обычный путь; квант — упакованными
-                // строками, как в `exp()` у шарда.
-                let plain = matches!(
-                    wt.format,
-                    crate::dtype::WeightFormat::Plain(crate::dtype::Dtype::F32)
-                );
+            // f32 (фикстура/эталон) — обычный путь; квант — упакованными
+            // строками, как в `exp()` у шарда. При заданном тире (слоты) —
+            // paged-стор на срез экспертов [e_lo,e_hi) без резидентной копии.
+            let plain = matches!(
+                wt.format,
+                crate::dtype::WeightFormat::Plain(crate::dtype::Dtype::F32)
+            );
+            let t = if !plain && paged_slots > 0 && gguf_path.is_some() {
+                let p = gguf_path.as_ref().unwrap();
+                let off = wt.offset + (e_lo * rows * rb) as u64;
+                b.from_experts_paged(
+                    std::path::Path::new(p),
+                    off,
+                    fmt,
+                    rb,
+                    vec![(e_hi - e_lo) * rows, cols],
+                    e_hi - e_lo,
+                    paged_slots,
+                )?
+            } else {
+                let raw = wt.raw().get(r0..r1).ok_or_else(|| {
+                    BackendError::Shape(format!(
+                        "{}: срез [{e_lo},{e_hi}) вне тензора",
+                        nm(name)
+                    ))
+                })?;
                 if plain {
                     b.from_quantized(raw, vec![(e_hi - e_lo) * rows, cols], wt.format)?
                 } else {
@@ -1863,10 +2201,12 @@ pub fn upload_from_host(
             ffn_res_query: up(&l.ffn_res_query, l.ffn_res_query.len() / e, e)?,
             ffn_norm: up(&l.ffn_norm, e, 1)?,
             gate_inp: up(&l.gate_inp, s_exp, e)?,
+            gate_inp_host: Some(l.gate_inp.clone()),
             exp_probs_bias: match &l.exp_probs_bias {
                 Some(v) => Some(up(v, s_exp, 1)?),
                 None => None,
             },
+            exp_probs_bias_host: l.exp_probs_bias.clone(),
             gate_up_exps: up(&l.gate_up_exps, s_exp * 2 * f, e)?,
             down_exps: up(&l.down_exps, s_exp * e, f)?,
             gu_fmt: 0,
@@ -2146,16 +2486,32 @@ pub fn load_device_range(
         let n_loc = e_hi - e_lo;
         if e_lo != 0 || n_loc != n_exp {
             // Локальный диапазон экспертов: срез СЫРЫХ БАЙТОВ тензора
-            // (строки эксперта непрерывны), без декванта чужих.
-            let (r0, r1) = (e_lo * rows * rb, e_hi * rows * rb);
-            let raw = wt.raw().get(r0..r1).ok_or_else(|| {
-                BackendError::Shape(format!(
-                    "{name}: срез экспертов [{e_lo},{e_hi}) вне тензора ({} Б, rb={rb})",
-                    wt.raw().len()
-                ))
-            })?;
-            let t = b.from_cpu_packed(raw, fmt, rb, vec![n_loc * rows, cols])?;
-            drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+            // (строки эксперта непрерывны), без декванта чужих. При тире —
+            // paged-стор на этот срез (n_experts = n_loc, offset сдвинут).
+            let t = if !plain_f32 && paged_slots > 0 && gguf_path.is_some() {
+                let p = gguf_path.as_ref().unwrap();
+                let off = wt.offset + (e_lo * rows * rb) as u64;
+                b.from_experts_paged(
+                    std::path::Path::new(p),
+                    off,
+                    fmt,
+                    rb,
+                    vec![n_loc * rows, cols],
+                    n_loc,
+                    paged_slots,
+                )?
+            } else {
+                let (r0, r1) = (e_lo * rows * rb, e_hi * rows * rb);
+                let raw = wt.raw().get(r0..r1).ok_or_else(|| {
+                    BackendError::Shape(format!(
+                        "{name}: срез экспертов [{e_lo},{e_hi}) вне тензора ({} Б, rb={rb})",
+                        wt.raw().len()
+                    ))
+                })?;
+                let t = b.from_cpu_packed(raw, fmt, rb, vec![n_loc * rows, cols])?;
+                drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+                t
+            };
             return Ok((t, fmt, rb, e_lo, n_loc));
         }
         let t = if paged && let Some(p) = &gguf_path {
@@ -2198,6 +2554,12 @@ pub fn load_device_range(
             exp(&nm("ffn_gate_up_exps.weight"), s_exp, 2 * f, e)?;
         let (dn, dn_fmt, dn_rb, _, _) = exp(&nm("ffn_down_exps.weight"), s_exp, e, f)?;
         let gate_inp = q(&nm("ffn_gate_inp.weight"), s_exp, e)?;
+        let gate_inp_host = wm
+            .get(&nm("ffn_gate_inp.weight"))
+            .map(|wt| crate::weights_map::dequant_f32(wt));
+        let exp_probs_bias_host = wm
+            .get(&nm("exp_probs_b.bias"))
+            .map(|wt| crate::weights_map::dequant_f32(wt));
         // 20.12: слитная проекция внимания q‖rel‖sink‖k‖v. На OpenCL все
         // пять — Q8_0 с общей шириной строки; склейка сырых байтов даёт одну
         // матрицу, из которой q/rel/sink/k/v читаются срезами строк. На
@@ -2397,12 +2759,14 @@ pub fn load_device_range(
             },
             ffn_norm: f32t(&nm("ffn_norm.weight"), e, 1)?,
             gate_inp,
+            gate_inp_host,
             exp_probs_bias: {
                 let wt = wm.get(&nm("exp_probs_b.bias")).ok_or_else(|| {
                     BackendError::Shape(format!("missing {}", nm("exp_probs_b.bias")))
                 })?;
                 Some(b.from_cpu_f32(&crate::weights_map::dequant_f32(wt), vec![s_exp])?)
             },
+            exp_probs_bias_host,
             gate_up_exps: gu,
             down_exps: dn,
             gu_fmt,
@@ -2583,6 +2947,94 @@ mod tests {
     }
 
     #[test]
+    fn ep_partial_sums_sum_to_full() {
+        // Компактный EP-вклад (t=1 и t>1): Σ по диапазонам w_s·down_s(act_s)
+        // == полный MoE [t,e] (эквивалент старого dn_batch-обмена, но без
+        // чужих пар и без [t·k,e] на проводе).
+        let (cfg, w) = fixture();
+        let b = CpuBackend;
+        let e = cfg.embedding_length as usize;
+        let f = cfg.expert_ff[0] as usize;
+        let s_exp = cfg.expert_count as usize;
+        let k = cfg.expert_used_count as usize;
+        let dw = upload_from_host(&b, &cfg, &w).unwrap();
+        let dev = InklingDevice::new(&b, cfg.clone(), dw).unwrap();
+        let lw = &dev.w.layers[0];
+        let gu = b.to_cpu_f32(&lw.gate_up_exps).unwrap();
+        let dn = b.to_cpu_f32(&lw.down_exps).unwrap();
+        let third = s_exp / 3;
+        let ranges = vec![(0, third), (third, 2 * third), (2 * third, s_exp)];
+        let parts: Vec<(Tensor, Tensor)> = ranges
+            .iter()
+            .map(|&(lo, hi)| {
+                let gu_s = gu[lo * 2 * f * e..hi * 2 * f * e].to_vec();
+                let dn_s = dn[lo * e * f..hi * e * f].to_vec();
+                (
+                    b.from_cpu_f32(&gu_s, vec![(hi - lo) * 2 * f, e]).unwrap(),
+                    b.from_cpu_f32(&dn_s, vec![(hi - lo) * e, f]).unwrap(),
+                )
+            })
+            .collect();
+        for t in [1usize, 2usize] {
+            let m_in_v: Vec<f32> = (0..t * e)
+                .map(|i| (((i * 37 + t * 11) % 101) as f32) * 0.01)
+                .collect();
+            let m_in = b.from_cpu_f32(&m_in_v, vec![t, e]).unwrap();
+            let ids: Vec<u32> = (0..t * k)
+                .map(|p| ((p * 3 + p / k) % s_exp) as u32)
+                .collect();
+            let wts: Vec<f32> = (0..t * k)
+                .map(|p| 0.1 + (p as f32) * 0.01)
+                .collect();
+            let want = b
+                .to_cpu_f32(
+                    &dev.moe_apply(lw, &m_in, &ids, &wts, k, f, e, t)
+                        .unwrap(),
+                )
+                .unwrap();
+            let mut sum = vec![0.0f32; t * e];
+            for (r, (lo, hi)) in ranges.iter().copied().enumerate() {
+                let (gt, dt) = &parts[r];
+                if let Some(tn) = moe_partial_sum_impl(
+                    &b,
+                    gt,
+                    dt,
+                    (lo, hi),
+                    0,
+                    4 * e,
+                    0,
+                    4 * f,
+                    1.5,
+                    1.2,
+                    &m_in,
+                    &ids,
+                    &wts,
+                    k,
+                    f,
+                    e,
+                    t,
+                )
+                .unwrap()
+                {
+                    let v = b.to_cpu_f32(&tn).unwrap();
+                    for (s, x) in sum.iter_mut().zip(&v) {
+                        *s += *x;
+                    }
+                }
+            }
+            let worst = sum
+                .iter()
+                .zip(&want)
+                .map(|(a, c)| (a - c).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst < 1e-5,
+                "t={t}: Σ взвешенных партиалов ≠ MoE: Δ = {worst}"
+            );
+        }
+    }
+
+    #[test]
     fn ep_route_then_apply_matches_moe() {
         // Оркестрация EP: router-на-хост + apply по готовым id обязан давать
         // ТО ЖЕ, что штатный moe() с роутером на устройстве. Иначе EP-путь
@@ -2603,6 +3055,16 @@ mod tests {
             .to_cpu_f32(&dev.moe(lw, &m_in, s_exp, k, f, e, t, 0, None).unwrap().0)
             .unwrap();
         let (ids, wts) = dev.moe_route(lw, &m_in, s_exp, k, f, t).unwrap();
+        let (ids_h, wts_h) = dev
+            .moe_route_host(lw, &m_in_v, s_exp, k, f, t)
+            .unwrap();
+        assert_eq!(ids, ids_h, "host-роутер дал другие id");
+        let dworst = wts
+            .iter()
+            .zip(&wts_h)
+            .map(|(a, c)| (a - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(dworst < 1e-6, "host-роутер дал другие веса: Δ = {dworst}");
         let got = b
             .to_cpu_f32(&dev.moe_apply(lw, &m_in, &ids, &wts, k, f, e, t).unwrap())
             .unwrap();

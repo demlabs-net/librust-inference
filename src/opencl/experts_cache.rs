@@ -184,13 +184,19 @@ impl ExpertStore {
     /// перезапуска inferd.
     pub fn with_pin_persist(mut self, path: std::path::PathBuf) -> Self {
         if self.n_pin > 0 && let Ok(s) = std::fs::read_to_string(&path) {
-            let ids: Vec<usize> = s
+            let mut ids: Vec<usize> = s
                 .split_whitespace()
                 .filter_map(|x| x.parse::<usize>().ok())
                 .collect();
-            let valid = ids.len() == self.n_pin
+            ids.sort_unstable();
+            // Достаточно непустого подмножества целевого набора: старые
+            // полнодиапазонные пины после перехода на EP-срезы содержат
+            // только часть горячих экспертов диапазона. Остальные добираются
+            // онлайн за окно учёта.
+            let valid = !ids.is_empty()
+                && ids.len() <= self.n_pin
                 && ids.iter().all(|&e| e < self.n_experts)
-                && ids.iter().enumerate().all(|(i, e)| !ids[..i].contains(e));
+                && ids.windows(2).all(|w| w[0] != w[1]);
             if valid {
                 self.pinned = ids;
             }

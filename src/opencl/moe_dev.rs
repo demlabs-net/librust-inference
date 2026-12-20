@@ -534,6 +534,62 @@ __kernel void iq4nl_experts_final_dev(
             (j + 1 < k1) ? S[(size_t)m * k1 + j + 1] : acc;
     }
 }
+
+// EP-партиал (t=1, IQ4_NL down): взвешенная сумма только своих пар
+// (W[pair]·dot) сразу в вектор [e], без dn_batch и отдельного moe_acc.
+__kernel void iq4nl_experts_sum_dev(
+    __global const uchar* W, __global const int* E2S,
+    __global const int* PLAN, __global const float* X,
+    __global const float* WW, __global float* Y,
+    const int out_rows, const int K, const int bpr,
+    const long row_bytes, const int ng)
+{
+    const int m = (int)get_global_id(0);
+    if (m >= out_rows) return;
+    const int off_tok = ng;
+    const int off_pair = ng + ng * MAXTOK;
+    const int off_n = ng + 2 * ng * MAXTOK;
+    const int ngroups = bpr * 4;
+    float acc = 0.0f;
+    for (int g = 0; g < ng; ++g) {
+        const int e = PLAN[g];
+        const int es = (E2S != 0) ? E2S[e] : e;
+        const int ntok = PLAN[off_n + g];
+        const __global uchar* rp =
+            W + ((size_t)es * (size_t)out_rows + (size_t)m) * (size_t)row_bytes;
+        for (int tt = 0; tt < ntok; ++tt) {
+            const int tok = PLAN[off_tok + g * MAXTOK + tt];
+            const int pair = PLAN[off_pair + g * MAXTOK + tt];
+            const __global float* xp = X + (size_t)tok * (size_t)K;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (int gi = 0; gi < ngroups; ++gi) {
+                const int k0 = gi << 3;
+                const int blk = k0 >> 5;
+                const int j0 = k0 & 31;
+                const int high = (j0 >= 16) ? 1 : 0;
+                const int off = 2 + (j0 & 15);
+                const __global uchar* b = rp + blk * 18;
+                const float d = f16f_e((uint)b[0] | ((uint)b[1] << 8));
+                const uchar8 bb = vload8(0, b + off);
+                const uint8 b8 = (uint8)(bb.s0, bb.s1, bb.s2, bb.s3,
+                                         bb.s4, bb.s5, bb.s6, bb.s7);
+                const uint8 nib = high ? (b8 >> 4) : (b8 & 0xFu);
+                a0 += d * IQ4NL_KVC[nib.s0] * xp[k0 + 0];
+                a1 += d * IQ4NL_KVC[nib.s1] * xp[k0 + 1];
+                a2 += d * IQ4NL_KVC[nib.s2] * xp[k0 + 2];
+                a3 += d * IQ4NL_KVC[nib.s3] * xp[k0 + 3];
+                a4 += d * IQ4NL_KVC[nib.s4] * xp[k0 + 4];
+                a5 += d * IQ4NL_KVC[nib.s5] * xp[k0 + 5];
+                a6 += d * IQ4NL_KVC[nib.s6] * xp[k0 + 6];
+                a7 += d * IQ4NL_KVC[nib.s7] * xp[k0 + 7];
+            }
+            const float dot = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            acc += WW[pair] * dot;
+        }
+    }
+    Y[m] = acc;
+}
 "#;
 
 /// Запуск fused MoE по буферам VRAM: `w` — упакованные веса `[E·out_rows, K]`
@@ -795,6 +851,79 @@ pub fn iq4nl_experts_final_dev(
         (std::mem::size_of::<i32>(), &ngi as *const _ as *const _),
         (std::mem::size_of::<i32>(), &kci as *const _ as *const _),
         (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    let local = 64usize;
+    let global = out_rows.div_ceil(local) * local;
+    let res = o.run(kern, global, local);
+    let (_rk, _rp, rm) = o.release_fns();
+    unsafe {
+        rm(planb);
+    }
+    res
+}
+
+/// EP-партиал: down-проекция IQ4_NL + взвешенная сумма по своим парам
+/// (t=1) в один вектор [out_rows], без промежуточного dn_batch.
+#[allow(clippy::too_many_arguments)]
+pub fn iq4nl_experts_sum_dev(
+    o: &Ocl,
+    w: &OclTensor,
+    e2s: Option<&OclTensor>,
+    plan: &super::iq3s::ExpertsPlan,
+    x: &OclTensor,
+    ww: &OclTensor,
+    y: &OclTensor,
+    out_rows: usize,
+    k: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    if !k.is_multiple_of(32) || out_rows == 0 {
+        return Err(format!(
+            "iq4nl_experts_sum_dev: K={k}, out_rows={out_rows}"
+        ));
+    }
+    let bpr = k / 32;
+    let ng = plan.gexp.len();
+    if w.len < out_rows * row_bytes
+        || x.len < plan.n_rows * k
+        || ww.len < plan.n_pairs
+        || y.len < out_rows
+        || ng == 0
+    {
+        return Err(format!(
+            "iq4nl_experts_sum_dev: w={} x={} ww={} y={} ng={ng} (out_rows={out_rows} K={k})",
+            w.len, x.len, ww.len, y.len
+        ));
+    }
+    let all_opts = format!("-DMAXTOK={} -DNT=64 -DROWS_BASE=1 -DROWS_IQ4=1", plan.max_tok);
+    let prog = o.program_opts(SRC, &all_opts)?;
+    let kern = o.kernel(prog, "iq4nl_experts_sum_dev")?;
+    let mut plan_arr = Vec::with_capacity(ng * (2 + 2 * plan.max_tok));
+    plan_arr.extend_from_slice(&plan.gexp);
+    plan_arr.extend_from_slice(&plan.gtok);
+    plan_arr.extend_from_slice(&plan.gpair);
+    plan_arr.extend_from_slice(&plan.gn);
+    let planb = o.buffer(&plan_arr, false)?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let null_mem: super::ClMem = std::ptr::null_mut();
+    let (orows, kk, bpri, ngi) = (out_rows as i32, k as i32, bpr as i32, ng as i32);
+    let rb = row_bytes as i64;
+    let args: [(usize, *const c_void); 11] = [
+        (sz, &w.buf as *const _ as *const _),
+        match e2s {
+            Some(t) => (sz, &t.buf as *const _ as *const _),
+            None => (sz, &null_mem as *const _ as *const _),
+        },
+        (sz, &planb as *const _ as *const _),
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &ww.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &orows as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &bpri as *const _ as *const _),
+        (std::mem::size_of::<i64>(), &rb as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ngi as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     let local = 64usize;

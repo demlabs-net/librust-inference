@@ -2265,6 +2265,12 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Отправить очередь на устройство без ожидания (clFlush): даёт
+    /// перекрыть локальный GPU-счёт с сетевым обменом EP. Default — no-op.
+    fn flush(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// N (iter-10): exact top-k over the FULL penalty pipeline of one logits
     /// row (the TTS slow-AR sampler): per-occurrence repetition penalty
     /// (logit>0 ? /=pen^count : *=pen^count), RAS window penalty (−ras·(cnt−1)
@@ -4599,6 +4605,27 @@ pub trait Backend: Send + Sync {
             act, experts, ids_host, n_pairs, k_used, out_rows, true, fmt, row_bytes,
         )?;
         self.inkling_moe_acc_conv_add(&dn, w, w_conv, state, add, t, k, e)
+    }
+
+    /// EP-партиал (t=1): down-проекция своих пар (`ids_host`) с per-slot
+    /// входом `act [n_pairs, f]` + взвешенная сумма в один вектор `[1, out_rows]`.
+    /// Дефолт — прежние два шага; OpenCL на IQ4_NL фьюзит в одно ядро.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_moe_down_sum(
+        &self,
+        act: &Tensor,
+        experts: &Tensor,
+        ids_host: &[i32],
+        n_pairs: usize,
+        out_rows: usize,
+        fmt: u32,
+        row_bytes: usize,
+        w: &Tensor,
+    ) -> Result<Tensor, BackendError> {
+        let dn = self.inkling_experts_mv_q_host(
+            act, experts, ids_host, n_pairs, n_pairs, out_rows, true, fmt, row_bytes,
+        )?;
+        self.inkling_moe_acc(&dn, w, 1, n_pairs, out_rows)
     }
 
     /// Роутер Inkling-2 НА УСТРОЙСТВЕ (ADR-ИНК-1, этап 1.4): sigmoid по

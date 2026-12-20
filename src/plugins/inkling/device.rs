@@ -650,6 +650,8 @@ impl<'a> InklingDevice<'a> {
         let mut iq;
         let mut ik;
         let mut iv;
+        let cross = msg.is_some() && pas > 0;
+        let mut fused_norms = false;
         if phys > 0 {
             let rq = lw.attn_res_query.as_ref().ok_or_else(|| {
                 BackendError::Shape(format!("Inkling: blk.{phys} без attn_res_query"))
@@ -658,17 +660,60 @@ impl<'a> InklingDevice<'a> {
             let rqv = rq.view(vec![nq, e]);
             // [nq, T, E]: 1 — q=k=v, 3 — три отдельных входа (pick — без видов).
             // На OpenCL depth-mix идёт ОДНИМ ядром прямо по блокам стека+cur.
-            iq = self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(0))?;
-            ik = if nq >= 2 {
-                self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(1))?
+            if !cross && (swa || nq >= 3) {
+                // 20.12: без control-прохода depth-mix и входная норма — одним
+                // ядром (mix_norm_fused): без отдельного запуска rmsnorm.
+                if swa {
+                    iq = self.b.inkling_mix_norm_stacked(
+                        &st.blocks,
+                        x,
+                        &rqv,
+                        0,
+                        lw.attn_norm.as_ref().unwrap(),
+                        cfg.rms_eps,
+                    )?;
+                    ik = iq.clone();
+                    iv = iq.clone();
+                } else {
+                    iq = self.b.inkling_mix_norm_stacked(
+                        &st.blocks,
+                        x,
+                        &rqv,
+                        0,
+                        lw.q_inp_norm.as_ref().unwrap(),
+                        cfg.rms_eps,
+                    )?;
+                    ik = self.b.inkling_mix_norm_stacked(
+                        &st.blocks,
+                        x,
+                        &rqv,
+                        1,
+                        lw.k_inp_norm.as_ref().unwrap(),
+                        cfg.rms_eps,
+                    )?;
+                    iv = self.b.inkling_mix_norm_stacked(
+                        &st.blocks,
+                        x,
+                        &rqv,
+                        2,
+                        lw.v_inp_norm.as_ref().unwrap(),
+                        cfg.rms_eps,
+                    )?;
+                }
+                fused_norms = true;
             } else {
-                iq.clone()
-            };
-            iv = if nq >= 3 {
-                self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(2))?
-            } else {
-                iq.clone()
-            };
+                iq = self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(0))?;
+                ik = if nq >= 2 {
+                    self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(1))?
+                } else {
+                    iq.clone()
+                };
+                iv = if nq >= 3 {
+                    self.b.inkling_mix_stacked(&st.blocks, x, &rqv, Some(2))?
+                } else {
+                    iq.clone()
+                };
+            }
         } else {
             iq = x.clone();
             ik = x.clone();
@@ -701,20 +746,22 @@ impl<'a> InklingDevice<'a> {
         }
 
         // ── входные нормы ──
-        if swa {
-            let norm = lw.attn_norm.as_ref().unwrap();
-            iq = self.rms(&iq, norm, t, e)?;
-            if msg.is_some() && pas > 0 {
-                ik = self.rms(&ik, norm, t, e)?;
-                iv = self.rms(&iv, norm, t, e)?;
+        if !fused_norms {
+            if swa {
+                let norm = lw.attn_norm.as_ref().unwrap();
+                iq = self.rms(&iq, norm, t, e)?;
+                if cross {
+                    ik = self.rms(&ik, norm, t, e)?;
+                    iv = self.rms(&iv, norm, t, e)?;
+                } else {
+                    ik = iq.clone();
+                    iv = iq.clone();
+                }
             } else {
-                ik = iq.clone();
-                iv = iq.clone();
+                iq = self.rms(&iq, lw.q_inp_norm.as_ref().unwrap(), t, e)?;
+                ik = self.rms(&ik, lw.k_inp_norm.as_ref().unwrap(), t, e)?;
+                iv = self.rms(&iv, lw.v_inp_norm.as_ref().unwrap(), t, e)?;
             }
-        } else {
-            iq = self.rms(&iq, lw.q_inp_norm.as_ref().unwrap(), t, e)?;
-            ik = self.rms(&ik, lw.k_inp_norm.as_ref().unwrap(), t, e)?;
-            iv = self.rms(&iv, lw.v_inp_norm.as_ref().unwrap(), t, e)?;
         }
         stage!(b, stage_t, "1_mix+norm");
         // ── проекции ──
@@ -750,17 +797,14 @@ impl<'a> InklingDevice<'a> {
         // считаются ОДНИМ gemm по склеенной матрице (как q‖rel), а свёртки
         // читают свои окна (xoff 0 / g) прямо из слитного выхода.
         let kv_same = swa && !(msg.is_some() && pas > 0);
-        let (k, v, kstate, vstate) = if let (true, Some(kv)) = (kv_same, lw.kv.as_ref()) {
+        let (kc, vc, kstate, vstate) = if let (true, Some(kv)) = (kv_same, lw.kv.as_ref()) {
             let both = b.zeros(vec![t, 2 * g])?;
             b.gemm_nt(&iq, kv, &both)?;
             let (kc, kstate) =
                 b.inkling_conv_off(&both, 0, 2 * g, &lw.k_conv, None, &st.conv[slot][0])?;
             let (vc, vstate) =
                 b.inkling_conv_off(&both, g, 2 * g, &lw.v_conv, None, &st.conv[slot][1])?;
-            // 17.12: клип K и rmsnorm_head V одним ядром post_kv
-            let (k, v) =
-                b.inkling_post_kv(&kc, &vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
-            (k, v, kstate, vstate)
+            (kc, vc, kstate, vstate)
         } else {
             let kp = b.zeros(vec![t, g])?;
             b.gemm_nt(&ik, &lw.attn_k, &kp)?;
@@ -778,10 +822,7 @@ impl<'a> InklingDevice<'a> {
             };
             let (kc, kstate) = b.inkling_conv(&kp, &lw.k_conv, kdyn.as_ref(), &st.conv[slot][0])?;
             let (vc, vstate) = b.inkling_conv(&vp, &lw.v_conv, vdyn.as_ref(), &st.conv[slot][1])?;
-            // 17.12: клип K и rmsnorm_head V одним ядром post_kv
-            let (k, v) =
-                b.inkling_post_kv(&kc, &vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
-            (k, v, kstate, vstate)
+            (kc, vc, kstate, vstate)
         };
 
         // ── tau на full-слоях: q и r растягиваются по позиции ──
@@ -801,14 +842,45 @@ impl<'a> InklingDevice<'a> {
             r = r2;
         }
 
-        // ── KV-кэш: дописать текущий чанк ──
+        // ── KV-кэш: пост-обработка K/V и запись в кэш ──
         let s_now = pos0 + t;
+        #[cfg(test)]
+        let mut k_trace: Option<Tensor> = None;
+        #[cfg(test)]
+        let mut v_trace: Option<Tensor> = None;
+        #[cfg(test)]
+        let trace2 = std::env::var("INKLING_TRACE2").is_ok();
+        #[cfg(not(test))]
+        let trace2 = false;
         {
             let (kck, vck) = &st.kv[slot];
-            let ksrc = k.view(vec![1, t, g]);
-            let vsrc = v.view(vec![1, t, g]);
-            // Один запуск на пару K/V (у Adreno запуск ядра дорогой).
-            b.kv_update2(kck, vck, &ksrc, &vsrc, pos0)?;
+            if trace2 {
+                // Только для INKLING_TRACE2: прежний путь с промежуточными K/V.
+                let (k, v) =
+                    b.inkling_post_kv(&kc, &vc, &self.ones, hkv, d, cfg.qk_clip, cfg.rms_eps)?;
+                let ksrc = k.view(vec![1, t, g]);
+                let vsrc = v.view(vec![1, t, g]);
+                b.kv_update2(kck, vck, &ksrc, &vsrc, pos0)?;
+                #[cfg(test)]
+                {
+                    k_trace = Some(k);
+                    v_trace = Some(v);
+                }
+            } else {
+                // 20.12: клип K + rmsnorm V + запись в KV-кэш одним ядром.
+                b.inkling_post_kv_cache(
+                    &kc,
+                    &vc,
+                    &self.ones,
+                    kck,
+                    vck,
+                    hkv,
+                    d,
+                    cfg.qk_clip,
+                    cfg.rms_eps,
+                    pos0,
+                )?;
+            }
         }
         let (kck, vck) = &st.kv[slot];
 
@@ -849,8 +921,8 @@ impl<'a> InklingDevice<'a> {
                 n(&q),
                 n(&q),
                 n(&r),
-                n(&k),
-                n(&v),
+                k_trace.as_ref().map(&n).unwrap_or(0.0),
+                v_trace.as_ref().map(&n).unwrap_or(0.0),
                 n(&o),
                 n(&sink),
                 n(&table)
@@ -896,12 +968,17 @@ impl<'a> InklingDevice<'a> {
         // ── FFN: mix → control → norm → MoE ──
         let mq = &lw.ffn_res_query;
         let nq = mq.numel() / e;
-        let mut m_in =
-            self.b
-                .inkling_mix_stacked(&st.blocks, &h_mid, &mq.view(vec![nq, e]), Some(0))?;
-        if let (Some((bstates, out)), true) = (&msg, pas > 0) {
+        let mut m_in;
+        if msg.is_some() && pas > 0 {
+            m_in = self.b.inkling_mix_stacked(
+                &st.blocks,
+                &h_mid,
+                &mq.view(vec![nq, e]),
+                Some(0),
+            )?;
             let lw_loop = &self.w.loops[phys - self.w.loop_base];
-            let msgs = self.messages(lw_loop, bstates, out, e, t)?;
+            let bstates = msg.as_ref().unwrap();
+            let msgs = self.messages(lw_loop, &bstates.0, &bstates.1, e, t)?;
             m_in = b.inkling_control(
                 &m_in,
                 &msgs[3],
@@ -909,8 +986,18 @@ impl<'a> InklingDevice<'a> {
                 &lw_loop.ctrl_gain[3],
                 &lw_loop.ctrl_forget[3],
             )?;
+            m_in = self.rms(&m_in, &lw.ffn_norm, t, e)?;
+        } else {
+            // 20.12: без control-прохода depth-mix + ffn_norm одним ядром.
+            m_in = self.b.inkling_mix_norm_stacked(
+                &st.blocks,
+                &h_mid,
+                &mq.view(vec![nq, e]),
+                0,
+                &lw.ffn_norm,
+                cfg.rms_eps,
+            )?;
         }
-        m_in = self.rms(&m_in, &lw.ffn_norm, t, e)?;
         stage!(b, stage_t, "5_ffn_in");
         let f_moe = self.moe(lw, &m_in, s_exp, k_used, f, e, t, phys)?;
         stage!(b, stage_t, "6_moe");

@@ -219,6 +219,44 @@ void post_kv(__global const float* KC, __global const float* VC, __global const 
     }
 }
 
+// Парная пост-обработка K/V сразу в KV-кэш (строки pos..pos+rows-1):
+// убирает отдельный запуск kv_update2 и промежуточные тензоры K/V.
+__kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
+void post_kv_cache(__global const float* KC, __global const float* VC, __global const float* W,
+                   __global float* KCK, __global float* VCK,
+                   const int rows, const int hkv, const int d, const int cap,
+                   const int pos, const float clip_t, const float eps)
+{
+    __local float red[NT];
+    const int r = (int)get_group_id(0);
+    if (r >= rows) return;
+    const int g = (int)get_group_id(1);
+    const int is_v = (g >= hkv) ? 1 : 0;
+    const int hh = is_v ? (g - hkv) : g;
+    const int lid = (int)get_local_id(0);
+    const int gd = hkv * d;
+    const size_t ibase = ((size_t)r * (size_t)hkv + (size_t)hh) * (size_t)d;
+    const __global float* x = (is_v ? VC : KC) + ibase;
+    __global float* y = (is_v ? VCK : KCK)
+        + (size_t)(pos + r) * (size_t)gd + (size_t)hh * (size_t)d;
+    float ssum = 0.0f;
+    for (int j = lid; j < d; j += NT) ssum += x[j] * x[j];
+    red[lid] = ssum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = NT / 2; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (is_v) {
+        const float inv = 1.0f / sqrt(red[0] / (float)d + eps);
+        for (int j = lid; j < d; j += NT) y[j] = x[j] * inv * W[j];
+    } else {
+        const float nrm = sqrt(red[0]);
+        const float f = clip_t / fmax(nrm, clip_t);
+        for (int j = lid; j < d; j += NT) y[j] = x[j] * f;
+    }
+}
+
 // embedding: y[r,:] = table[idx[r],:]
 __kernel void gather_rows(__global const int* IDX, __global const float* T,
                           __global float* Y, const int rows, const int cols)
@@ -647,6 +685,52 @@ pub fn post_kv_dev(
     o.run2d(kern, rows * 64, 2 * hkv, &[64, 1])
 }
 
+/// То же, что `post_kv_dev`, но сразу пишет результат в KV-кэш
+/// `[1, cap, hkv*d]` в позиции `pos .. pos+rows-1`.
+#[allow(clippy::too_many_arguments)]
+pub fn post_kv_cache_dev(
+    o: &Ocl,
+    kc: &OclTensor,
+    vc: &OclTensor,
+    w: &OclTensor,
+    kck: &OclTensor,
+    vck: &OclTensor,
+    rows: usize,
+    hkv: usize,
+    d: usize,
+    cap: usize,
+    pos: usize,
+    clip_t: f32,
+    eps: f32,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "post_kv_cache")?;
+    let (ri, hi, di, ci, pi) = (
+        rows as i32,
+        hkv as i32,
+        d as i32,
+        cap as i32,
+        pos as i32,
+    );
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 12] = [
+        (sz, &kc.buf as *const _ as *const _),
+        (sz, &vc.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &kck.buf as *const _ as *const _),
+        (sz, &vck.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ri as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &hi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &di as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &pi as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &clip_t as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &eps as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run2d(kern, rows * 64, 2 * hkv, &[64, 1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,5 +1027,59 @@ mod tests {
         let mv = mdiff(&gv, &rv);
         eprintln!("post_kv: max|Δ| k={mk:.3e} v={mv:.3e}");
         assert!(mk < 1e-6 && mv < 1e-6, "post_kv: k={mk} v={mv}");
+    }
+
+    #[test]
+    fn opencl_post_kv_cache_matches_post_kv_and_update() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (rows, hkv, d, cap, pos) = (2usize, 3usize, 8usize, 5usize, 2usize);
+        let g = hkv * d;
+        let kc = lcg(rows * g, 0xC11);
+        let vc = lcg(rows * g, 0xC22);
+        let ones = vec![1.0f32; d];
+        let (clip_t, eps) = (22.63f32, 1e-6f32);
+        let kcb = o.upload_f32(&kc).expect("kc");
+        let vcb = o.upload_f32(&vc).expect("vc");
+        let wb = o.upload_f32(&ones).expect("w");
+        // Эталон: post_kv_dev + ручная запись в позиции pos..pos+rows.
+        let kb = o.alloc(rows * g, 4).expect("k");
+        let vb = o.alloc(rows * g, 4).expect("v");
+        post_kv_dev(&o, &kcb, &vcb, &wb, &kb, &vb, rows, hkv, d, clip_t, eps)
+            .expect("post_kv");
+        let ref_k = o.download_f32(&kb).expect("read k");
+        let ref_v = o.download_f32(&vb).expect("read v");
+        let zeros = vec![0f32; cap * g];
+        let kck = o.upload_f32(&zeros).expect("kck");
+        let vck = o.upload_f32(&zeros).expect("vck");
+        post_kv_cache_dev(
+            &o, &kcb, &vcb, &wb, &kck, &vck, rows, hkv, d, cap, pos, clip_t, eps,
+        )
+        .expect("post_kv_cache");
+        let got_k = o.download_f32(&kck).expect("read kck");
+        let got_v = o.download_f32(&vck).expect("read vck");
+        let mut max = 0f32;
+        for r in 0..rows {
+            for j in 0..g {
+                max = max.max((got_k[(pos + r) * g + j] - ref_k[r * g + j]).abs());
+                max = max.max((got_v[(pos + r) * g + j] - ref_v[r * g + j]).abs());
+            }
+        }
+        // строки вне [pos, pos+rows) не должны измениться
+        for r in 0..cap {
+            if r >= pos && r < pos + rows {
+                continue;
+            }
+            for j in 0..g {
+                max = max.max(got_k[r * g + j].abs()).max(got_v[r * g + j].abs());
+            }
+        }
+        eprintln!("post_kv_cache: max|Δ|={max:.3e}");
+        assert!(max < 1e-6, "post_kv_cache: {max}");
     }
 }

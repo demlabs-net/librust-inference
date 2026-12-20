@@ -304,6 +304,102 @@ void mix_fused(__global const float* P0, __global const float* P1,
         Y[obase + (size_t)i] = acc;
     }
 }
+
+// ── depth-mix + rmsnorm одним ядром (этапы 1/5): после взвешенной суммы
+// сразу нормирует строку по W и eps. Убирает отдельный запуск rmsnorm.
+#define MIX_MAX_E 2304
+__kernel __attribute__((reqd_work_group_size(256, 1, 1)))
+void mix_norm_fused(__global const float* P0, __global const float* P1,
+                    __global const float* P2, __global const float* P3,
+                    __global const float* P4, const int nsrc,
+                    __global const float* Q, __global const float* W,
+                    __global float* Y,
+                    const int qoff, const int t, const int e, const float eps)
+{
+    __local float red[256];
+    __local float invs[MIX_MAX_NS];
+    __local float dots[MIX_MAX_NS];
+    __local float wts[MIX_MAX_NS];
+    __local float tmp[MIX_MAX_E];
+    const __global float* S[MIX_MAX_NS] = {P0, P1, P2, P3, P4};
+    const int g = (int)get_group_id(0);
+    const int j = g % t;
+    const int qq = g / t;
+    const int lid = (int)get_local_id(0);
+    const size_t sbase = (size_t)j * (size_t)e;
+    float ss[MIX_MAX_NS];
+    for (int si = 0; si < nsrc; ++si) ss[si] = 0.0f;
+    for (int i = lid; i < e; i += 256) {
+        for (int si = 0; si < nsrc; ++si) {
+            const float v = S[si][sbase + (size_t)i];
+            ss[si] += v * v;
+        }
+    }
+    for (int si = 0; si < nsrc; ++si) {
+        red[lid] = ss[si];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int step = 128; step > 0; step >>= 1) {
+            if (lid < step) red[lid] += red[lid + step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) invs[si] = 1.0f / sqrt(red[0] / (float)e + 1e-6f);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const __global float* qp = Q + (size_t)(qoff + qq) * (size_t)e;
+    for (int si = 0; si < nsrc; ++si) ss[si] = 0.0f;
+    for (int i = lid; i < e; i += 256) {
+        const float qv = qp[i];
+        for (int si = 0; si < nsrc; ++si)
+            ss[si] += S[si][sbase + (size_t)i] * invs[si] * qv;
+    }
+    for (int si = 0; si < nsrc; ++si) {
+        red[lid] = ss[si];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (int step = 128; step > 0; step >>= 1) {
+            if (lid < step) red[lid] += red[lid + step];
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0) dots[si] = red[0];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        const float scale = 1.0f / sqrt((float)e);
+        float m = -3.4028234e38f;
+        for (int si = 0; si < nsrc; ++si) {
+            dots[si] *= scale;
+            if (dots[si] > m) m = dots[si];
+        }
+        float sum = 0.0f;
+        for (int si = 0; si < nsrc; ++si) {
+            wts[si] = exp(dots[si] - m);
+            sum += wts[si];
+        }
+        const float isum = 1.0f / sum;
+        for (int si = 0; si < nsrc; ++si) wts[si] *= isum;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const size_t obase = ((size_t)qq * (size_t)t + (size_t)j) * (size_t)e;
+    float ssout = 0.0f;
+    for (int i = lid; i < e; i += 256) {
+        float acc = 0.0f;
+        for (int si = 0; si < nsrc; ++si)
+            acc += wts[si] * (S[si][sbase + (size_t)i] * invs[si]);
+        tmp[i] = acc;
+        ssout += acc * acc;
+    }
+    red[lid] = ssout;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = 128; step > 0; step >>= 1) {
+        if (lid < step) red[lid] += red[lid + step];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) red[0] = 1.0f / sqrt(red[0] / (float)e + eps);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv = red[0];
+    for (int i = lid; i < e; i += 256) {
+        Y[obase + (size_t)i] = tmp[i] * inv * W[i];
+    }
+}
 "#;
 
 fn ceil(a: usize, b: usize) -> usize {
@@ -608,6 +704,61 @@ pub fn mix_fused_dev(
         (std::mem::size_of::<i32>(), &qoffi as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
         (std::mem::size_of::<i32>(), &ei as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, (nq_out * t) * 256, 256)
+}
+
+/// Fused depth-mix + rmsnorm: `y[j,:] = norm(weighted_sum(states))`;
+/// `norm` — вес rmsnorm длины `e`; `e` ≤ 2304 (см. `MIX_MAX_E`).
+#[allow(clippy::too_many_arguments)]
+pub fn mix_norm_fused_dev(
+    o: &Ocl,
+    srcs: &[&super::tensor::OclTensor],
+    query: &super::tensor::OclTensor,
+    norm: &super::tensor::OclTensor,
+    y: &super::tensor::OclTensor,
+    qoff: usize,
+    nq_out: usize,
+    t: usize,
+    e: usize,
+    eps: f32,
+) -> Result<(), String> {
+    if srcs.is_empty() || srcs.len() > 5 {
+        return Err(format!(
+            "mix_norm_fused_dev: {} источников (ожидается 1..=5)",
+            srcs.len()
+        ));
+    }
+    if e > 2304 {
+        return Err(format!("mix_norm_fused_dev: e={e} > 2304"));
+    }
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "mix_norm_fused")?;
+    let sz = std::mem::size_of::<super::ClMem>();
+    let dummy = srcs[0].buf;
+    let p: [super::ClMem; 5] = [
+        srcs.first().map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(1).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(2).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(3).map(|t| t.buf).unwrap_or(dummy),
+        srcs.get(4).map(|t| t.buf).unwrap_or(dummy),
+    ];
+    let (nsrc, qoffi, ti, ei) = (srcs.len() as i32, qoff as i32, t as i32, e as i32);
+    let args: [(usize, *const c_void); 13] = [
+        (sz, &p[0] as *const _ as *const _),
+        (sz, &p[1] as *const _ as *const _),
+        (sz, &p[2] as *const _ as *const _),
+        (sz, &p[3] as *const _ as *const _),
+        (sz, &p[4] as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nsrc as *const _ as *const _),
+        (sz, &query.buf as *const _ as *const _),
+        (sz, &norm.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &qoffi as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ei as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &eps as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
     o.run(kern, (nq_out * t) * 256, 256)
@@ -1076,6 +1227,49 @@ mod tests {
         let max = max_abs(&got, want);
         eprintln!("mix_fused: max|Δ|={max:.3e}");
         assert!(max < 1e-5, "mix_fused: {max}");
+    }
+
+    #[test]
+    fn opencl_mix_norm_fused_matches_reference() {
+        let o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (ns, t, e, nq) = (4usize, 2usize, 40usize, 3usize);
+        let states = lcg(ns * t * e, 0x55AA);
+        let query = lcg(nq * e, 0x66BB);
+        let norm = lcg(e, 0x77CC);
+        let want_all = mix(&o, &states, &query, ns, t, e, nq).expect("mix_dev");
+        let picked = &want_all[2 * t * e..3 * t * e];
+        let eps = 1e-5f32;
+        let mut want = vec![0f32; t * e];
+        for j in 0..t {
+            let row = &picked[j * e..(j + 1) * e];
+            let ss: f32 = row.iter().map(|v| v * v).sum();
+            let inv = 1.0 / (ss / e as f32 + eps).sqrt();
+            for i in 0..e {
+                want[j * e + i] = row[i] * inv * norm[i];
+            }
+        }
+        let bufs: Vec<_> = (0..ns)
+            .map(|si| {
+                o.upload_f32(&states[si * t * e..(si + 1) * t * e])
+                    .expect("state")
+            })
+            .collect();
+        let refs: Vec<&crate::opencl::tensor::OclTensor> = bufs.iter().collect();
+        let qb = o.upload_f32(&query).expect("q");
+        let nb = o.upload_f32(&norm).expect("norm");
+        let yb = o.alloc(t * e, 4).expect("y");
+        mix_norm_fused_dev(&o, &refs, &qb, &nb, &yb, 2, 1, t, e, eps)
+            .expect("mix_norm_fused");
+        let got = o.download_f32(&yb).expect("read y");
+        let max = max_abs(&got, &want);
+        eprintln!("mix_norm_fused: max|Δ|={max:.3e}");
+        assert!(max < 1e-5, "mix_norm_fused: {max}");
     }
 
     #[test]

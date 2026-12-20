@@ -2051,6 +2051,33 @@ pub trait Backend: Send + Sync {
         self.inkling_mix(&states, query, pick)
     }
 
+    /// Depth-mix + rmsnorm одним опом (OpenCL: `mix_norm_fused`).
+    /// Дефолт — `inkling_mix_stacked` + `rmsnorm`; нужен для этапов 1/5,
+    /// когда после mix нет control-прохода.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_mix_norm_stacked(
+        &self,
+        blocks: &[(usize, Tensor)],
+        cur: &Tensor,
+        query: &Tensor,
+        pick: usize,
+        norm: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, BackendError> {
+        let mixed = self.inkling_mix_stacked(blocks, cur, query, Some(pick))?;
+        let t = mixed.shape()[0];
+        let e = mixed.shape()[1];
+        if norm.numel() != e {
+            return Err(BackendError::Shape(format!(
+                "inkling_mix_norm_stacked: norm {} != e={e}",
+                norm.numel()
+            )));
+        }
+        let y = self.zeros(vec![t, e])?;
+        self.rmsnorm(&mixed, norm, &y, eps)?;
+        Ok(y)
+    }
+
     /// Внимание Inkling: GQA + относительная таблица + SINK-логит 0 +
     /// окно (SWA-слои, в том числе НА ДЕКОДЕ — ревью О4).
     ///
@@ -4091,6 +4118,52 @@ pub trait Backend: Send + Sync {
         let v = self.zeros(vc.shape().to_vec())?;
         self.rmsnorm_head(vc, w, &v, hkv, eps)?;
         Ok((k, v))
+    }
+
+    /// `inkling_post_kv` + запись сразу в KV-кэш `[1, cap, hkv*d]` в позиции
+    /// `pos .. pos+t-1`. Дефолт — post_kv + `kv_update2`; OpenCL пишет сразу
+    /// в кэш одним ядром (`post_kv_cache`), без промежуточных K/V.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_post_kv_cache(
+        &self,
+        kc: &Tensor,
+        vc: &Tensor,
+        w: &Tensor,
+        kck: &Tensor,
+        vck: &Tensor,
+        hkv: usize,
+        d: usize,
+        clip_t: f32,
+        eps: f32,
+        pos: usize,
+    ) -> Result<(), BackendError> {
+        let (rows, c) = (kc.shape()[0], kc.shape()[1]);
+        let g = hkv * d;
+        if vc.shape() != kc.shape()
+            || c != g
+            || kck.shape().len() != 3
+            || kck.shape()[0] != 1
+            || kck.shape()[2] != g
+            || vck.shape() != kck.shape()
+        {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv_cache: kc{:?} vc{:?} kck{:?} vck{:?} при hkv={hkv} d={d}",
+                kc.shape(),
+                vc.shape(),
+                kck.shape(),
+                vck.shape()
+            )));
+        }
+        if pos + rows > kck.shape()[1] {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv_cache: pos={pos}+rows={rows} > cap={}",
+                kck.shape()[1]
+            )));
+        }
+        let (k, v) = self.inkling_post_kv(kc, vc, w, hkv, d, clip_t, eps)?;
+        let ksrc = k.view(vec![1, rows, g]);
+        let vsrc = v.view(vec![1, rows, g]);
+        self.kv_update2(kck, vck, &ksrc, &vsrc, pos)
     }
 
     fn inkling_clip_heads_off(

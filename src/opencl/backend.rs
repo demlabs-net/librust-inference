@@ -1166,6 +1166,61 @@ impl Backend for OclBackend {
         }
     }
 
+    /// Depth-mix + rmsnorm одним ядром `mix_norm_fused` (этапы 1/5 без
+    /// control). Fallback на два опа, если стек > 5 или e > 2304.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_mix_norm_stacked(
+        &self,
+        blocks: &[(usize, Tensor)],
+        cur: &Tensor,
+        query: &Tensor,
+        pick: usize,
+        norm: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, BackendError> {
+        let t = cur.shape()[0];
+        let e = *cur.shape().last().unwrap_or(&0);
+        let nq = query.shape()[0];
+        if pick >= nq {
+            return Err(BackendError::Shape(format!(
+                "inkling_mix_norm_stacked: pick={pick} при nq={nq}"
+            )));
+        }
+        if norm.numel() != e {
+            return Err(BackendError::Shape(format!(
+                "inkling_mix_norm_stacked: norm {} != e={e}",
+                norm.numel()
+            )));
+        }
+        let nsrc = blocks.len() + 1;
+        if nsrc > 5 || e > 2304 {
+            let mixed = self.inkling_mix_stacked(blocks, cur, query, Some(pick))?;
+            let y = self.zeros(vec![t, e])?;
+            self.rmsnorm(&mixed, norm, &y, eps)?;
+            return Ok(y);
+        }
+        let y = self.zeros(vec![t, e])?;
+        let mut srcs: Vec<&super::tensor::OclTensor> = Vec::with_capacity(nsrc);
+        for (_, m) in blocks.iter().rev() {
+            srcs.push(m.as_ocl());
+        }
+        srcs.push(cur.as_ocl());
+        super::inkling_ops::mix_norm_fused_dev(
+            &self.ocl,
+            &srcs,
+            query.as_ocl(),
+            norm.as_ocl(),
+            y.as_ocl(),
+            pick,
+            1,
+            t,
+            e,
+            eps,
+        )
+        .map_err(Self::kerr)?;
+        Ok(y)
+    }
+
     fn inkling_situ(
         &self,
         gu: &Tensor,
@@ -1243,6 +1298,67 @@ impl Backend for OclBackend {
         )
         .map_err(Self::kerr)?;
         Ok((k, v))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_post_kv_cache(
+        &self,
+        kc: &Tensor,
+        vc: &Tensor,
+        w: &Tensor,
+        kck: &Tensor,
+        vck: &Tensor,
+        hkv: usize,
+        d: usize,
+        clip_t: f32,
+        eps: f32,
+        pos: usize,
+    ) -> Result<(), BackendError> {
+        let (rows, c) = (kc.shape()[0], kc.shape()[1]);
+        let g = hkv * d;
+        if vc.shape() != kc.shape()
+            || c != g
+            || kck.shape().len() != 3
+            || kck.shape()[0] != 1
+            || kck.shape()[2] != g
+            || vck.shape() != kck.shape()
+        {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv_cache: kc{:?} vc{:?} kck{:?} vck{:?} при hkv={hkv} d={d}",
+                kc.shape(),
+                vc.shape(),
+                kck.shape(),
+                vck.shape()
+            )));
+        }
+        let cap = kck.shape()[1];
+        if w.numel() != d {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv_cache: вес {} != d={d}",
+                w.numel()
+            )));
+        }
+        if pos + rows > cap {
+            return Err(BackendError::Shape(format!(
+                "inkling_post_kv_cache: pos={pos}+rows={rows} > cap={cap}"
+            )));
+        }
+        super::ops::post_kv_cache_dev(
+            &self.ocl,
+            kc.as_ocl(),
+            vc.as_ocl(),
+            w.as_ocl(),
+            kck.as_ocl(),
+            vck.as_ocl(),
+            rows,
+            hkv,
+            d,
+            cap,
+            pos,
+            clip_t,
+            eps,
+        )
+        .map_err(Self::kerr)
     }
 
     fn inkling_clip_heads_off(

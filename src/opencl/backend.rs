@@ -488,6 +488,46 @@ impl Backend for OclBackend {
         super::gemm_dev::f32_gemm_nt(&self.ocl, b.as_ocl(), a.as_ocl(), c.as_ocl(), n_rows, k, t)
             .map_err(Self::kerr)
     }
+    fn gemm_nt_sigmul(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        sig: &Tensor,
+        y: &Tensor,
+    ) -> Result<(), BackendError> {
+        let (t, k) = (a.shape()[0], a.shape()[1]);
+        let (n_rows, kb) = (b.shape()[0], b.shape()[1]);
+        if kb != k || y.shape() != [t, n_rows] || sig.shape() != [t, n_rows] {
+            return Err(BackendError::Shape(format!(
+                "gemm_nt_sigmul: a{:?} b{:?} sig{:?} y{:?} (k={k})",
+                a.shape(),
+                b.shape(),
+                sig.shape(),
+                y.shape()
+            )));
+        }
+        let row_mode = std::env::var("INKLING_GEMM_ROW")
+            .map(|v| v != "0")
+            .unwrap_or(false);
+        if row_mode && t == 1 && b.is_ocl_packed() {
+            let p = b.as_ocl_packed();
+            if p.fmt == 1 {
+                return crate::opencl::gemm_dev::q8_0_gemm_nt_sigmul(
+                    &self.ocl,
+                    &p.data,
+                    a.as_ocl(),
+                    sig.as_ocl(),
+                    y.as_ocl(),
+                    n_rows,
+                    k,
+                )
+                .map_err(Self::kerr);
+            }
+        }
+        let gate = self.zeros(vec![t, n_rows])?;
+        self.gemm_nt(a, b, &gate)?;
+        self.sigmoid_mul(sig, &gate, y)
+    }
     fn from_quantized(
         &self,
         data: &[u8],
@@ -1736,5 +1776,64 @@ mod tests {
         };
         eprintln!("стор: попаданий {hits}, промахов {misses} (ожидаем 5 разных → 5)");
         assert_eq!(misses, 5);
+    }
+
+    #[test]
+    fn opencl_gemm_nt_sigmul_matches_reference() {
+        let b = match OclBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (n_rows, k) = (16usize, 64usize);
+        let (nb, rb) = (k / 32, (k / 32) * 34);
+        let mut raw = vec![0u8; n_rows * rb];
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for row in 0..n_rows {
+            for blk in 0..nb {
+                let o = (row * nb + blk) * 34;
+                raw[o] = 0x00;
+                raw[o + 1] = 0x3c; // f16 d = 1.0
+                for j in 0..32 {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    raw[o + 2 + j] = (seed >> 33) as u8;
+                }
+            }
+        }
+        let x = lcg(k, 0xA1);
+        let sig = lcg(n_rows, 0xB2);
+        let a = b.from_cpu_f32(&x, vec![1, k]).unwrap();
+        let sig_t = b.from_cpu_f32(&sig, vec![1, n_rows]).unwrap();
+        let y = b.zeros(vec![1, n_rows]).unwrap();
+        let w = b.from_cpu_packed(&raw, 1, rb, vec![n_rows, k]).unwrap();
+        crate::opencl::gemm_dev::q8_0_gemm_nt_sigmul(
+            &b.ocl,
+            w.as_ocl_packed().data.as_ref(),
+            a.as_ocl(),
+            sig_t.as_ocl(),
+            y.as_ocl(),
+            n_rows,
+            k,
+        )
+        .expect("q8_0_gemm_nt_sigmul");
+        let got = b.to_cpu_f32(&y).unwrap();
+        let mut maxd = 0f32;
+        for row in 0..n_rows {
+            let mut acc = 0f32;
+            for blk in 0..nb {
+                let o = (row * nb + blk) * 34;
+                for j in 0..32 {
+                    acc += (raw[o + 2 + j] as i8) as f32 * x[blk * 32 + j];
+                }
+            }
+            let want = sig[row] / (1.0 + (-acc).exp());
+            maxd = maxd.max((got[row] - want).abs());
+        }
+        eprintln!("gemm_nt_sigmul: max|Δ|={maxd:.3e}");
+        assert!(maxd < 1e-4, "gemm_nt_sigmul: {maxd}");
     }
 }

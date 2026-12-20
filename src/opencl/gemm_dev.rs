@@ -45,7 +45,9 @@ fn prog(o: &Ocl) -> Result<super::ClProgram, String> {
     let fast = u8::from(o.device_name.contains("Adreno"));
     let mut ov = super::opts_override()
         .split_whitespace()
-        .filter(|t| !t.starts_with("-DNT=") && !t.starts_with("-DGROWS=") && !t.starts_with("-DH2F_FAST="))
+        .filter(|t| {
+            !t.starts_with("-DNT=") && !t.starts_with("-DGROWS=") && !t.starts_with("-DH2F_FAST=")
+        })
         .collect::<Vec<_>>()
         .join(" ");
     if !ov.is_empty() {
@@ -204,6 +206,37 @@ __kernel void q8_0_gemm_nt_row(__global const uchar* B, __global const float* X,
     Y[m] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
 }
 
+
+// Q8_0 gemv (t=1, item на строку) с fused-эпилогом внимания: y[m] = sig[m] * sigmoid(gemm[m]).
+// Убирает промежуточный буфер gate и отдельный запуск sigmoid_mul (4_attn_out).
+__kernel void q8_0_gemm_nt_row_sigmul(__global const uchar* B, __global const float* X,
+                                      __global const float* SIG, __global float* Y,
+                                      const int n_rows, const int k)
+{
+    const int m = (int)get_global_id(0);
+    if (m >= n_rows) return;
+    const int nb = k >> 5;
+    const __global uchar* rp = B + (size_t)m * (size_t)nb * 34u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const __global uchar* blk = rp + b * 34;
+        const float d = q8_h2f((ushort)(blk[0] | (blk[1] << 8)));
+        const __global char* q = (const __global char*)(blk + 2);
+        const __global float* xb = X + (b << 5);
+        a0 += d * dot(convert_float4(vload4(0, q)),      vload4(0, xb));
+        a1 += d * dot(convert_float4(vload4(0, q + 4)),  vload4(0, xb + 4));
+        a2 += d * dot(convert_float4(vload4(0, q + 8)),  vload4(0, xb + 8));
+        a3 += d * dot(convert_float4(vload4(0, q + 12)), vload4(0, xb + 12));
+        a4 += d * dot(convert_float4(vload4(0, q + 16)), vload4(0, xb + 16));
+        a5 += d * dot(convert_float4(vload4(0, q + 20)), vload4(0, xb + 20));
+        a6 += d * dot(convert_float4(vload4(0, q + 24)), vload4(0, xb + 24));
+        a7 += d * dot(convert_float4(vload4(0, q + 28)), vload4(0, xb + 28));
+    }
+    const float g = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    Y[m] = SIG[m] / (1.0f + exp(-g));
+}
+
 // то же по f32-весам (отладочные и «не-квантованные» тензоры)
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
 void f32_gemm_nt(__global const float* B, __global const float* X, __global float* Y,
@@ -284,6 +317,42 @@ pub fn q8_0_gemm_nt(
     let nt = nt();
     let g = grows();
     o.run(kern, n_rows.div_ceil(g) * nt, nt)
+}
+
+/// Q8_0 gemv (t=1, row-ядро) с fused-эпилогом `y = sig * sigmoid(gemm)`
+/// (гейт внимания без буфера gate и без отдельного запуска sigmoid_mul).
+pub fn q8_0_gemm_nt_sigmul(
+    o: &Ocl,
+    w: &OclTensor,
+    x: &OclTensor,
+    sig: &OclTensor,
+    y: &OclTensor,
+    n_rows: usize,
+    k: usize,
+) -> Result<(), String> {
+    if w.len != n_rows * (k / 32) * 34 {
+        return Err(format!(
+            "q8_0_gemm_nt_sigmul: веса {} Б, ожидалось {}",
+            w.len,
+            n_rows * (k / 32) * 34
+        ));
+    }
+    let prog = prog(o)?;
+    let kern = o.kernel(prog, "q8_0_gemm_nt_row_sigmul")?;
+    let (nr, kk) = (n_rows as i32, k as i32);
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 6] = [
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &x.buf as *const _ as *const _),
+        (sz, &sig.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &nr as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    let local = 64usize;
+    let global = n_rows.div_ceil(local) * local;
+    o.run(kern, global, local)
 }
 
 /// f32-проекция device→device.

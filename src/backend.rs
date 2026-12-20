@@ -2310,6 +2310,21 @@ pub trait Backend: Send + Sync {
         self.from_cpu_f32(&f, shape)
     }
 
+    /// `y = sig ⊙ sigmoid(gemm_nt(a, b))` — гейт внимания Inkling: та же
+    /// семантика, что `gemm_nt(a,b,gate)` + `sigmoid_mul(sig,&gate,y)`, но без
+    /// промежуточного буфера gate на бэкендах с fused-эпилогом (OpenCL row-ядро).
+    fn gemm_nt_sigmul(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        sig: &Tensor,
+        y: &Tensor,
+    ) -> Result<(), BackendError> {
+        let gate = self.zeros(y.shape().to_vec())?;
+        self.gemm_nt(a, b, &gate)?;
+        self.sigmoid_mul(sig, &gate, y)
+    }
+
     /// Загрузить квантованный тензор СЫРЫМИ байтами в РОДНОМ row-major
     /// порядке — для операций, читающих строки по одной (gather эмбеддингов,
     /// `embedding_quant`). Отличие от [`Self::from_quantized`]: тот вправе

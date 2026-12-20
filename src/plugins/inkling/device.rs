@@ -859,10 +859,9 @@ impl<'a> InklingDevice<'a> {
         }
         stage!(b, stage_t, "3_attn");
         // ── выходной гейт + post-conv ──
-        let gate = b.zeros(vec![t, h * d])?;
-        b.gemm_nt(&iq, &lw.attn_gate, &gate)?;
+        // 17.12: гейт внимания одним ядром (gemm + sigmoid-эпилог, без gate-буфера)
         let og = b.zeros(vec![t, h * d])?;
-        b.sigmoid_mul(&o, &gate, &og)?;
+        b.gemm_nt_sigmul(&iq, &lw.attn_gate, &o, &og)?;
         let wo = b.zeros(vec![t, e])?;
         b.gemm_nt(&og, &lw.attn_output, &wo)?;
         // ── блок: первый слой блока не прибавляет остаток ──

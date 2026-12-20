@@ -28,6 +28,281 @@ impl OclBackend {
         self.ocl.device_info(0x102B)
     }
 
+    /// Ядро экспертного gemv: план строится из готовых `idv` (числа id в f32),
+    /// без чтения ids с устройства. `rb_ms` — учтённое время readback (0 для
+    /// host-варианта), только для под-таймеров INKLING_MOE_T.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_mv_q_core(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        idv: Vec<f32>,
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        per_slot: bool,
+        fmt: u32,
+        row_bytes: usize,
+        rb_ms: f64,
+    ) -> Result<Tensor, BackendError> {
+        let packed = if fmt == 0 {
+            None
+        } else {
+            let p = experts.as_ocl_packed();
+            if p.fmt != fmt {
+                return Err(BackendError::Shape(format!(
+                    "inkling_experts_mv_q: тензор в формате {}, а запрошен {fmt}",
+                    p.fmt
+                )));
+            }
+            if fmt != 3 && fmt != 2 {
+                return Err(BackendError::UnsupportedFormat(format!(
+                    "inkling_experts_mv_q: формат {fmt} на OpenCL не поддержан (f32=0, IQ3_S=3, IQ4_NL=2)"
+                )));
+            }
+            Some(p)
+        };
+        let rb = match &packed {
+            Some(p) => {
+                if row_bytes != 0 {
+                    row_bytes
+                } else {
+                    p.row_bytes
+                }
+            }
+            None => {
+                if experts.is_ocl_packed() {
+                    // f32-эксперты, загруженные через from_cpu_packed (так их
+                    // грузит load_device): байты в VRAM, шаг строки — 4·K.
+                    let p = experts.as_ocl_packed();
+                    if row_bytes != 0 {
+                        row_bytes
+                    } else if p.row_bytes != 0 {
+                        p.row_bytes
+                    } else {
+                        4 * *experts.shape().last().unwrap_or(&0)
+                    }
+                } else {
+                    4 * experts.shape()[1]
+                }
+            }
+        };
+        let k = a.shape()[1];
+        // План групп («эксперт → строки») строится на хосте из ОДНОГО маленького
+        // чтения ids (T·k чисел): сами ids живут на устройстве. Построение плана
+        // в ядре — следующий шаг, тогда уйдёт и это чтение.
+        let tdbg = std::env::var("INKLING_MOE_T").is_ok();
+        let t_rb = std::time::Duration::from_secs_f64(rb_ms / 1e3);
+        let t1 = std::time::Instant::now();
+        if idv.len() < n_pairs {
+            return Err(BackendError::Shape(format!(
+                "inkling_experts_mv_q: ids {} < пар {n_pairs}",
+                idv.len()
+            )));
+        }
+        let idv: Vec<i32> = idv[..n_pairs].iter().map(|&v| v as i32).collect();
+        if per_slot {
+            if a.shape()[0] < n_pairs {
+                return Err(BackendError::Shape(format!(
+                    "inkling_experts_mv_q: per_slot, строк a {} < пар {n_pairs}",
+                    a.shape()[0]
+                )));
+            }
+        } else if k_used == 0 || !n_pairs.is_multiple_of(k_used) {
+            return Err(BackendError::Shape(format!(
+                "inkling_experts_mv_q: n_pairs={n_pairs} не делится на k_used={k_used}"
+            )));
+        }
+        let n_tok = if per_slot { n_pairs } else { n_pairs / k_used };
+        // MAXTOK ядра — не меньше самой большой группы «эксперт → строки»
+        let mut counts: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+        for &e in &idv {
+            *counts.entry(e).or_insert(0) += 1;
+        }
+        let need = counts.values().copied().max().unwrap_or(1);
+        let mt = need.max(8);
+        let plan = if per_slot {
+            super::iq3s::ExpertsPlan::from_ids(&idv, n_pairs, 1, mt)
+        } else {
+            super::iq3s::ExpertsPlan::from_ids(&idv, n_tok, k_used, mt)
+        };
+        let t_plan = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        let out = self.zeros(vec![n_pairs, out_rows])?;
+        // Дисковый тир: если к тензору прикреплён ExpertStore, веса слоя в VRAM
+        // не лежат — поднимаем только выбранных экспертов в LRU-слоты и отдаём
+        // ядру карту «эксперт → слот».
+        let store = packed.as_ref().and_then(|p| p.store.clone());
+        let mut slots_buf: Option<std::sync::Arc<super::tensor::OclTensor>> = None;
+        let mut e2s_buf = None;
+        if let Some(arc) = store {
+            let mut st = arc
+                .lock()
+                .map_err(|_| BackendError::Shape("ExpertStore: отравленный мьютекс".into()))?;
+            let blob = st.blob_bytes();
+            if blob != out_rows * rb {
+                return Err(BackendError::Shape(format!(
+                    "ExpertStore: блоб {blob} против out_rows·row_bytes = {}",
+                    out_rows * rb
+                )));
+            }
+            let cap = st.cap().0;
+            let slot_sz = out_rows * rb;
+            let stats = std::env::var("INKLING_EXPERT_STATS").is_ok();
+            // Кэш слот-буфера в OclPacked.slots: полный upload один раз,
+            // дальше — догрузка ТОЛЬКО промахов (write_at по смещению слота).
+            // Полный залив слотов на каждом визите = 73 МБ (gate_up, 32×2.28)
+            // + 36 МБ (down, 32×1.14) UMA-копий — это и съедало большую часть
+            // «медленного» MoE (TPS-профиль 02.12: gate_up 0,6 ГБ/с).
+            let cell = packed.as_ref().and_then(|p| p.slots.clone());
+            let cached = cell
+                .as_ref()
+                .and_then(|c| c.lock().map(|g| g.clone()).ok())
+                .flatten();
+            let need_full = cached
+                .as_ref()
+                .map(|t| t.len * t.elem_bytes != slot_sz * cap)
+                .unwrap_or(true);
+            // 10.12: зеркала слотов на хосте больше нет — оно удваивало память
+            // тира (48 слотов × 10 слоёв = 1,6 ГБ на S21). Буферы живут один
+            // вызов, поэтому буфер слотов в VRAM обязан быть непрерывным
+            // владельцем резидентов: нет буфера (или не того размера) —
+            // резидентов стора в нём нет, и стор сбрасывается до plan().
+            if need_full {
+                st.invalidate();
+            }
+            let sp = st.plan(&idv).map_err(Self::kerr)?;
+            // Промахи и полный снимок собираем под мьютексом (plan() уже
+            // прочитал блобы pread'ом), GPU-вызовы — после drop. Буфер промаха
+            // переезжает в pending_uploads движением, без копии.
+            let uploads: Vec<(usize, Vec<u8>)> = if need_full {
+                Vec::new()
+            } else {
+                sp.loads
+                    .iter()
+                    .filter_map(|(slot, _)| st.take_bytes(*slot).map(|b| (*slot, b)))
+                    .collect()
+            };
+            let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
+            for v in &sp.e2s {
+                e2s.extend_from_slice(&v.to_le_bytes());
+            }
+            let full: Option<Vec<u8>> = if need_full {
+                Some(st.slots_bytes())
+            } else {
+                None
+            };
+            let npin = st.pinned().len();
+            let repins = st.repins;
+            drop(st);
+            if stats {
+                eprintln!(
+                    "тир: пар {} слоты {} догрузок {} полный={} закреплено {} смен {}",
+                    n_pairs,
+                    cap,
+                    sp.loads.len(),
+                    need_full,
+                    npin,
+                    repins
+                );
+            }
+            e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
+            if let Some(bytes) = full {
+                let t = std::sync::Arc::new(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
+                if let Some(c) = &cell {
+                    *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
+                }
+                slots_buf = Some(t);
+            } else {
+                let t = cached.expect("need_full=false, а кэша нет");
+                // 08.12: неблокирующие записи. До 16 записей по 2,28 МБ на
+                // визит блокировали хост (десятки мс простоя у Adreno).
+                // Очередь in-order: ядро gemv стартует строго после записей,
+                // а хостовые буферы держим в `pending_uploads` до следующего
+                // finish(). Прежние — снимаем безопасно: finish() завершает
+                // и их команды, ведь они были в той же очереди раньше.
+                {
+                    let mut pend = self
+                        .ocl
+                        .pending_uploads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !pend.is_empty() {
+                        drop(pend);
+                        self.ocl.finish().map_err(Self::kerr)?;
+                        pend = self
+                            .ocl
+                            .pending_uploads
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        pend.clear();
+                    }
+                }
+                for (slot, bytes) in uploads {
+                    self.ocl
+                        .write_at_nb(&t, slot * slot_sz, &bytes)
+                        .map_err(|e| {
+                            BackendError::Shape(format!(
+                                "ExpertStore: write_at_nb слота {slot}: {e}"
+                            ))
+                        })?;
+                    self.ocl
+                        .pending_uploads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(bytes);
+                }
+                slots_buf = Some(t);
+            }
+        }
+        let t_store = t2.elapsed();
+        let t3 = std::time::Instant::now();
+        let wdev: &super::tensor::OclTensor = match (&slots_buf, &packed) {
+            (Some(b), _) => b,
+            (None, Some(p)) => p.data.as_ref(),
+            (None, None) => {
+                if experts.is_ocl_packed() {
+                    experts.as_ocl_packed().data.as_ref()
+                } else {
+                    experts.as_ocl()
+                }
+            }
+        };
+        let res = super::moe_dev::experts_gemm_dev(
+            &self.ocl,
+            wdev,
+            e2s_buf.as_ref(),
+            a.as_ocl(),
+            out.as_ocl(),
+            &plan,
+            out_rows,
+            k,
+            fmt,
+            rb,
+            0,
+            out_rows,
+            "",
+        )
+        .map_err(Self::kerr);
+        if tdbg {
+            let t_enq = t3.elapsed();
+            let tf = std::time::Instant::now();
+            res?;
+            self.ocl.finish().map_err(Self::kerr)?;
+            eprintln!(
+                "MOE_T fmt={fmt} per_slot={per_slot} n_pairs={n_pairs} readback={:.2} plan={:.2} store={:.2} enq={:.2} gpu={:.2} мс",
+                t_rb.as_secs_f64() * 1e3,
+                t_plan.as_secs_f64() * 1e3,
+                t_store.as_secs_f64() * 1e3,
+                t_enq.as_secs_f64() * 1e3,
+                tf.elapsed().as_secs_f64() * 1e3,
+            );
+        } else {
+            res?;
+        }
+        Ok(out)
+    }
+
     fn kerr(e: String) -> BackendError {
         BackendError::DeviceInit(e)
     }
@@ -1272,264 +1547,30 @@ impl Backend for OclBackend {
         fmt: u32,
         row_bytes: usize,
     ) -> Result<Tensor, BackendError> {
-        let packed = if fmt == 0 {
-            None
-        } else {
-            let p = experts.as_ocl_packed();
-            if p.fmt != fmt {
-                return Err(BackendError::Shape(format!(
-                    "inkling_experts_mv_q: тензор в формате {}, а запрошен {fmt}",
-                    p.fmt
-                )));
-            }
-            if fmt != 3 && fmt != 2 {
-                return Err(BackendError::UnsupportedFormat(format!(
-                    "inkling_experts_mv_q: формат {fmt} на OpenCL не поддержан (f32=0, IQ3_S=3, IQ4_NL=2)"
-                )));
-            }
-            Some(p)
-        };
-        let rb = match &packed {
-            Some(p) => {
-                if row_bytes != 0 {
-                    row_bytes
-                } else {
-                    p.row_bytes
-                }
-            }
-            None => {
-                if experts.is_ocl_packed() {
-                    // f32-эксперты, загруженные через from_cpu_packed (так их
-                    // грузит load_device): байты в VRAM, шаг строки — 4·K.
-                    let p = experts.as_ocl_packed();
-                    if row_bytes != 0 {
-                        row_bytes
-                    } else if p.row_bytes != 0 {
-                        p.row_bytes
-                    } else {
-                        4 * *experts.shape().last().unwrap_or(&0)
-                    }
-                } else {
-                    4 * experts.shape()[1]
-                }
-            }
-        };
-        let k = a.shape()[1];
-        // План групп («эксперт → строки») строится на хосте из ОДНОГО маленького
-        // чтения ids (T·k чисел): сами ids живут на устройстве. Построение плана
-        // в ядре — следующий шаг, тогда уйдёт и это чтение.
-        let tdbg = std::env::var("INKLING_MOE_T").is_ok();
         let t0 = std::time::Instant::now();
         let idv = self.to_cpu_f32(ids)?;
-        let t_rb = t0.elapsed();
-        let t1 = std::time::Instant::now();
-        if idv.len() < n_pairs {
-            return Err(BackendError::Shape(format!(
-                "inkling_experts_mv_q: ids {} < пар {n_pairs}",
-                idv.len()
-            )));
-        }
-        let idv: Vec<i32> = idv[..n_pairs].iter().map(|&v| v as i32).collect();
-        if per_slot {
-            if a.shape()[0] < n_pairs {
-                return Err(BackendError::Shape(format!(
-                    "inkling_experts_mv_q: per_slot, строк a {} < пар {n_pairs}",
-                    a.shape()[0]
-                )));
-            }
-        } else if k_used == 0 || !n_pairs.is_multiple_of(k_used) {
-            return Err(BackendError::Shape(format!(
-                "inkling_experts_mv_q: n_pairs={n_pairs} не делится на k_used={k_used}"
-            )));
-        }
-        let n_tok = if per_slot { n_pairs } else { n_pairs / k_used };
-        // MAXTOK ядра — не меньше самой большой группы «эксперт → строки»
-        let mut counts: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
-        for &e in &idv {
-            *counts.entry(e).or_insert(0) += 1;
-        }
-        let need = counts.values().copied().max().unwrap_or(1);
-        let mt = need.max(8);
-        let plan = if per_slot {
-            super::iq3s::ExpertsPlan::from_ids(&idv, n_pairs, 1, mt)
-        } else {
-            super::iq3s::ExpertsPlan::from_ids(&idv, n_tok, k_used, mt)
-        };
-        let t_plan = t1.elapsed();
-        let t2 = std::time::Instant::now();
-        let out = self.zeros(vec![n_pairs, out_rows])?;
-        // Дисковый тир: если к тензору прикреплён ExpertStore, веса слоя в VRAM
-        // не лежат — поднимаем только выбранных экспертов в LRU-слоты и отдаём
-        // ядру карту «эксперт → слот».
-        let store = packed.as_ref().and_then(|p| p.store.clone());
-        let mut slots_buf: Option<std::sync::Arc<super::tensor::OclTensor>> = None;
-        let mut e2s_buf = None;
-        if let Some(arc) = store {
-            let mut st = arc
-                .lock()
-                .map_err(|_| BackendError::Shape("ExpertStore: отравленный мьютекс".into()))?;
-            let blob = st.blob_bytes();
-            if blob != out_rows * rb {
-                return Err(BackendError::Shape(format!(
-                    "ExpertStore: блоб {blob} против out_rows·row_bytes = {}",
-                    out_rows * rb
-                )));
-            }
-            let cap = st.cap().0;
-            let slot_sz = out_rows * rb;
-            let stats = std::env::var("INKLING_EXPERT_STATS").is_ok();
-            // Кэш слот-буфера в OclPacked.slots: полный upload один раз,
-            // дальше — догрузка ТОЛЬКО промахов (write_at по смещению слота).
-            // Полный залив слотов на каждом визите = 73 МБ (gate_up, 32×2.28)
-            // + 36 МБ (down, 32×1.14) UMA-копий — это и съедало большую часть
-            // «медленного» MoE (TPS-профиль 02.12: gate_up 0,6 ГБ/с).
-            let cell = packed.as_ref().and_then(|p| p.slots.clone());
-            let cached = cell
-                .as_ref()
-                .and_then(|c| c.lock().map(|g| g.clone()).ok())
-                .flatten();
-            let need_full = cached
-                .as_ref()
-                .map(|t| t.len * t.elem_bytes != slot_sz * cap)
-                .unwrap_or(true);
-            // 10.12: зеркала слотов на хосте больше нет — оно удваивало память
-            // тира (48 слотов × 10 слоёв = 1,6 ГБ на S21). Буферы живут один
-            // вызов, поэтому буфер слотов в VRAM обязан быть непрерывным
-            // владельцем резидентов: нет буфера (или не того размера) —
-            // резидентов стора в нём нет, и стор сбрасывается до plan().
-            if need_full {
-                st.invalidate();
-            }
-            let sp = st.plan(&idv).map_err(Self::kerr)?;
-            // Промахи и полный снимок собираем под мьютексом (plan() уже
-            // прочитал блобы pread'ом), GPU-вызовы — после drop. Буфер промаха
-            // переезжает в pending_uploads движением, без копии.
-            let uploads: Vec<(usize, Vec<u8>)> = if need_full {
-                Vec::new()
-            } else {
-                sp.loads
-                    .iter()
-                    .filter_map(|(slot, _)| st.take_bytes(*slot).map(|b| (*slot, b)))
-                    .collect()
-            };
-            let mut e2s = Vec::with_capacity(sp.e2s.len() * 4);
-            for v in &sp.e2s {
-                e2s.extend_from_slice(&v.to_le_bytes());
-            }
-            let full: Option<Vec<u8>> = if need_full {
-                Some(st.slots_bytes())
-            } else {
-                None
-            };
-            let npin = st.pinned().len();
-            let repins = st.repins;
-            drop(st);
-            if stats {
-                eprintln!(
-                    "тир: пар {} слоты {} догрузок {} полный={} закреплено {} смен {}",
-                    n_pairs,
-                    cap,
-                    sp.loads.len(),
-                    need_full,
-                    npin,
-                    repins
-                );
-            }
-            e2s_buf = Some(self.ocl.upload_bytes(&e2s).map_err(Self::kerr)?);
-            if let Some(bytes) = full {
-                let t = std::sync::Arc::new(self.ocl.upload_bytes(&bytes).map_err(Self::kerr)?);
-                if let Some(c) = &cell {
-                    *c.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.clone());
-                }
-                slots_buf = Some(t);
-            } else {
-                let t = cached.expect("need_full=false, а кэша нет");
-                // 08.12: неблокирующие записи. До 16 записей по 2,28 МБ на
-                // визит блокировали хост (десятки мс простоя у Adreno).
-                // Очередь in-order: ядро gemv стартует строго после записей,
-                // а хостовые буферы держим в `pending_uploads` до следующего
-                // finish(). Прежние — снимаем безопасно: finish() завершает
-                // и их команды, ведь они были в той же очереди раньше.
-                {
-                    let mut pend = self
-                        .ocl
-                        .pending_uploads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if !pend.is_empty() {
-                        drop(pend);
-                        self.ocl.finish().map_err(Self::kerr)?;
-                        pend = self
-                            .ocl
-                            .pending_uploads
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        pend.clear();
-                    }
-                }
-                for (slot, bytes) in uploads {
-                    self.ocl
-                        .write_at_nb(&t, slot * slot_sz, &bytes)
-                        .map_err(|e| {
-                            BackendError::Shape(format!(
-                                "ExpertStore: write_at_nb слота {slot}: {e}"
-                            ))
-                        })?;
-                    self.ocl
-                        .pending_uploads
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(bytes);
-                }
-                slots_buf = Some(t);
-            }
-        }
-        let t_store = t2.elapsed();
-        let t3 = std::time::Instant::now();
-        let wdev: &super::tensor::OclTensor = match (&slots_buf, &packed) {
-            (Some(b), _) => b,
-            (None, Some(p)) => p.data.as_ref(),
-            (None, None) => {
-                if experts.is_ocl_packed() {
-                    experts.as_ocl_packed().data.as_ref()
-                } else {
-                    experts.as_ocl()
-                }
-            }
-        };
-        let res = super::moe_dev::experts_gemm_dev(
-            &self.ocl,
-            wdev,
-            e2s_buf.as_ref(),
-            a.as_ocl(),
-            out.as_ocl(),
-            &plan,
-            out_rows,
-            k,
-            fmt,
-            rb,
-            0,
-            out_rows,
-            "",
+        let rb_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.experts_mv_q_core(
+            a, experts, idv, n_pairs, k_used, out_rows, per_slot, fmt, row_bytes, rb_ms,
         )
-        .map_err(Self::kerr);
-        if tdbg {
-            let t_enq = t3.elapsed();
-            let tf = std::time::Instant::now();
-            res?;
-            self.ocl.finish().map_err(Self::kerr)?;
-            eprintln!(
-                "MOE_T fmt={fmt} per_slot={per_slot} n_pairs={n_pairs} readback={:.2} plan={:.2} store={:.2} enq={:.2} gpu={:.2} мс",
-                t_rb.as_secs_f64() * 1e3,
-                t_plan.as_secs_f64() * 1e3,
-                t_store.as_secs_f64() * 1e3,
-                t_enq.as_secs_f64() * 1e3,
-                tf.elapsed().as_secs_f64() * 1e3,
-            );
-        } else {
-            res?;
-        }
-        Ok(out)
+    }
+
+    fn inkling_experts_mv_q_host(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        ids_host: &[i32],
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        per_slot: bool,
+        fmt: u32,
+        row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        let idv: Vec<f32> = ids_host.iter().map(|&v| v as f32).collect();
+        self.experts_mv_q_core(
+            a, experts, idv, n_pairs, k_used, out_rows, per_slot, fmt, row_bytes, 0.0,
+        )
     }
     fn layernorm_head(
         &self,

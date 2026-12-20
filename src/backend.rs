@@ -4271,6 +4271,30 @@ pub trait Backend: Send + Sync {
         self.from_cpu_f32(&y, vec![n_pairs, n])
     }
 
+    /// То же, что [`Backend::inkling_experts_mv_q`], но ids уже на хосте:
+    /// бэкенд не делает повторное блокирующее чтение ids с устройства (OpenCL
+    /// строит план прямо из `ids_host`, без readback). Дефолт поднимает ids
+    /// в f32-тензор и зовёт `inkling_experts_mv_q`.
+    #[allow(clippy::too_many_arguments)]
+    fn inkling_experts_mv_q_host(
+        &self,
+        a: &Tensor,
+        experts: &Tensor,
+        ids_host: &[i32],
+        n_pairs: usize,
+        k_used: usize,
+        out_rows: usize,
+        per_slot: bool,
+        fmt: u32,
+        row_bytes: usize,
+    ) -> Result<Tensor, BackendError> {
+        let v: Vec<f32> = ids_host.iter().map(|&x| x as f32).collect();
+        let ids = self.from_cpu_f32(&v, vec![v.len()])?;
+        self.inkling_experts_mv_q(
+            a, experts, &ids, n_pairs, k_used, out_rows, per_slot, fmt, row_bytes,
+        )
+    }
+
     /// Взвешенная сумма слотов: acc[t, :] = Σ_s w[t·k + s] · src[t·k + s, :].
     /// Порядок сложения — слоты по возрастанию (детерминизм).
     fn inkling_moe_acc(

@@ -1117,25 +1117,30 @@ impl<'a> InklingDevice<'a> {
         // В host-фолбэке device-тензоры ids/wts не заполнены — поднимаем их
         // из посчитанных векторов (числа id < 2^24 в f32 точны).
         let n_pairs = t * k_used;
-        let (ids_dev, wts_dev) = if dev_route {
-            (ids, wts)
+        let wts_dev = if dev_route {
+            wts
         } else {
-            let iv32: Vec<f32> = ids_v.iter().map(|&i| i as f32).collect();
-            (
-                b.from_cpu_f32(&iv32, vec![t, k_used])?,
-                b.from_cpu_f32(&_wts_v, vec![t, k_used])?,
-            )
+            b.from_cpu_f32(&_wts_v, vec![t, k_used])?
         };
-        let ids_flat = ids_dev.view(vec![n_pairs]);
+        let ids_flat = ids.view(vec![n_pairs]);
         let w_flat = wts_dev.view(vec![n_pairs]);
+        // 17.12: ids читаем на хост ОДИН раз на визит — оба вызова экспертов
+        // получают готовый вектор (`inkling_experts_mv_q_host`); раньше второй
+        // blocking-readback ids в down блокировал хост до конца gate_up.
+        let ids_i32: Vec<i32> = if dev_route {
+            let v = b.to_cpu_f32(&ids_flat)?;
+            v.iter().map(|&x| x as i32).collect()
+        } else {
+            ids_v.iter().map(|&x| x as i32).collect()
+        };
         if let Some(mut f) = expert_log() {
             use std::io::Write as _;
-            let v = b.to_cpu_f32(&ids_flat)?;
             let _ = writeln!(
                 f,
                 "V {layer} {t} {k_used} {}",
-                v.iter()
-                    .map(|x| (*x as i32).to_string())
+                ids_i32
+                    .iter()
+                    .map(|x| x.to_string())
                     .collect::<Vec<_>>()
                     .join(" ")
             );
@@ -1148,10 +1153,10 @@ impl<'a> InklingDevice<'a> {
         stage!(b, moe_t, "6a_router");
         // gate/up: строка активации общая на токен (per_slot = false);
         // fmt=0 (f32) батчевое ядро тоже умеет — фолбэков нет.
-        let gu_batch = b.inkling_experts_mv_q(
+        let gu_batch = b.inkling_experts_mv_q_host(
             m_in,
             &lw.gate_up_exps,
-            &ids_flat,
+            &ids_i32,
             n_pairs,
             k_used,
             2 * f,
@@ -1163,10 +1168,10 @@ impl<'a> InklingDevice<'a> {
         let act = b.inkling_situ(&gu_batch, f, cfg.situ_beta, cfg.situ_linear_beta)?;
         stage!(b, moe_t, "6c_situ");
         // down: у каждой пары своя строка активации (per_slot = true)
-        let dn_batch = b.inkling_experts_mv_q(
+        let dn_batch = b.inkling_experts_mv_q_host(
             &act,
             &lw.down_exps,
-            &ids_flat,
+            &ids_i32,
             n_pairs,
             k_used,
             e,

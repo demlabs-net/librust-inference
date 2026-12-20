@@ -210,6 +210,7 @@ struct Fns {
         *const ClEvent,
         *mut ClEvent,
     ) -> i32,
+    clFlush: unsafe extern "C" fn(ClQueue) -> i32,
     clFinish: unsafe extern "C" fn(ClQueue) -> i32,
     clReleaseMemObject: unsafe extern "C" fn(ClMem) -> i32,
     clReleaseKernel: unsafe extern "C" fn(ClKernel) -> i32,
@@ -349,6 +350,7 @@ impl Ocl {
                 clEnqueueNDRangeKernel: hsym(hdlsym, lib, "clEnqueueNDRangeKernel")?,
                 clEnqueueReadBuffer: hsym(hdlsym, lib, "clEnqueueReadBuffer")?,
                 clEnqueueWriteBuffer: hsym(hdlsym, lib, "clEnqueueWriteBuffer")?,
+                clFlush: hsym(hdlsym, lib, "clFlush")?,
                 clFinish: hsym(hdlsym, lib, "clFinish")?,
                 clReleaseMemObject: hsym(hdlsym, lib, "clReleaseMemObject")?,
                 clReleaseKernel: hsym(hdlsym, lib, "clReleaseKernel")?,
@@ -395,6 +397,7 @@ impl Ocl {
                 clEnqueueNDRangeKernel: sym(lib, "clEnqueueNDRangeKernel")?,
                 clEnqueueReadBuffer: sym(lib, "clEnqueueReadBuffer")?,
                 clEnqueueWriteBuffer: sym(lib, "clEnqueueWriteBuffer")?,
+                clFlush: sym(lib, "clFlush")?,
                 clFinish: sym(lib, "clFinish")?,
                 clReleaseMemObject: sym(lib, "clReleaseMemObject")?,
                 clReleaseKernel: sym(lib, "clReleaseKernel")?,
@@ -761,6 +764,14 @@ impl Ocl {
     pub fn finish(&self) -> Result<(), String> {
         FINISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ck(unsafe { (self.f.clFinish)(self.queue) }, "clFinish")
+    }
+
+    /// Отправить накопленные в очереди команды на устройство, НЕ дожидаясь
+    /// их завершения (clFlush). Нужно, чтобы локальный счёт перекрывался с
+    /// сетевым обменом EP: без flush драйвер начинает ядра только на
+    /// ближайшем блокирующем вызове (clEnqueueWriteBuffer/ReadBuffer).
+    pub fn flush(&self) -> Result<(), String> {
+        ck(unsafe { (self.f.clFlush)(self.queue) }, "clFlush")
     }
 
     /// Функции освобождения ядра/программы/буфера (для владеющих ими структур).

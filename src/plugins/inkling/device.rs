@@ -33,6 +33,11 @@ pub struct DeviceWeights {
     pub layer_base: usize,
     /// Первый физический слой ядра, лежащий в этом шарде.
     pub loop_base: usize,
+    /// Распределённая голова (lm_head): срез строк `output.weight` на этом
+    /// узле и полный словарь. При `head_rows_total > out.rows()` или
+    /// `head_row_off != 0` голова собирается через EP-соседей.
+    pub head_row_off: usize,
+    pub head_rows_total: usize,
 }
 
 pub struct DeviceLayer {
@@ -283,6 +288,20 @@ pub trait EpClient: Send + Sync {
             "EpClient::partial_sum: компактный EP-обмен не поддержан".into(),
         ))
     }
+
+    /// Распределённая голова: отдать нормализованный last-row вектор [t·e]
+    /// соседям, они считают свои срезы vocab и возвращают top-k (глобальные
+    /// lexical id, сырые значения до softcap). None — соседей нет.
+    fn head_topk(
+        &self,
+        _normed_host: &[f32],
+        _t: usize,
+        _e: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>, BackendError> {
+        Err(BackendError::UnsupportedFormat(
+            "EpClient::head_topk: распределённая голова не поддержана".into(),
+        ))
+    }
 }
 
 /// Маркер стадии: при выключенном `INKLING_PROF` — один атомарный флаг.
@@ -413,6 +432,157 @@ impl<'a> InklingDevice<'a> {
             }
         }
         Ok(row)
+    }
+
+    /// Top-k по строке логитов среза: глобальные lexical id (off+i, <unpadded),
+    /// сырые значения до softcap.
+    fn topk_pairs(row: &[f32], off: usize, unpadded: usize, k: usize) -> Vec<(u32, f32)> {
+        let avail = row.len().min(unpadded.saturating_sub(off));
+        if avail == 0 || k == 0 {
+            return Vec::new();
+        }
+        let kk = k.min(avail);
+        let mut best: Vec<(u32, f32)> = Vec::with_capacity(kk);
+        for i in 0..kk {
+            best.push(((off + i) as u32, row[i]));
+        }
+        let mut min_pos = 0usize;
+        let mut min_val = best[0].1;
+        for (j, p) in best.iter().enumerate().skip(1) {
+            if p.1 < min_val {
+                min_val = p.1;
+                min_pos = j;
+            }
+        }
+        for i in kk..avail {
+            let v = row[i];
+            if v > min_val {
+                best[min_pos] = ((off + i) as u32, v);
+                min_pos = 0;
+                min_val = best[0].1;
+                for (j, p) in best.iter().enumerate().skip(1) {
+                    if p.1 < min_val {
+                        min_val = p.1;
+                        min_pos = j;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn merge_top_pairs(mut all: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.truncate(k);
+        all.sort_unstable_by_key(|p| p.0);
+        all
+    }
+
+    /// Локальный срез lm_head на узле-соседе: normed [t,e] на хосте → top-k
+    /// по своему срезу `self.w.out` (сырые значения, global lexical id).
+    pub fn head_slice_topk_host(
+        &self,
+        normed_host: &[f32],
+        t: usize,
+        e: usize,
+    ) -> Result<Vec<(u32, f32)>, BackendError> {
+        if t == 0 || e == 0 || normed_host.len() != t * e {
+            return Err(BackendError::Shape(format!(
+                "head_slice_topk_host: normed {} != t·e {}",
+                normed_host.len(),
+                t * e
+            )));
+        }
+        let b = self.b;
+        let rows = self.w.out.shape()[0];
+        let nt = b.from_cpu_f32(normed_host, vec![t, e])?;
+        let logits = b.zeros(vec![t, rows])?;
+        b.gemm_nt(&nt, &self.w.out, &logits)?;
+        let lv = b.to_cpu_f32(&logits)?;
+        if lv.len() != t * rows {
+            return Err(BackendError::Shape(format!(
+                "head_slice_topk_host: логитов {} != t·rows {}",
+                lv.len(),
+                t * rows
+            )));
+        }
+        let base = (t - 1) * rows;
+        let unpadded = (self.cfg.vocab_size_unpadded as usize).min(self.w.head_rows_total);
+        Ok(Self::topk_pairs(
+            &lv[base..base + rows],
+            self.w.head_row_off,
+            unpadded,
+            64,
+        ))
+    }
+
+    /// Голова конвейера (last shard) с распределением по EP-соседям:
+    /// локальный срез lm_head считается параллельно с соседями, на выходе
+    /// top-64 пар (lexical id в [0,unpadded), softcap-значения) + unpadded.
+    pub fn head_topk_last(
+        &self,
+        st: &DeviceState,
+        y: &Tensor,
+        t: usize,
+    ) -> Result<(Vec<(u32, f32)>, usize), BackendError> {
+        let b = self.b;
+        let e = self.cfg.embedding_length as usize;
+        let nrm = self.stack_blocks(st, y, t, e)?;
+        let q = &self.w.out_res_query;
+        let nq = q.numel() / e;
+        let mixed = self.take_mixed(&nrm, q, nq, e)?;
+        let normed = b.zeros(vec![t, e])?;
+        b.rmsnorm(&mixed, &self.w.out_norm, &normed, self.cfg.rms_eps)?;
+        let rows = self.w.out.shape()[0];
+        let unpadded = (self.cfg.vocab_size_unpadded as usize).min(self.w.head_rows_total);
+        let split = self.w.head_rows_total > rows || self.w.head_row_off != 0;
+        let mut pairs: Vec<(u32, f32)> = Vec::new();
+        if split {
+            let Some(ep) = &self.ep else {
+                return Err(BackendError::UnsupportedFormat(
+                    "head_topk_last: голова разделена, но EP-клиент не подключён".into(),
+                ));
+            };
+            let nh = b.to_cpu_f32(&normed)?;
+            let local_logits = b.zeros(vec![t, rows])?;
+            b.gemm_nt(&normed, &self.w.out, &local_logits)?;
+            b.flush()?;
+            let remote = ep.head_topk(&nh, t, e)?;
+            let Some(remote) = remote else {
+                return Err(BackendError::UnsupportedFormat(
+                    "head_topk_last: EP-соседи не вернули вклады головы".into(),
+                ));
+            };
+            let lv = b.to_cpu_f32(&local_logits)?;
+            let base = (t - 1) * rows;
+            pairs.extend(Self::topk_pairs(
+                &lv[base..base + rows],
+                self.w.head_row_off,
+                unpadded,
+                64,
+            ));
+            pairs.extend(remote);
+        } else {
+            let logits = b.zeros(vec![t, rows])?;
+            b.gemm_nt(&normed, &self.w.out, &logits)?;
+            let lv = b.to_cpu_f32(&logits)?;
+            let base = (t - 1) * rows;
+            pairs.extend(Self::topk_pairs(
+                &lv[base..base + rows],
+                self.w.head_row_off,
+                unpadded,
+                64,
+            ));
+        }
+        pairs.retain(|p| (p.0 as usize) < unpadded);
+        let mut pairs = Self::merge_top_pairs(pairs, 64);
+        let sc = self.cfg.final_logit_softcapping;
+        if sc > 0.0 {
+            for p in pairs.iter_mut() {
+                p.1 = sc * (p.1 / sc).tanh();
+            }
+        }
+        Ok((pairs, unpadded))
     }
 
     /// Считает ТОЛЬКО свои слои `[lo, hi)` конвейера: вход — скрытое состояние
@@ -2331,6 +2501,8 @@ pub fn upload_from_host(
         loops,
         layer_base: 0,
         loop_base: cfg.loop_start as usize,
+        head_row_off: 0,
+        head_rows_total: cfg.vocab_size as usize,
     })
 }
 
@@ -2893,7 +3065,45 @@ pub fn load_device_range(
     }
     let vocab = cfg.vocab_size as usize;
     let loop_base = (cfg.loop_start as usize).max(lo);
+    // Распределённая голова: INFER_HEAD_RANGE=start,end — этот узел держит
+    // срез строк output.weight [start,end) (в узлах покрывается весь словарь).
+    let head_range: Option<(usize, usize)> = match std::env::var("INFER_HEAD_RANGE") {
+        Ok(v) if !v.trim().is_empty() => {
+            let mut it = v.split(',').filter_map(|x| x.trim().parse::<usize>().ok());
+            match (it.next(), it.next()) {
+                (Some(a), Some(b)) if a < b && b <= vocab => Some((a, b)),
+                _ => {
+                    return Err(BackendError::Shape(format!(
+                        "INFER_HEAD_RANGE={v}: жду start,end в пределах [0,{vocab})"
+                    )));
+                }
+            }
+        }
+        _ => None,
+    };
+    let head_row_off = head_range.map(|(a, _)| a).unwrap_or(0);
+    let head_rows_total = vocab;
+    let q_head = |name: &str, off: usize, rows: usize, cols: usize| -> Result<Tensor, BackendError> {
+        let wt = wm
+            .get(name)
+            .ok_or_else(|| BackendError::Shape(format!("missing {name}")))?;
+        let rb = wt.format.row_bytes(cols);
+        let raw = wt.raw();
+        let s = off * rb;
+        let end = (off + rows) * rb;
+        let slice = raw.get(s..end).ok_or_else(|| {
+            BackendError::Shape(format!(
+                "{name}: срез строк [{off},{}) вне тензора ({} Б, rb={rb})",
+                off + rows,
+                raw.len()
+            ))
+        })?;
+        let t = b.from_quantized(slice, vec![rows, cols], wt.format)?;
+        drop_page_cache_range(fadvise_file.as_ref(), wt.offset, wt.raw().len());
+        Ok(t)
+    };
     // эмбеддинги нужны только первому шарду, lm_head — только последнему
+    // (или всем узлам при распределённой голове).
     let dummy =
         |rows: usize, cols: usize| -> Result<Tensor, BackendError> { b.zeros(vec![rows, cols]) };
     Ok(DeviceWeights {
@@ -2914,8 +3124,10 @@ pub fn load_device_range(
         } else {
             dummy(1, 1)?
         },
-        // lm_head — полный (padded) словарь; логиты обрезаются в forward
-        out: if has_head {
+        // lm_head — полный (padded) словарь или срез при INFER_HEAD_RANGE.
+        out: if let Some((a, b)) = head_range {
+            q_head("output.weight", a, b - a, e)?
+        } else if has_head {
             q("output.weight", vocab, e)?
         } else {
             dummy(1, e)?
@@ -2936,6 +3148,8 @@ pub fn load_device_range(
         loops,
         layer_base: lo,
         loop_base,
+        head_row_off,
+        head_rows_total,
     })
 }
 

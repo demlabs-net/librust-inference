@@ -430,6 +430,49 @@ void mix_norm_fused(__global const float* P0, __global const float* P1,
         Y[obase + (size_t)i] = tmp[i] * inv * W[i];
     }
 }
+
+// ── fused (X1+X2) → conv + остаток для EP-слияния: локальный+соседский
+// векторы MoE складываются прямо в ядре post-conv (минус запуск add и
+// промежуточный буфер f_moe). t/c/k как в conv (без dynamic-кранов).
+__kernel void conv_add2(__global const float* X1, __global const float* X2,
+                        __global const float* W, __global const float* S,
+                        __global float* Y, __global float* NS,
+                        __global const float* RES,
+                        const int t, const int c, const int k,
+                        const float inv, const int has_res)
+{
+    const int ch = (int)get_global_id(0) % c;
+    const int tt = (int)get_global_id(0) / c;
+    if (tt >= t) return;
+    const int k1 = k - 1;
+    float acc = 0.0f;
+    for (int j = 0; j < k; ++j) {
+        const int p = tt + j;
+        float a;
+        if (p < k1) a = S[ch * k1 + p];
+        else {
+            const int row = p - k1;
+            a = X1[row * c + ch] + X2[row * c + ch];
+        }
+        acc += W[ch * k + j] * a;
+    }
+    const float xsum = X1[tt * c + ch] + X2[tt * c + ch];
+    float yv = (xsum + acc) * inv;
+    if (has_res != 0) yv += RES[tt * c + ch];
+    Y[tt * c + ch] = yv;
+    if (tt == t - 1) {
+        for (int j = 0; j < k1; ++j) {
+            const int p = tt + 1 + j;
+            float v;
+            if (p < k1) v = S[ch * k1 + p];
+            else {
+                const int row = p - k1;
+                v = X1[row * c + ch] + X2[row * c + ch];
+            }
+            NS[ch * k1 + j] = v;
+        }
+    }
+}
 "#;
 
 fn ceil(a: usize, b: usize) -> usize {
@@ -490,6 +533,47 @@ pub fn conv_dev(
     o.run(kern, ceil(t * c, 256) * 256, 256)
 }
 
+
+/// Fused `(x1 + x2) → conv + остаток` (EP-слияние локального и соседского
+/// вкладов MoE): `y`/`ns` уже аллоцированы, dynamic-краны не нужны.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_add2_dev(
+    o: &Ocl,
+    x1: &super::tensor::OclTensor,
+    x2: &super::tensor::OclTensor,
+    w: &super::tensor::OclTensor,
+    s: &super::tensor::OclTensor,
+    y: &super::tensor::OclTensor,
+    ns: &super::tensor::OclTensor,
+    t: usize,
+    c: usize,
+    k: usize,
+    res: Option<&super::tensor::OclTensor>,
+) -> Result<(), String> {
+    let prog = o.program(SRC)?;
+    let kern = o.kernel(prog, "conv_add2")?;
+    let (ti, ci, ki) = (t as i32, c as i32, k as i32);
+    let has_res = i32::from(res.is_some());
+    let rb = res.unwrap_or(y);
+    let inv = 1.0 / ((k + 1) as f32).sqrt();
+    let sz = std::mem::size_of::<super::ClMem>();
+    let args: [(usize, *const c_void); 12] = [
+        (sz, &x1.buf as *const _ as *const _),
+        (sz, &x2.buf as *const _ as *const _),
+        (sz, &w.buf as *const _ as *const _),
+        (sz, &s.buf as *const _ as *const _),
+        (sz, &y.buf as *const _ as *const _),
+        (sz, &ns.buf as *const _ as *const _),
+        (sz, &rb.buf as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ci as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &ki as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &inv as *const _ as *const _),
+        (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
+    ];
+    o.set_args(kern, &args)?;
+    o.run(kern, ceil(t * c, 256) * 256, 256)
+}
 /// Гейты по буферам: `z`, `cn`, `mn` — рабочие буферы, `y` — выход.
 #[allow(clippy::too_many_arguments)]
 pub fn control_dev(

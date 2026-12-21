@@ -1218,6 +1218,49 @@ impl Backend for OclBackend {
         self.conv_core(x, 0, x.shape()[1], w, dyn_taps, state, add)
     }
 
+    fn inkling_add_conv_add(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        w: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        if a.shape() == b.shape()
+            && a.shape().len() == 2
+            && w.shape().len() == 2
+            && w.shape()[0] == a.shape()[1]
+            && w.shape()[1] >= 2
+        {
+            let (t, c) = (a.shape()[0], a.shape()[1]);
+            let k = w.shape()[1];
+            let k1 = k - 1;
+            let add_ok = add.is_none_or(|x| x.shape() == [t, c]);
+            if state.shape() == [c, k1] && add_ok {
+                let y = self.zeros(vec![t, c])?;
+                let ns = self.zeros(vec![c, k1])?;
+                super::inkling_ops::conv_add2_dev(
+                    &self.ocl,
+                    a.as_ocl(),
+                    b.as_ocl(),
+                    w.as_ocl(),
+                    state.as_ocl(),
+                    y.as_ocl(),
+                    ns.as_ocl(),
+                    t,
+                    c,
+                    k,
+                    add.map(|x| x.as_ocl()),
+                )
+                .map_err(Self::kerr)?;
+                return Ok((y, ns));
+            }
+        }
+        let y = self.zeros(a.shape().to_vec())?;
+        self.add(a, b, &y)?;
+        self.inkling_conv_add(&y, w, None, state, add)
+    }
+
     fn inkling_control(
         &self,
         cur: &Tensor,

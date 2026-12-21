@@ -1341,21 +1341,43 @@ impl<'a> InklingDevice<'a> {
             let net_ms = t_net.elapsed().as_secs_f64() * 1e3;
             match remote_res {
                 Ok(remote) => {
-                    let f_moe = match (local, remote) {
+                    let out = match (local, remote) {
                         (Some(l), Some(r)) => {
-                            let y = b.zeros(vec![t, e])?;
-                            b.add(&l, &r, &y)?;
-                            y
+                            if let Some((wc, state, add)) = post {
+                                let (y, ns) =
+                                    b.inkling_add_conv_add(&l, &r, wc, state, add)?;
+                                Ok((y, Some(ns)))
+                            } else {
+                                let y = b.zeros(vec![t, e])?;
+                                b.add(&l, &r, &y)?;
+                                Ok((y, None))
+                            }
                         }
-                        (Some(l), None) => l,
-                        (None, Some(r)) => r,
-                        (None, None) => b.zeros_clean(vec![t, e])?,
-                    };
-                    let out = if let Some((wc, state, add)) = post {
-                        let (y, ns) = b.inkling_conv_add(&f_moe, wc, None, state, add)?;
-                        Ok((y, Some(ns)))
-                    } else {
-                        Ok((f_moe, None))
+                        (Some(l), None) => {
+                            if let Some((wc, state, add)) = post {
+                                let (y, ns) = b.inkling_conv_add(&l, wc, None, state, add)?;
+                                Ok((y, Some(ns)))
+                            } else {
+                                Ok((l, None))
+                            }
+                        }
+                        (None, Some(r)) => {
+                            if let Some((wc, state, add)) = post {
+                                let (y, ns) = b.inkling_conv_add(&r, wc, None, state, add)?;
+                                Ok((y, Some(ns)))
+                            } else {
+                                Ok((r, None))
+                            }
+                        }
+                        (None, None) => {
+                            let z = b.zeros_clean(vec![t, e])?;
+                            if let Some((wc, state, add)) = post {
+                                let (y, ns) = b.inkling_conv_add(&z, wc, None, state, add)?;
+                                Ok((y, Some(ns)))
+                            } else {
+                                Ok((z, None))
+                            }
+                        }
                     };
                     if dbg {
                         eprintln!(
@@ -1656,9 +1678,25 @@ impl<'a> InklingDevice<'a> {
             let y = &mut logits[j * s_exp..(j + 1) * s_exp];
             for (r, yr) in y.iter_mut().enumerate() {
                 let w = &hw[r * e..(r + 1) * e];
-                let mut acc = 0f32;
-                for i in 0..e {
+                // 4 независимых аккумулятора: зависимая цепочка f32-сложения
+                // в скалярном цикле упиралась в латентность (~1.0–1.9 мс на
+                // слой у S21); ILP вчетверо короче.
+                let mut a0 = 0f32;
+                let mut a1 = 0f32;
+                let mut a2 = 0f32;
+                let mut a3 = 0f32;
+                let mut i = 0usize;
+                while i + 4 <= e {
+                    a0 += x[i] * w[i];
+                    a1 += x[i + 1] * w[i + 1];
+                    a2 += x[i + 2] * w[i + 2];
+                    a3 += x[i + 3] * w[i + 3];
+                    i += 4;
+                }
+                let mut acc = (a0 + a1) + (a2 + a3);
+                while i < e {
                     acc += x[i] * w[i];
+                    i += 1;
                 }
                 *yr = acc;
             }

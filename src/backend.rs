@@ -4579,6 +4579,21 @@ pub trait Backend: Send + Sync {
         self.inkling_conv_add(&acc, w_conv, None, state, add)
     }
 
+    /// Fused `(a + b) → conv_add`: сложение двух векторов MoE (локальный +
+    /// сосед) сразу внутри post-conv. Дефолт — `add` + `inkling_conv_add`.
+    fn inkling_add_conv_add(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        w: &Tensor,
+        state: &Tensor,
+        add: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let y = self.zeros(a.shape().to_vec())?;
+        self.add(a, b, &y)?;
+        self.inkling_conv_add(&y, w, None, state, add)
+    }
+
     /// Финальный fused-шаг MoE: down-проекция слотов экспертов + взвешенная
     /// сумма + post-conv (+остаток) за один проход. Дефолт — прежние шаги:
     /// `inkling_experts_mv_q_host(..., per_slot=true)` + `inkling_moe_acc_conv_add`.

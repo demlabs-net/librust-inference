@@ -373,6 +373,48 @@ impl<'a> InklingDevice<'a> {
         self.finish_logits(logits, t, vocab)
     }
 
+    /// Голова для конвейера: считает depth-mix → out_norm → lm_head и
+    /// возвращает ТОЛЬКО последнюю строку логитов (усечённую до
+    /// `vocab_size_unpadded`, с softcap), уже на хосте.
+    /// Убирает round-trip `to_cpu→softcap→from_cpu` из `finish_logits` и
+    /// повторное скачивание полного вектора в `segment_sync`.
+    pub fn head_last_row_host(
+        &self,
+        st: &DeviceState,
+        y: &Tensor,
+        t: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        let b = self.b;
+        let e = self.cfg.embedding_length as usize;
+        let nrm = self.stack_blocks(st, y, t, e)?;
+        let q = &self.w.out_res_query;
+        let nq = q.numel() / e;
+        let mixed = self.take_mixed(&nrm, q, nq, e)?;
+        let normed = b.zeros(vec![t, e])?;
+        b.rmsnorm(&mixed, &self.w.out_norm, &normed, self.cfg.rms_eps)?;
+        let vocab = self.w.out.shape()[0];
+        let logits = b.zeros(vec![t, vocab])?;
+        b.gemm_nt(&normed, &self.w.out, &logits)?;
+        let lv = b.to_cpu_f32(&logits)?;
+        if lv.len() != t * vocab {
+            return Err(BackendError::Shape(format!(
+                "head_last_row_host: логитов {} != t·vocab {}",
+                lv.len(),
+                t * vocab
+            )));
+        }
+        let unpadded = (self.cfg.vocab_size_unpadded as usize).min(vocab);
+        let base = (t - 1) * vocab;
+        let mut row = lv[base..base + unpadded].to_vec();
+        let sc = self.cfg.final_logit_softcapping;
+        if sc > 0.0 {
+            for v in row.iter_mut() {
+                *v = sc * (*v / sc).tanh();
+            }
+        }
+        Ok(row)
+    }
+
     /// Считает ТОЛЬКО свои слои `[lo, hi)` конвейера: вход — скрытое состояние
     /// от предыдущего узла (или эмбеддинги на первом), выход — состояние для
     /// следующего узла. Без lm_head (его делает последний узел через `head`).
@@ -1028,16 +1070,13 @@ impl<'a> InklingDevice<'a> {
         };
         let o = if fused_attn {
             let src = attn_src.as_ref().expect("fused_attn без attn_src");
-            let tau_t = if swa {
+            // tau full-слоёв считается прямо в ядре по формуле: раньше
+            // from_cpu_f32(tau) был blocking-write посреди слоя и сливал
+            // очередь GPU (полный drain на каждом full-слое).
+            let tau_formula = if swa {
                 None
             } else {
-                let mut tau = vec![0.0f32; t];
-                for (j, tv) in tau.iter_mut().enumerate() {
-                    *tv = 1.0
-                        + cfg.log_scale_alpha
-                            * (((pos0 + j + 1) as f32 / cfg.log_scale_floor as f32).max(1.0)).ln();
-                }
-                Some(b.from_cpu_f32(&tau, vec![t])?)
+                Some((cfg.log_scale_alpha, cfg.log_scale_floor as f32))
             };
             let req = crate::backend::InklingAttnBundle {
                 src,
@@ -1046,7 +1085,8 @@ impl<'a> InklingDevice<'a> {
                 q_clip: &lw.q_clip,
                 rel_clip: &lw.rel_clip,
                 rel_bias: &lw.attn_rel_bias,
-                tau: tau_t.as_ref(),
+                tau: None,
+                tau_formula,
                 h,
                 hkv,
                 d,

@@ -91,6 +91,7 @@ void attn_bundle(__global const float* SRC, __global const float* KC,
                  const int nr, const int s, const int x_ext, const int pos0,
                  const int window, const int srcstride, const int sink_off,
                  const float tq, const float tr, const float scale,
+                 const float tau_alpha, const float tau_floor,
                  const int has_tau)
 {
     __local float ql[AB_MAXD];
@@ -105,7 +106,13 @@ void attn_bundle(__global const float* SRC, __global const float* KC,
     const __global float* qp = SRC + base;
     const __global float* rp = SRC + base + (size_t)h * (size_t)d;
     const float sink = SRC[base + (size_t)sink_off + (size_t)hh];
-    const float tau = (has_tau != 0) ? TAU[j] : 1.0f;
+    float tau = 1.0f;
+    if (has_tau == 1) {
+        tau = TAU[j];
+    } else if (has_tau == 2) {
+        const float srel = (float)(pos0 + j + 1) / tau_floor;
+        tau = 1.0f + tau_alpha * log(fmax(srel, 1.0f));
+    }
 
     // клип q по головам (dim=d)
     float qs = 0.0f;
@@ -361,6 +368,7 @@ pub fn attn_bundle_dev(
     sr: &super::tensor::OclTensor,
     bias: &super::tensor::OclTensor,
     tau: Option<&super::tensor::OclTensor>,
+    tau_formula: Option<(f32, f32)>,
     y: &super::tensor::OclTensor,
     t: usize,
     h: usize,
@@ -386,10 +394,14 @@ pub fn attn_bundle_dev(
     let (nri, si, xe, p0) = (nr as i32, s as i32, x_ext as i32, pos0 as i32);
     let win = window.map(|w| w as i32).unwrap_or(0);
     let (sstride, soff) = (srcstride as i32, sink_off as i32);
-    let has_tau = i32::from(tau.is_some());
+    let (has_tau, tau_alpha, tau_floor) = match (tau.is_some(), tau_formula) {
+        (true, _) => (1i32, 0.0f32, 1.0f32),
+        (false, Some((a, fl))) => (2i32, a, fl),
+        (false, None) => (0i32, 0.0f32, 1.0f32),
+    };
     let tau_buf = tau.unwrap_or(src);
     let scale = 1.0f32 / (d as f32).sqrt();
-    let args: [(usize, *const c_void); 23] = [
+    let args: [(usize, *const c_void); 25] = [
         (sz, &src.buf as *const _ as *const _),
         (sz, &kc.buf as *const _ as *const _),
         (sz, &vc.buf as *const _ as *const _),
@@ -412,6 +424,8 @@ pub fn attn_bundle_dev(
         (std::mem::size_of::<f32>(), &tq as *const _ as *const _),
         (std::mem::size_of::<f32>(), &tr as *const _ as *const _),
         (std::mem::size_of::<f32>(), &scale as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &tau_alpha as *const _ as *const _),
+        (std::mem::size_of::<f32>(), &tau_floor as *const _ as *const _),
         (std::mem::size_of::<i32>(), &has_tau as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
@@ -653,6 +667,7 @@ mod tests {
                 &sr_b,
                 &bias_b,
                 tau_b.as_ref(),
+                None,
                 &y_b,
                 t,
                 h,

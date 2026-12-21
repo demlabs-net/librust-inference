@@ -629,6 +629,7 @@ impl Backend for OclBackend {
             req.rel_clip.as_ocl(),
             req.rel_bias.as_ocl(),
             req.tau.map(|x| x.as_ocl()),
+            req.tau_formula,
             y.as_ocl(),
             req.t,
             h,

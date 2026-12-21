@@ -1127,8 +1127,12 @@ pub struct InklingAttnBundle<'a> {
     pub q_clip: &'a Tensor,
     pub rel_clip: &'a Tensor,
     pub rel_bias: &'a Tensor,
-    /// Множитель tau на токен (full-слои); None — единицы.
+    /// Множитель tau на токен (full-слои); None — единицы/формула.
     pub tau: Option<&'a Tensor>,
+    /// Формула tau на токен (full-слои): `(alpha, floor)` —
+    /// `1 + alpha·ln(max(1, (pos0+j+1)/floor))`; считается в ядре, без
+    /// блокирующей заливки крошечного tau-тензора на каждый слой.
+    pub tau_formula: Option<(f32, f32)>,
     pub h: usize,
     pub hkv: usize,
     pub d: usize,

@@ -360,6 +360,12 @@ impl ExpertStore {
             ));
         }
         self.note_usage(&distinct);
+        // Сначала раздаём слоты (LRU-состояние должно меняться
+        // последовательно), затем читаем блобы. Чтения с флеша независимы —
+        // на холодном старте в одном вызове бывает 4–16 промахов, и
+        // последовательные pread'ы складываются в десятки секунд. Читаем
+        // параллельно (до 4 потоков; File::read_at потокобезопасен).
+        let mut pending: Vec<(usize, usize)> = Vec::new();
         for &id in ids {
             let e = id as usize;
             if let Some(slot) = self.slot_of(e) {
@@ -383,14 +389,47 @@ impl ExpertStore {
                     )
                 })?,
             };
-            // pread фиксированного блоба сразу в host-кэш слота
-            let n = self.blob_bytes();
+            self.slots[slot] = Some((e, self.tick));
+            pending.push((slot, e));
+            if !loads.iter().any(|&(_, x)| x == e) {
+                loads.push((slot, e));
+            }
+        }
+        let n = self.blob_bytes();
+        if pending.len() == 1 {
+            let (slot, e) = pending[0];
             let mut buf = vec![0u8; n];
             self.read_blob(e, &mut buf)?;
             self.host[slot] = Some(buf);
-            self.slots[slot] = Some((e, self.tick));
-            if !loads.iter().any(|&(_, x)| x == e) {
-                loads.push((slot, e));
+        } else if pending.len() > 1 {
+            let nthreads = pending.len().min(4);
+            let per = pending.len().div_ceil(nthreads);
+            let src = &self.src;
+            let mut results: Vec<Result<Vec<(usize, Vec<u8>)>, String>> = Vec::new();
+            std::thread::scope(|sc| {
+                let mut hs = Vec::new();
+                for chunk in pending.chunks(per) {
+                    hs.push(sc.spawn(move || -> Result<Vec<(usize, Vec<u8>)>, String> {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &(slot, e) in chunk {
+                            let mut buf = vec![0u8; n];
+                            src.read_at((e * n) as u64, &mut buf)
+                                .map_err(|e2| format!("эксперт {e}: {e2}"))?;
+                            out.push((slot, buf));
+                        }
+                        Ok(out)
+                    }));
+                }
+                for h in hs {
+                    results.push(h.join().unwrap_or_else(|_| {
+                        Err("ExpertStore: поток чтения экспертов упал".into())
+                    }));
+                }
+            });
+            for part in results {
+                for (slot, buf) in part? {
+                    self.host[slot] = Some(buf);
+                }
             }
         }
         let mut e2s = vec![-1i32; self.n_experts];

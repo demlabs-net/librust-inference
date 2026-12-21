@@ -763,7 +763,16 @@ impl Ocl {
 
     pub fn finish(&self) -> Result<(), String> {
         FINISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ck(unsafe { (self.f.clFinish)(self.queue) }, "clFinish")
+        let r = ck(unsafe { (self.f.clFinish)(self.queue) }, "clFinish");
+        if r.is_ok() {
+            // Очередь пуста — все неблокирующие записи слотов завершены,
+            // хостовые буферы из pending_uploads можно освободить.
+            self.pending_uploads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        r
     }
 
     /// Отправить накопленные в очереди команды на устройство, НЕ дожидаясь

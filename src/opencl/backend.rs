@@ -137,23 +137,10 @@ impl OclBackend {
         } else {
             cached.expect("need_full=false, а кэша нет")
         };
-        {
-            let mut pend = self
-                .ocl
-                .pending_uploads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !pend.is_empty() {
-                drop(pend);
-                self.ocl.finish().map_err(Self::kerr)?;
-                pend = self
-                    .ocl
-                    .pending_uploads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                pend.clear();
-            }
-        }
+        // Не делаем finish() перед новыми write_at_nb: он ждал бы чужие
+        // ядра (gate_up), ломая перекрытие. Буферы живут в pending_uploads
+        // до ближайшего finish() (download_f32 в начале следующего слоя /
+        // конце сегмента), после чего чистятся.
         for (slot, bytes) in uploads {
             self.ocl
                 .write_at_nb(&t, slot * slot_sz, &bytes)

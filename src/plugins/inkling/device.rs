@@ -495,10 +495,17 @@ impl<'a> InklingDevice<'a> {
         }
         let b = self.b;
         let rows = self.w.out.shape()[0];
+        let dbg = std::env::var_os("INFER_EP_DBG").is_some();
+        let t0 = std::time::Instant::now();
         let nt = b.from_cpu_f32(normed_host, vec![t, e])?;
+        let up_ms = t0.elapsed().as_secs_f64() * 1e3;
         let logits = b.zeros(vec![t, rows])?;
+        let t1 = std::time::Instant::now();
         b.gemm_nt(&nt, &self.w.out, &logits)?;
+        let enq_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let t2 = std::time::Instant::now();
         let lv = b.to_cpu_f32(&logits)?;
+        let down_ms = t2.elapsed().as_secs_f64() * 1e3;
         if lv.len() != t * rows {
             return Err(BackendError::Shape(format!(
                 "head_slice_topk_host: логитов {} != t·rows {}",
@@ -508,12 +515,22 @@ impl<'a> InklingDevice<'a> {
         }
         let base = (t - 1) * rows;
         let unpadded = (self.cfg.vocab_size_unpadded as usize).min(self.w.head_rows_total);
-        Ok(Self::topk_pairs(
+        let t3 = std::time::Instant::now();
+        let pairs = Self::topk_pairs(
             &lv[base..base + rows],
             self.w.head_row_off,
             unpadded,
             64,
-        ))
+        );
+        if dbg {
+            eprintln!(
+                "[head_slice] off={} rows={rows} up={up_ms:.2} enq={enq_ms:.2} down={down_ms:.2} topk={:.2} total={:.2}",
+                self.w.head_row_off,
+                t3.elapsed().as_secs_f64() * 1e3,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(pairs)
     }
 
     /// Голова конвейера (last shard) с распределением по EP-соседям:
@@ -534,6 +551,8 @@ impl<'a> InklingDevice<'a> {
         let normed = b.zeros(vec![t, e])?;
         b.rmsnorm(&mixed, &self.w.out_norm, &normed, self.cfg.rms_eps)?;
         let rows = self.w.out.shape()[0];
+        let dbg = std::env::var_os("INFER_EP_DBG").is_some();
+        let th = std::time::Instant::now();
         let unpadded = (self.cfg.vocab_size_unpadded as usize).min(self.w.head_rows_total);
         let split = self.w.head_rows_total > rows || self.w.head_row_off != 0;
         let mut pairs: Vec<(u32, f32)> = Vec::new();
@@ -581,6 +600,14 @@ impl<'a> InklingDevice<'a> {
             for p in pairs.iter_mut() {
                 p.1 = sc * (p.1 / sc).tanh();
             }
+        }
+        if dbg {
+            eprintln!(
+                "[head_last] split={split} rows={rows} off={} pairs={} ms={:.2}",
+                self.w.head_row_off,
+                pairs.len(),
+                th.elapsed().as_secs_f64() * 1e3
+            );
         }
         Ok((pairs, unpadded))
     }

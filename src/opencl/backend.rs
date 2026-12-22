@@ -827,15 +827,51 @@ impl Backend for OclBackend {
             ));
             store = store.with_pin_persist(path);
         }
-        // данных в VRAM нет: заглушка на 1 элемент, веса поднимаются из стора
+        // Данных в VRAM нет: заглушка на 1 элемент, веса поднимаются из стора.
         let dummy = self.ocl.upload_bytes(&[0u8; 4]).map_err(Self::kerr)?;
+        // Прогрев тира на сборке шарда: заполняем resident-слоты экспертов
+        // заранее (сначала закреплённые, затем по id). Это переносит чтение
+        // флеша из холодного первого запроса в деплой/загрузку и убирает
+        // многодесятковые секунды холодного префилла. Отключается
+        // INKLING_EXPERT_PRELOAD=0.
+        let preload = match std::env::var("INKLING_EXPERT_PRELOAD") {
+            Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+            Err(_) => true,
+        };
+        let mut slots_buf: Option<Arc<crate::opencl::tensor::OclTensor>> = None;
+        if preload {
+            let ids = store.initial_experts();
+            let t0 = std::time::Instant::now();
+            let plan = store.plan(&ids).map_err(Self::kerr)?;
+            let blob = store.blob_bytes();
+            let cap = store.cap().0;
+            let buf = self.ocl.alloc(cap * blob, 1).map_err(Self::kerr)?;
+            let mut loaded = 0usize;
+            for (slot, _) in &plan.loads {
+                if let Some(bytes) = store.take_bytes(*slot) {
+                    self.ocl
+                        .write_at(&buf, slot * blob, &bytes)
+                        .map_err(Self::kerr)?;
+                    loaded += 1;
+                }
+            }
+            if std::env::var("INKLING_EXPERT_STATS").is_ok() {
+                eprintln!(
+                    "тир: предзагрузка {loaded}/{} слотов (fmt={fmt}, row_bytes={row_bytes}) за {:.1} мс",
+                    ids.len(),
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            slots_buf = Some(Arc::new(buf));
+        }
+        let slots_cell = slots_buf.map(|b| Mutex::new(Some(b)));
         Ok(Tensor::from_ocl_packed(
             OclPacked {
                 data: Arc::new(dummy),
                 fmt,
                 row_bytes,
                 store: Some(Arc::new(Mutex::new(store))),
-                slots: Some(Arc::new(Mutex::new(None))),
+                slots: Some(Arc::new(slots_cell.unwrap_or(Mutex::new(None)))),
                 e2s: Some(Arc::new(Mutex::new(None))),
             },
             shape,

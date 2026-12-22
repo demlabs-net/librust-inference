@@ -224,6 +224,23 @@ impl ExpertStore {
         &self.pinned
     }
 
+    /// Начальный набор экспертов для прогрева всех слотов: сначала
+    /// закреплённый (если есть), затем остальные по возрастанию id. Ровно
+    /// `min(slots, n_experts)` различных id — после `plan(initial_experts())`
+    /// все слоты заняты, и первый запрос не читает их с флеша.
+    pub fn initial_experts(&self) -> Vec<i32> {
+        let mut out: Vec<i32> = self.pinned.iter().map(|&e| e as i32).collect();
+        for e in 0..self.n_experts {
+            if out.len() >= self.slots.len() {
+                break;
+            }
+            if !out.iter().any(|&x| x == e as i32) {
+                out.push(e as i32);
+            }
+        }
+        out
+    }
+
     /// Байт на одного эксперта (блоб целиком — то, что читается одним pread).
     pub fn blob_bytes(&self) -> usize {
         self.out_rows * self.row_bytes
@@ -555,6 +572,27 @@ mod tests {
         // один из прежних вытеснен
         let resident = p3.e2s.iter().filter(|&&x| x >= 0).count();
         assert_eq!(resident, 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Прогрев: initial_experts заполняет все слоты валидными id, а ближайший
+    /// plan по ним не читает ни одного блоба и видит их резидентными.
+    #[test]
+    fn initial_experts_preloads_all_slots() {
+        let (rows, rb, n) = (2usize, 4usize, 6usize);
+        let blob = rows * rb;
+        let (file, path) = fake_file(n, blob);
+        let mut st = ExpertStore::new(file, 0, rows, rb, n, 4).unwrap();
+        let ids = st.initial_experts();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+        let p = st.plan(&ids).unwrap();
+        assert_eq!(p.loads.len(), 4);
+        assert!(p.e2s.iter().filter(|&&x| x >= 0).count() == 4);
+        // Слоты заняты; повторный plan по подмножеству — одни попадания.
+        let p2 = st.plan(&ids[..2]).unwrap();
+        assert!(p2.all_hits, "{p2:?}");
+        assert!(p2.loads.is_empty());
         let _ = std::fs::remove_file(path);
     }
 

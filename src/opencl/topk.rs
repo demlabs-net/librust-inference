@@ -285,10 +285,15 @@ mod tests {
         let xb = o.upload_f32(&data).unwrap();
         let ib = o.alloc(k, 4).unwrap();
         let vb = o.alloc(k, 4).unwrap();
-        let t0 = std::time::Instant::now();
         topk_rows_dev(&o, &xb, &ib, &vb, 1, cols, limit, k).unwrap();
         o.finish().unwrap();
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let reps = 10;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            topk_rows_dev(&o, &xb, &ib, &vb, 1, cols, limit, k).unwrap();
+            o.finish().unwrap();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
         let iv = o.download_f32(&ib).unwrap();
         let vv = o.download_f32(&vb).unwrap();
         assert!(iv.iter().all(|&id| (id as usize) < limit));

@@ -435,6 +435,61 @@ impl<'a> InklingDevice<'a> {
         all
     }
 
+    /// Поставить top-k последней строки `logits [t, rows]` в очередь
+    /// устройства (`topk_rows_limited`), НЕ дожидаясь результата. Нужно
+    /// голове: локальный срез и top-k уходят в GPU до ожидания сети соседей.
+    fn head_topk_launch(
+        &self,
+        logits: &Tensor,
+        rows: usize,
+        limit: usize,
+        t: usize,
+        k: usize,
+    ) -> Result<(Tensor, Tensor, usize), BackendError> {
+        let b = self.b;
+        let kk = k.min(limit);
+        if kk == 0 || t == 0 {
+            return Err(BackendError::Shape(format!(
+                "head_topk_launch: пустой top-k (limit={limit}, t={t}, k={k})"
+            )));
+        }
+        let ids = b.zeros(vec![1, kk])?;
+        let vals = b.zeros(vec![1, kk])?;
+        if t <= 1 {
+            b.topk_rows_limited(logits, limit, kk, &ids, &vals)?;
+        } else {
+            let row = b.zeros(vec![1, rows])?;
+            b.embedding(&[(t - 1) as u32], logits, &row)?;
+            b.topk_rows_limited(&row, limit, kk, &ids, &vals)?;
+        }
+        Ok((ids, vals, kk))
+    }
+
+    /// Дождаться и прочитать результат `head_topk_launch`.
+    fn head_topk_read(
+        &self,
+        ids: &Tensor,
+        vals: &Tensor,
+        limit: usize,
+        kk: usize,
+        off: usize,
+    ) -> Result<Vec<(u32, f32)>, BackendError> {
+        let b = self.b;
+        let iv = b.to_cpu_f32(ids)?;
+        let vv = b.to_cpu_f32(vals)?;
+        let mut out = Vec::with_capacity(kk);
+        for s in 0..kk {
+            let id = iv[s];
+            if !id.is_finite() || id < 0.0 || id as usize >= limit {
+                return Err(BackendError::Shape(format!(
+                    "head_topk_read: id {id} вне [0,{limit})"
+                )));
+            }
+            out.push(((off + id as usize) as u32, vv[s]));
+        }
+        Ok(out)
+    }
+
     /// Top-k по ПОСЛЕДНЕЙ строке `logits [t, rows]` на устройстве
     /// (`topk_rows_limited`). На хост возвращаются только k пар
     /// (глобальный lexical id = off + локальный, сырое значение до softcap).
@@ -448,33 +503,12 @@ impl<'a> InklingDevice<'a> {
         off: usize,
         k: usize,
     ) -> Result<Vec<(u32, f32)>, BackendError> {
-        let b = self.b;
         let kk = k.min(limit);
         if kk == 0 || t == 0 {
             return Ok(Vec::new());
         }
-        let ids = b.zeros(vec![1, kk])?;
-        let vals = b.zeros(vec![1, kk])?;
-        if t <= 1 {
-            b.topk_rows_limited(logits, limit, kk, &ids, &vals)?;
-        } else {
-            let row = b.zeros(vec![1, rows])?;
-            b.embedding(&[(t - 1) as u32], logits, &row)?;
-            b.topk_rows_limited(&row, limit, kk, &ids, &vals)?;
-        }
-        let iv = b.to_cpu_f32(&ids)?;
-        let vv = b.to_cpu_f32(&vals)?;
-        let mut out = Vec::with_capacity(kk);
-        for s in 0..kk {
-            let id = iv[s];
-            if !id.is_finite() || id < 0.0 || id as usize >= limit {
-                return Err(BackendError::Shape(format!(
-                    "head_topk_row: id {id} вне [0,{limit})"
-                )));
-            }
-            out.push(((off + id as usize) as u32, vv[s]));
-        }
-        Ok(out)
+        let (ids, vals, kk) = self.head_topk_launch(logits, rows, limit, t, kk)?;
+        self.head_topk_read(&ids, &vals, limit, kk, off)
     }
 
     /// Локальный срез lm_head на узле-соседе: normed [t,e] на хосте → top-k
@@ -553,6 +587,16 @@ impl<'a> InklingDevice<'a> {
             let nh = b.to_cpu_f32(&normed)?;
             let local_logits = b.zeros(vec![t, rows])?;
             b.gemm_nt(&normed, &self.w.out, &local_logits)?;
+            let avail = unpadded
+                .saturating_sub(self.w.head_row_off)
+                .min(rows);
+            // Локальный top-k ставим в очередь ДО ожидания сети: он успевает
+            // посчитаться на GPU, пока соседи считают свои срезы.
+            let local_topk = if avail > 0 {
+                Some(self.head_topk_launch(&local_logits, rows, avail, t, 64)?)
+            } else {
+                None
+            };
             b.flush()?;
             let remote = ep.head_topk(&nh, t, e)?;
             let Some(remote) = remote else {
@@ -560,17 +604,15 @@ impl<'a> InklingDevice<'a> {
                     "head_topk_last: EP-соседи не вернули вклады головы".into(),
                 ));
             };
-            let avail = unpadded
-                .saturating_sub(self.w.head_row_off)
-                .min(rows);
-            pairs.extend(self.head_topk_row(
-                &local_logits,
-                rows,
-                avail,
-                t,
-                self.w.head_row_off,
-                64,
-            )?);
+            if let Some((ids, vals, kk)) = local_topk {
+                pairs.extend(self.head_topk_read(
+                    &ids,
+                    &vals,
+                    avail,
+                    kk,
+                    self.w.head_row_off,
+                )?);
+            }
             pairs.extend(remote);
         } else {
             let logits = b.zeros(vec![t, rows])?;

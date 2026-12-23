@@ -189,6 +189,81 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn inkling_route(
+        &self,
+        logits: &Tensor,
+        bias: Option<&Tensor>,
+        ids: &Tensor,
+        weights: &Tensor,
+        k: usize,
+        scale: f32,
+    ) -> Result<(), BackendError> {
+        // Эталон семантики роутера Inkling для CPU-оракула: тот же
+        // `MoeConfig::route_row_with_bias`, что проверяют GPU-ядра.
+        let ls = logits.shape();
+        if ls.len() != 2 {
+            return Err(BackendError::Shape(format!(
+                "inkling_route: logits shape {ls:?}"
+            )));
+        }
+        let (t, ne) = (ls[0], ls[1]);
+        if k == 0 || k > ne {
+            return Err(BackendError::Shape(format!(
+                "inkling_route: k={k} вне [1, {ne}]"
+            )));
+        }
+        if ids.shape() != [t, k] || weights.shape() != [t, k] {
+            return Err(BackendError::Shape(format!(
+                "inkling_route: ids{:?} / weights{:?}, ждал [{t}, {k}]",
+                ids.shape(),
+                weights.shape()
+            )));
+        }
+        if let Some(b) = bias {
+            // Буфер bias плоский в ядре: форма устройства бывает [ne] или [ne, 1].
+            if b.numel() != ne {
+                return Err(BackendError::Shape(format!(
+                    "inkling_route: bias{:?} numel {} != {ne}",
+                    b.shape(),
+                    b.numel()
+                )));
+            }
+        }
+        let lv = data(logits).to_vec();
+        let bv = bias.map(|b| data(b).to_vec());
+        let mc = crate::moe::MoeConfig {
+            n_expert: ne,
+            n_expert_used: k,
+            ffn_dim: 0,
+            gating: crate::moe::Gating::Sigmoid,
+            norm_topk_prob: false,
+            expert_weights_scale: scale,
+            n_expert_groups: 0,
+            n_group_used: 0,
+            n_expert_shared: 0,
+            shared_ffn: 0,
+        };
+        let mut idv = vec![0f32; t * k];
+        let mut wv = vec![0f32; t * k];
+        let mut eids = Vec::with_capacity(k);
+        let mut ews = Vec::with_capacity(k);
+        for row in 0..t {
+            mc.route_row_with_bias(
+                &lv[row * ne..(row + 1) * ne],
+                bv.as_deref(),
+                &mut eids,
+                &mut ews,
+            );
+            for s in 0..k {
+                idv[row * k + s] = eids[s] as f32;
+                wv[row * k + s] = ews[s];
+            }
+        }
+        data_mut(ids).copy_from_slice(&idv);
+        data_mut(weights).copy_from_slice(&wv);
+        Ok(())
+    }
+
     fn mul(&self, a: &Tensor, b: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         elemwise2(a, b, y, |x, z| x * z)
     }
@@ -1735,6 +1810,49 @@ mod tests {
         let got = b.to_cpu_f32(&c).unwrap();
         assert!(approx(got[0], 1.0, 1e-5) && approx(got[1], 2.0, 1e-5));
         assert!(approx(got[2], 3.0, 1e-5) && approx(got[3], 4.0, 1e-5));
+    }
+
+    #[test]
+    fn inkling_route_matches_reference() {
+        let b = CpuBackend;
+        let logits = b
+            .from_cpu_f32(&[0.5, -0.2, 1.3, 0.1, -1.0, 0.7], vec![2, 3])
+            .unwrap();
+        let bias = b.from_cpu_f32(&[0.0, 2.0, -0.5], vec![3]).unwrap();
+        let ids = b.zeros(vec![2, 2]).unwrap();
+        let wts = b.zeros(vec![2, 2]).unwrap();
+        b.inkling_route(&logits, Some(&bias), &ids, &wts, 2, 8.0)
+            .unwrap();
+        let iv = b.to_cpu_f32(&ids).unwrap();
+        let wv = b.to_cpu_f32(&wts).unwrap();
+        let mc = crate::moe::MoeConfig {
+            n_expert: 3,
+            n_expert_used: 2,
+            ffn_dim: 0,
+            gating: crate::moe::Gating::Sigmoid,
+            norm_topk_prob: false,
+            expert_weights_scale: 8.0,
+            n_expert_groups: 0,
+            n_group_used: 0,
+            n_expert_shared: 0,
+            shared_ffn: 0,
+        };
+        let lv = b.to_cpu_f32(&logits).unwrap();
+        let bv = b.to_cpu_f32(&bias).unwrap();
+        let mut eids = Vec::new();
+        let mut ews = Vec::new();
+        for row in 0..2 {
+            mc.route_row_with_bias(
+                &lv[row * 3..(row + 1) * 3],
+                Some(&bv),
+                &mut eids,
+                &mut ews,
+            );
+            for s in 0..2 {
+                assert_eq!(iv[row * 2 + s], eids[s] as f32);
+                assert!(approx(wv[row * 2 + s], ews[s], 1e-6));
+            }
+        }
     }
 
     #[test]

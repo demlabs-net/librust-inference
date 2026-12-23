@@ -79,12 +79,6 @@ pub struct DeviceLayer {
     pub ffn_norm: Tensor,
     pub gate_inp: Tensor,
     pub exp_probs_bias: Option<Tensor>,
-    /// Гостевые копии роутера для EP: на EP id/веса нужны на хосте, и
-    /// скачивать logits+bias с устройства на каждый слой — лишний sync.
-    /// Считаем gate·m_in на CPU из уже скачанного m_host (он всё равно нужен
-    /// соседям), без отдельного GPU GEMM и readback.
-    pub gate_inp_host: Option<Vec<f32>>,
-    pub exp_probs_bias_host: Option<Vec<f32>>,
     pub gate_up_exps: Tensor,
     pub down_exps: Tensor,
     /// Формат и байт-на-строку экспертных тензоров: 0 — f32 (фикстура),
@@ -1531,20 +1525,17 @@ impl<'a> InklingDevice<'a> {
                     lw.e_base + lw.n_local
                 )));
             };
-            // 1) Роутер на хост: id нужны соседям. m_host всё равно нужен
-            // для запроса к соседям, поэтому при наличии гостевых весов
-            // роутер считаем на CPU из него — без GPU GEMM и лишнего readback.
+            // 1) Роутер НА УСТРОЙСТВЕ (OpenCL): gemm_nt + inkling_route,
+            // на хост читаются только крошечные [t·k] ids/веса — они нужны
+            // для локального отбора экспертов и протокола с соседями.
+            // m_host — входной вектор для запроса к соседям, не для счёта.
             let dbg = std::env::var_os("INFER_EP_DBG").is_some();
+            let t_rt = std::time::Instant::now();
+            let (ids, wts) = self.moe_route(lw, m_in, s_exp, k_used, t)?;
+            let rt_ms = t_rt.elapsed().as_secs_f64() * 1e3;
             let t_mh = std::time::Instant::now();
             let m_host = b.to_cpu_f32(m_in)?;
             let mh_ms = t_mh.elapsed().as_secs_f64() * 1e3;
-            let t_rt = std::time::Instant::now();
-            let (ids, wts) = if lw.gate_inp_host.is_some() {
-                self.moe_route_host(lw, &m_host, s_exp, k_used, f, t)?
-            } else {
-                self.moe_route(lw, m_in, s_exp, k_used, f, t)?
-            };
-            let rt_ms = t_rt.elapsed().as_secs_f64() * 1e3;
             // 2) Компактный взвешенный вклад: локальный счёт ставим в
             // очередь GPU, затем параллельно спрашиваем соседей (их
             // запросы идут в потоках) — сеть перекрывается с GPU.
@@ -1667,91 +1658,23 @@ impl<'a> InklingDevice<'a> {
                 Ok((b.inkling_moe_acc(&sum, &w_dev, t, k_used, e)?, None))
             };
         }
-        // логиты роутера [T, S]
-        let logits = b.zeros(vec![t, s_exp])?;
-        b.gemm_nt(m_in, &lw.gate_inp, &logits)?;
-        let ids = b.zeros(vec![t, k_used])?;
-        let wts = b.zeros(vec![t, k_used])?;
-        // Хост-роутер разрешён ТОЛЬКО бэкенду без устройства-роутера
-        // (CPU-эталон отвечает UnsupportedFormat). Отказ ядра на GPU-бэкенде —
-        // это отказ: тихо уйти считать на CPU нельзя (политика «без
-        // CPU-фолбэков»). Раньше любая ошибка `.is_ok()` включала хост-путь.
-        let dev_route = match b.inkling_route(
-            &logits,
-            lw.exp_probs_bias.as_ref(),
-            &ids,
-            &wts,
-            k_used,
-            cfg.expert_weights_scale,
-        ) {
-            Ok(()) => true,
-            Err(BackendError::UnsupportedFormat(_)) => false,
-            Err(e) => return Err(e),
-        };
-        // Host-фолбэк (бэкенд без роутера на устройстве, напр. CPU-эталон):
-        // явный. При работающем роутере на устройстве ids/weights остаются в
-        // VRAM — раньше они всё равно копировались на хост и обратно, что давало
-        // ДВЕ полные синхронизации потока на каждое посещение (главная статья
-        // 4.2 мс в профиле MoE).
-        let (ids_v, _wts_v): (Vec<usize>, Vec<f32>) = if dev_route {
-            (Vec::new(), Vec::new())
-        } else {
-            let lv = b.to_cpu_f32(&logits)?;
-            let bv = match lw.exp_probs_bias.as_ref() {
-                Some(bb) => Some(b.to_cpu_f32(bb)?),
-                None => None,
-            };
-            let mc = crate::moe::MoeConfig {
-                n_expert: s_exp,
-                n_expert_used: k_used,
-                ffn_dim: f,
-                gating: crate::moe::Gating::Sigmoid,
-                norm_topk_prob: false,
-                expert_weights_scale: cfg.expert_weights_scale,
-                n_expert_groups: 0,
-                n_group_used: 0,
-                n_expert_shared: 0,
-                shared_ffn: 0,
-            };
-            let mut iv = vec![0u32; t * k_used];
-            let mut wv = vec![0.0f32; t * k_used];
-            let mut eids = Vec::with_capacity(k_used);
-            let mut ews = Vec::with_capacity(k_used);
-            for j in 0..t {
-                mc.route_row_with_bias(
-                    &lv[j * s_exp..(j + 1) * s_exp],
-                    bv.as_ref().map(|v| &v[..]),
-                    &mut eids,
-                    &mut ews,
-                );
-                for sl in 0..k_used {
-                    iv[j * k_used + sl] = eids[sl];
-                    wv[j * k_used + sl] = ews[sl];
-                }
-            }
-            (iv.into_iter().map(|x| x as usize).collect(), wv)
-        };
+        // Роутер НА УСТРОЙСТВЕ (gemm_nt + inkling_route): ids/wts остаются
+        // в VRAM; на хост читается только ids [T·k] — он нужен батчевому
+        // экспертному пути (`inkling_experts_mv_q_host`).
+        let (ids, wts) = self.moe_route_dev(lw, m_in, s_exp, k_used, t)?;
         // Батчевый путь (mul_mat_id): пары (токен, слот) считаются одним
         // запуском на проекцию — было 4 запуска НА ПАРУ (32 при k=8).
-        // В host-фолбэке device-тензоры ids/wts не заполнены — поднимаем их
-        // из посчитанных векторов (числа id < 2^24 в f32 точны).
         let n_pairs = t * k_used;
-        let wts_dev = if dev_route {
-            wts
-        } else {
-            b.from_cpu_f32(&_wts_v, vec![t, k_used])?
-        };
         let ids_flat = ids.view(vec![n_pairs]);
-        let w_flat = wts_dev.view(vec![n_pairs]);
+        let w_flat = wts.view(vec![n_pairs]);
         // 17.12: ids читаем на хост ОДИН раз на визит — оба вызова экспертов
         // получают готовый вектор (`inkling_experts_mv_q_host`); раньше второй
         // blocking-readback ids в down блокировал хост до конца gate_up.
-        let ids_i32: Vec<i32> = if dev_route {
-            let v = b.to_cpu_f32(&ids_flat)?;
-            v.iter().map(|&x| x as i32).collect()
-        } else {
-            ids_v.iter().map(|&x| x as i32).collect()
-        };
+        let ids_i32: Vec<i32> = b
+            .to_cpu_f32(&ids_flat)?
+            .into_iter()
+            .map(|x| x.round() as i32)
+            .collect();
         if let Some(mut f) = expert_log() {
             use std::io::Write as _;
             let _ = writeln!(
@@ -1828,144 +1751,57 @@ impl<'a> InklingDevice<'a> {
         Ok((out, None))
     }
 
-    /// Маршрутизация MoE на ХОСТ: глобальные id топ-k и веса слотов.
-    /// Нужна EP-оркестрации (id уходят соседям группы) и отладке; в обычном
-    /// пути роутер остаётся на устройстве (два readback'а на визит дорого).
+    /// Роутер MoE НА УСТРОЙСТВЕ: logits = m_in · gate_inpᵀ, затем
+    /// inkling_route (sigmoid/top-k/bias/scale) на бэкенде. Возвращает
+    /// device-тензоры `ids [t, k]` и `wts [t, k]`.
+    fn moe_route_dev(
+        &self,
+        lw: &DeviceLayer,
+        m_in: &Tensor,
+        s_exp: usize,
+        k_used: usize,
+        t: usize,
+    ) -> Result<(Tensor, Tensor), BackendError> {
+        let b = self.b;
+        let logits = b.zeros(vec![t, s_exp])?;
+        b.gemm_nt(m_in, &lw.gate_inp, &logits)?;
+        let ids = b.zeros(vec![t, k_used])?;
+        let wts = b.zeros(vec![t, k_used])?;
+        b.inkling_route(
+            &logits,
+            lw.exp_probs_bias.as_ref(),
+            &ids,
+            &wts,
+            k_used,
+            self.cfg.expert_weights_scale,
+        )?;
+        Ok((ids, wts))
+    }
+
+    /// Глобальные id топ-k и веса слотов для EP-протокола. Счёт — на
+    /// устройстве (`moe_route_dev`); на хост читаются только [t·k] значений,
+    /// без логитов и без CPU-роутера.
     pub fn moe_route(
         &self,
         lw: &DeviceLayer,
         m_in: &Tensor,
         s_exp: usize,
         k_used: usize,
-        f: usize,
         t: usize,
     ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
-        let b = self.b;
-        let cfg = &self.cfg;
-        let logits = b.zeros(vec![t, s_exp])?;
-        b.gemm_nt(m_in, &lw.gate_inp, &logits)?;
-        let lv = b.to_cpu_f32(&logits)?;
-        let bv = match lw.exp_probs_bias.as_ref() {
-            Some(bb) => Some(b.to_cpu_f32(bb)?),
-            None => None,
-        };
-        let mc = crate::moe::MoeConfig {
-            n_expert: s_exp,
-            n_expert_used: k_used,
-            ffn_dim: f,
-            gating: crate::moe::Gating::Sigmoid,
-            norm_topk_prob: false,
-            expert_weights_scale: cfg.expert_weights_scale,
-            n_expert_groups: 0,
-            n_group_used: 0,
-            n_expert_shared: 0,
-            shared_ffn: 0,
-        };
-        let mut ids = Vec::with_capacity(t * k_used);
-        let mut wts = Vec::with_capacity(t * k_used);
-        let mut eids = Vec::with_capacity(k_used);
-        let mut ews = Vec::with_capacity(k_used);
-        for j in 0..t {
-            mc.route_row_with_bias(
-                &lv[j * s_exp..(j + 1) * s_exp],
-                bv.as_ref().map(|v| &v[..]),
-                &mut eids,
-                &mut ews,
-            );
-            ids.extend(eids.iter().copied());
-            wts.extend(ews.iter().copied());
-        }
-        Ok((ids, wts))
-    }
-
-    /// Маршрутизация MoE по уже скачанному вектору на хост (`m_host [t, e]`)
-    /// и гостевым весам `gate_inp_host`. То же, что `moe_route`, но без
-    /// GPU GEMM и двух blocking-readback'ов (logits и bias).
-    #[allow(clippy::too_many_arguments)]
-    pub fn moe_route_host(
-        &self,
-        lw: &DeviceLayer,
-        m_host: &[f32],
-        s_exp: usize,
-        k_used: usize,
-        f: usize,
-        t: usize,
-    ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
-        let e = self.cfg.embedding_length as usize;
-        if m_host.len() != t * e {
+        let (ids, wts) = self.moe_route_dev(lw, m_in, s_exp, k_used, t)?;
+        let n_pairs = t * k_used;
+        let iv = self.b.to_cpu_f32(&ids)?;
+        let wv = self.b.to_cpu_f32(&wts)?;
+        if iv.len() != n_pairs || wv.len() != n_pairs {
             return Err(BackendError::Shape(format!(
-                "moe_route_host: m_host {} != t·e {}",
-                m_host.len(),
-                t * e
+                "moe_route: ids {} / wts {} при t·k={n_pairs}",
+                iv.len(),
+                wv.len()
             )));
         }
-        let hw = lw.gate_inp_host.as_ref().ok_or_else(|| {
-            BackendError::UnsupportedFormat("moe_route_host: нет host-весов роутера".into())
-        })?;
-        if hw.len() != s_exp * e {
-            return Err(BackendError::Shape(format!(
-                "moe_route_host: gate_inp_host {} != s_exp·e {}",
-                hw.len(),
-                s_exp * e
-            )));
-        }
-        let mut logits = vec![0f32; t * s_exp];
-        for j in 0..t {
-            let x = &m_host[j * e..(j + 1) * e];
-            let y = &mut logits[j * s_exp..(j + 1) * s_exp];
-            for (r, yr) in y.iter_mut().enumerate() {
-                let w = &hw[r * e..(r + 1) * e];
-                // 4 независимых аккумулятора: зависимая цепочка f32-сложения
-                // в скалярном цикле упиралась в латентность (~1.0–1.9 мс на
-                // слой у S21); ILP вчетверо короче.
-                let mut a0 = 0f32;
-                let mut a1 = 0f32;
-                let mut a2 = 0f32;
-                let mut a3 = 0f32;
-                let mut i = 0usize;
-                while i + 4 <= e {
-                    a0 += x[i] * w[i];
-                    a1 += x[i + 1] * w[i + 1];
-                    a2 += x[i + 2] * w[i + 2];
-                    a3 += x[i + 3] * w[i + 3];
-                    i += 4;
-                }
-                let mut acc = (a0 + a1) + (a2 + a3);
-                while i < e {
-                    acc += x[i] * w[i];
-                    i += 1;
-                }
-                *yr = acc;
-            }
-        }
-        let mc = crate::moe::MoeConfig {
-            n_expert: s_exp,
-            n_expert_used: k_used,
-            ffn_dim: f,
-            gating: crate::moe::Gating::Sigmoid,
-            norm_topk_prob: false,
-            expert_weights_scale: self.cfg.expert_weights_scale,
-            n_expert_groups: 0,
-            n_group_used: 0,
-            n_expert_shared: 0,
-            shared_ffn: 0,
-        };
-        let mut ids = Vec::with_capacity(t * k_used);
-        let mut wts = Vec::with_capacity(t * k_used);
-        let mut eids = Vec::with_capacity(k_used);
-        let mut ews = Vec::with_capacity(k_used);
-        let bv = lw.exp_probs_bias_host.as_deref();
-        for j in 0..t {
-            mc.route_row_with_bias(
-                &logits[j * s_exp..(j + 1) * s_exp],
-                bv,
-                &mut eids,
-                &mut ews,
-            );
-            ids.extend(eids.iter().copied());
-            wts.extend(ews.iter().copied());
-        }
-        Ok((ids, wts))
+        let ids = iv.into_iter().map(|x| x.round() as u32).collect();
+        Ok((ids, wv))
     }
 
     /// Применить MoE по ГОТОВЫМ (глобальным) id/весам — локальные эксперты
@@ -2476,12 +2312,10 @@ pub fn upload_from_host(
             ffn_res_query: up(&l.ffn_res_query, l.ffn_res_query.len() / e, e)?,
             ffn_norm: up(&l.ffn_norm, e, 1)?,
             gate_inp: up(&l.gate_inp, s_exp, e)?,
-            gate_inp_host: Some(l.gate_inp.clone()),
             exp_probs_bias: match &l.exp_probs_bias {
                 Some(v) => Some(up(v, s_exp, 1)?),
                 None => None,
             },
-            exp_probs_bias_host: l.exp_probs_bias.clone(),
             gate_up_exps: up(&l.gate_up_exps, s_exp * 2 * f, e)?,
             down_exps: up(&l.down_exps, s_exp * e, f)?,
             gu_fmt: 0,
@@ -2831,12 +2665,6 @@ pub fn load_device_range(
             exp(&nm("ffn_gate_up_exps.weight"), s_exp, 2 * f, e)?;
         let (dn, dn_fmt, dn_rb, _, _) = exp(&nm("ffn_down_exps.weight"), s_exp, e, f)?;
         let gate_inp = q(&nm("ffn_gate_inp.weight"), s_exp, e)?;
-        let gate_inp_host = wm
-            .get(&nm("ffn_gate_inp.weight"))
-            .map(|wt| crate::weights_map::dequant_f32(wt));
-        let exp_probs_bias_host = wm
-            .get(&nm("exp_probs_b.bias"))
-            .map(|wt| crate::weights_map::dequant_f32(wt));
         // 20.12: слитная проекция внимания q‖rel‖sink‖k‖v. На OpenCL все
         // пять — Q8_0 с общей шириной строки; склейка сырых байтов даёт одну
         // матрицу, из которой q/rel/sink/k/v читаются срезами строк. На
@@ -3036,14 +2864,12 @@ pub fn load_device_range(
             },
             ffn_norm: f32t(&nm("ffn_norm.weight"), e, 1)?,
             gate_inp,
-            gate_inp_host,
             exp_probs_bias: {
                 let wt = wm.get(&nm("exp_probs_b.bias")).ok_or_else(|| {
                     BackendError::Shape(format!("missing {}", nm("exp_probs_b.bias")))
                 })?;
                 Some(b.from_cpu_f32(&crate::weights_map::dequant_f32(wt), vec![s_exp])?)
             },
-            exp_probs_bias_host,
             gate_up_exps: gu,
             down_exps: dn,
             gu_fmt,
@@ -3373,17 +3199,44 @@ mod tests {
         let want = b
             .to_cpu_f32(&dev.moe(lw, &m_in, s_exp, k, f, e, t, 0, None).unwrap().0)
             .unwrap();
-        let (ids, wts) = dev.moe_route(lw, &m_in, s_exp, k, f, t).unwrap();
-        let (ids_h, wts_h) = dev
-            .moe_route_host(lw, &m_in_v, s_exp, k, f, t)
-            .unwrap();
-        assert_eq!(ids, ids_h, "host-роутер дал другие id");
-        let dworst = wts
-            .iter()
-            .zip(&wts_h)
-            .map(|(a, c)| (a - c).abs())
-            .fold(0.0f32, f32::max);
-        assert!(dworst < 1e-6, "host-роутер дал другие веса: Δ = {dworst}");
+        let (ids, wts) = dev.moe_route(lw, &m_in, s_exp, k, t).unwrap();
+        // Сверяем device-роутер с host-эталоном семантики по тем же logits.
+        let logits = b.zeros(vec![t, s_exp]).unwrap();
+        b.gemm_nt(&m_in, &lw.gate_inp, &logits).unwrap();
+        let lv = b.to_cpu_f32(&logits).unwrap();
+        let bv = lw
+            .exp_probs_bias
+            .as_ref()
+            .map(|bb| b.to_cpu_f32(bb).unwrap());
+        let mc = crate::moe::MoeConfig {
+            n_expert: s_exp,
+            n_expert_used: k,
+            ffn_dim: f,
+            gating: crate::moe::Gating::Sigmoid,
+            norm_topk_prob: false,
+            expert_weights_scale: cfg.expert_weights_scale,
+            n_expert_groups: 0,
+            n_group_used: 0,
+            n_expert_shared: 0,
+            shared_ffn: 0,
+        };
+        let mut eids = Vec::with_capacity(k);
+        let mut ews = Vec::with_capacity(k);
+        for j in 0..t {
+            mc.route_row_with_bias(
+                &lv[j * s_exp..(j + 1) * s_exp],
+                bv.as_deref(),
+                &mut eids,
+                &mut ews,
+            );
+            assert_eq!(&ids[j * k..(j + 1) * k], &eids[..], "id строки {j}");
+            let dworst = wts[j * k..(j + 1) * k]
+                .iter()
+                .zip(&ews)
+                .map(|(a, c)| (a - c).abs())
+                .fold(0.0f32, f32::max);
+            assert!(dworst < 1e-6, "веса строки {j}: Δ = {dworst}");
+        }
         let got = b
             .to_cpu_f32(&dev.moe_apply(lw, &m_in, &ids, &wts, k, f, e, t).unwrap())
             .unwrap();

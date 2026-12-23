@@ -1865,8 +1865,7 @@ impl<'a> InklingDevice<'a> {
     /// (её вклад придёт от другого участника EP-группы).
     ///
     /// Ядра — те же, что у полного `moe()` (никаких новых шейдеров): чужие
-    /// пары подменяются локальным id 0 и обнуляются после down-gemv. Для v1
-    /// обнуление идёт через хост (37 КБ на визит) — потом уйдёт в ядро.
+    /// пары подменяются локальным id 0 и обнуляются на устройстве (`mul_rows`).
     #[allow(clippy::too_many_arguments)]
     pub fn moe_partial(
         &self,
@@ -1933,21 +1932,20 @@ pub fn moe_partial_impl(
         )));
     }
     let (lo, hi) = range;
-    let mut local = Vec::with_capacity(n_pairs);
+    let mut local_ids: Vec<i32> = Vec::with_capacity(n_pairs);
     let mut mask = Vec::with_capacity(n_pairs);
     for &g in ids {
         let g = g as usize;
         let own = g >= lo && g < hi;
         mask.push(own);
         // Чужие пары считаем по локальному id 0 (безопасная строка) —
-        // их строки всё равно обнулятся маской.
-        local.push(if own { (g - lo) as f32 } else { 0.0 });
+        // их строки всё равно обнулятся маской на устройстве.
+        local_ids.push(if own { (g - lo) as i32 } else { 0 });
     }
-    let ids_dev = b.from_cpu_f32(&local, vec![n_pairs])?;
-    let gu = b.inkling_experts_mv_q(
+    let gu = b.inkling_experts_mv_q_host(
         m_in,
         gate_up_exps,
-        &ids_dev,
+        &local_ids,
         n_pairs,
         k_used,
         2 * f,
@@ -1956,20 +1954,23 @@ pub fn moe_partial_impl(
         gu_rb,
     )?;
     let act = b.inkling_situ(&gu, f, situ_beta, situ_linear_beta)?;
-    let dn = b.inkling_experts_mv_q(
-        &act, down_exps, &ids_dev, n_pairs, k_used, e, true, dn_fmt, dn_rb,
+    let dn = b.inkling_experts_mv_q_host(
+        &act,
+        down_exps,
+        &local_ids,
+        n_pairs,
+        k_used,
+        e,
+        true,
+        dn_fmt,
+        dn_rb,
     )?;
-    // Обнуляем строки чужих пар (v1: через хост, 37 КБ на визит).
+    // Обнуляем строки чужих пар НА УСТРОЙСТВЕ (mul_rows), без подъёма dn на хост.
     if mask.iter().any(|m| !m) {
-        let mut host = b.to_cpu_f32(&dn)?;
-        for (i, own) in mask.iter().enumerate() {
-            if !own {
-                for v in &mut host[i * e..(i + 1) * e] {
-                    *v = 0.0;
-                }
-            }
-        }
-        let masked = b.from_cpu_f32(&host, vec![n_pairs, e])?;
+        let mvals: Vec<f32> = mask.iter().map(|&own| if own { 1.0 } else { 0.0 }).collect();
+        let mdev = b.from_cpu_f32(&mvals, vec![n_pairs])?;
+        let masked = b.zeros(vec![n_pairs, e])?;
+        b.mul_rows(&dn, &mdev, &masked)?;
         return Ok((masked, mask));
     }
     Ok((dn, mask))
@@ -2016,13 +2017,11 @@ pub fn moe_partial_sum_impl(
     let (lo, hi) = range;
     let mut local_ids: Vec<i32> = Vec::new();
     let mut w_owned: Vec<f32> = Vec::new();
-    let mut tok_of: Vec<usize> = Vec::new();
     for (p, &g) in ids.iter().enumerate() {
         let g = g as usize;
         if g >= lo && g < hi {
             local_ids.push((g - lo) as i32);
             w_owned.push(wts[p]);
-            tok_of.push(p / k_used);
         }
     }
     let m = local_ids.len();
@@ -2057,28 +2056,25 @@ pub fn moe_partial_sum_impl(
         )?;
         return Ok(Some(out));
     }
-    // t>1: свои пары разрежены по токенам. Собираем строки активаций для
-    // каждой своей пары (token_of[j] → строка m_in), считаем их одним
-    // per-pair проходом и складываем обратно в [t,e] на хосте (m и e малы).
-    let m_host = b.to_cpu_f32(m_in)?;
-    if m_host.len() != t * e {
-        return Err(BackendError::Shape(format!(
-            "moe_partial_sum: m_in {} != t·e {}",
-            m_host.len(),
-            t * e
-        )));
+    // t>1: все пары (токен, слот) считаем на устройстве теми же fused-ядрами;
+    // чужим парам даём безопасный локальный id 0 и нулевой вес, а взвешенную
+    // сумму слотов делает inkling_moe_acc прямо на GPU. Никакого подъёма
+    // m_in/dn и сложений на хосте.
+    let mut ids_all: Vec<i32> = vec![0; n_pairs];
+    let mut w_all: Vec<f32> = vec![0.0; n_pairs];
+    for (p, &g) in ids.iter().enumerate() {
+        let g = g as usize;
+        if g >= lo && g < hi {
+            ids_all[p] = (g - lo) as i32;
+            w_all[p] = wts[p];
+        }
     }
-    let mut a_owned = Vec::with_capacity(m * e);
-    for &tok in &tok_of {
-        a_owned.extend_from_slice(&m_host[tok * e..(tok + 1) * e]);
-    }
-    let a_dev = b.from_cpu_f32(&a_owned, vec![m, e])?;
     let gu = b.inkling_experts_mv_q_host(
-        &a_dev,
+        m_in,
         gate_up_exps,
-        &local_ids,
-        m,
-        1,
+        &ids_all,
+        n_pairs,
+        k_used,
         2 * f,
         false,
         gu_fmt,
@@ -2088,30 +2084,16 @@ pub fn moe_partial_sum_impl(
     let dn = b.inkling_experts_mv_q_host(
         &act,
         down_exps,
-        &local_ids,
-        m,
-        m,
+        &ids_all,
+        n_pairs,
+        k_used,
         e,
         true,
         dn_fmt,
         dn_rb,
     )?;
-    let vals = b.to_cpu_f32(&dn)?;
-    if vals.len() != m * e {
-        return Err(BackendError::Shape(format!(
-            "moe_partial_sum: dn {} != m·e {}",
-            vals.len(),
-            m * e
-        )));
-    }
-    let mut out = vec![0.0f32; t * e];
-    for (j, &tok) in tok_of.iter().enumerate() {
-        let w = w_owned[j];
-        for i in 0..e {
-            out[tok * e + i] += w * vals[j * e + i];
-        }
-    }
-    Ok(Some(b.from_cpu_f32(&out, vec![t, e])?))
+    let w_dev = b.from_cpu_f32(&w_all, vec![n_pairs])?;
+    Ok(Some(b.inkling_moe_acc(&dn, &w_dev, t, k_used, e)?))
 }
 
 /// Экспертный тензор слоя на узле-соседе EP-группы: только `gate_up`/`down`

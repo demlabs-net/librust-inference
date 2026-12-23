@@ -264,6 +264,74 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn topk_rows(
+        &self,
+        logits: &Tensor,
+        k: usize,
+        ids_out: &Tensor,
+        vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        let cols = *logits.shape().last().unwrap_or(&0);
+        self.topk_rows_limited(logits, cols, k, ids_out, vals_out)
+    }
+
+    fn topk_rows_limited(
+        &self,
+        logits: &Tensor,
+        limit: usize,
+        k: usize,
+        ids_out: &Tensor,
+        vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        let shape = logits.shape().to_vec();
+        if shape.len() != 2 {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: logits shape {shape:?}"
+            )));
+        }
+        let (rows, cols) = (shape[0], shape[1]);
+        if rows == 0 || cols == 0 || k == 0 || limit == 0 {
+            return Ok(());
+        }
+        if limit > cols || k > limit {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: limit {limit} / k {k} при cols {cols}"
+            )));
+        }
+        if ids_out.numel() != rows * k || vals_out.numel() != rows * k {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: out ids {} vals {} != rows·k {}",
+                ids_out.numel(),
+                vals_out.numel(),
+                rows * k
+            )));
+        }
+        let x = data(logits).to_vec();
+        let mut oi = vec![0f32; rows * k];
+        let mut ov = vec![0f32; rows * k];
+        let key = |f: f32| -> u32 {
+            if f.is_nan() {
+                0
+            } else {
+                let u = f.to_bits();
+                if u & 0x8000_0000 != 0 { !u } else { u | 0x8000_0000 }
+            }
+        };
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let mut order: Vec<(u32, u32)> = (0..limit).map(|i| (i as u32, key(row[i]))).collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            for s in 0..k {
+                let idx = order[s].0 as usize;
+                oi[r * k + s] = idx as f32;
+                ov[r * k + s] = row[idx];
+            }
+        }
+        data_mut(ids_out).copy_from_slice(&oi);
+        data_mut(vals_out).copy_from_slice(&ov);
+        Ok(())
+    }
+
     fn mul(&self, a: &Tensor, b: &Tensor, y: &Tensor) -> Result<(), BackendError> {
         elemwise2(a, b, y, |x, z| x * z)
     }
@@ -1853,6 +1921,26 @@ mod tests {
                 assert!(approx(wv[row * 2 + s], ews[s], 1e-6));
             }
         }
+    }
+
+    #[test]
+    fn topk_rows_limited_small() {
+        let b = CpuBackend;
+        // Две строки по 4 столбца; во второй строке превышение limit отрезается.
+        let x = b
+            .from_cpu_f32(&[0.1, 1.0, 0.5, 9.0, 2.0, -1.0, 2.0, 8.0], vec![2, 4])
+            .unwrap();
+        let ids = b.zeros(vec![2, 2]).unwrap();
+        let vals = b.zeros(vec![2, 2]).unwrap();
+        // limit=3: в первой строке 9.0 (индекс 3) не должен попасть.
+        b.topk_rows_limited(&x, 3, 2, &ids, &vals).unwrap();
+        let iv = b.to_cpu_f32(&ids).unwrap();
+        let vv = b.to_cpu_f32(&vals).unwrap();
+        assert_eq!(iv[0..2], [1.0, 2.0]);
+        assert!(approx(vv[0], 1.0, 1e-6) && approx(vv[1], 0.5, 1e-6));
+        // Ничьи: равные 2.0 — берётся меньший индекс (0), затем 1.
+        assert_eq!(iv[2..4], [0.0, 2.0]);
+        assert!(approx(vv[2], 2.0, 1e-6) && approx(vv[3], 2.0, 1e-6));
     }
 
     #[test]

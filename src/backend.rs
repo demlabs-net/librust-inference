@@ -3858,6 +3858,27 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// Тот же top-k, но смотреть только первые `limit` столбцов строки
+    /// (например, срез lm_head с padding-строками в конце словаря).
+    /// Дефолт — topk_rows, если limit совпадает с шириной строки.
+    fn topk_rows_limited(
+        &self,
+        logits: &Tensor,
+        limit: usize,
+        k: usize,
+        ids_out: &Tensor,
+        vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        let cols = *logits.shape().last().unwrap_or(&0);
+        if limit == cols {
+            self.topk_rows(logits, k, ids_out, vals_out)
+        } else {
+            Err(BackendError::UnsupportedFormat(
+                "topk_rows_limited: бэкенд не умеет частичный top-k".into(),
+            ))
+        }
+    }
+
     /// Свернуть слоты экспертов MoE: `out[tok, col] = Σ_k wts[tok,k] ·
     /// y[tok·top_k + k, col]`.
     fn moe_slots_combine(

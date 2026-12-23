@@ -1826,6 +1826,61 @@ impl Backend for OclBackend {
         Ok((q, r))
     }
 
+    fn topk_rows(
+        &self,
+        logits: &Tensor,
+        k: usize,
+        ids_out: &Tensor,
+        vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        let cols = *logits.shape().last().unwrap_or(&0);
+        self.topk_rows_limited(logits, cols, k, ids_out, vals_out)
+    }
+
+    fn topk_rows_limited(
+        &self,
+        logits: &Tensor,
+        limit: usize,
+        k: usize,
+        ids_out: &Tensor,
+        vals_out: &Tensor,
+    ) -> Result<(), BackendError> {
+        let shape = logits.shape().to_vec();
+        if shape.len() != 2 {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: logits shape {shape:?}"
+            )));
+        }
+        let (rows, cols) = (shape[0], shape[1]);
+        if rows == 0 || cols == 0 || k == 0 || limit == 0 {
+            return Ok(());
+        }
+        if limit > cols || k > limit {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: limit {limit} / k {k} при cols {cols}"
+            )));
+        }
+        if ids_out.numel() != rows * k || vals_out.numel() != rows * k {
+            return Err(BackendError::Shape(format!(
+                "topk_rows: out ids {} vals {} != rows·k {}",
+                ids_out.numel(),
+                vals_out.numel(),
+                rows * k
+            )));
+        }
+        super::topk::topk_rows_dev(
+            &self.ocl,
+            logits.as_ocl(),
+            ids_out.as_ocl(),
+            vals_out.as_ocl(),
+            rows,
+            cols,
+            limit,
+            k,
+        )
+        .map_err(Self::kerr)
+    }
+
     fn inkling_route(
         &self,
         logits: &Tensor,

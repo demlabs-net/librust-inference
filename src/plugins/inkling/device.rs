@@ -428,48 +428,53 @@ impl<'a> InklingDevice<'a> {
         Ok(row)
     }
 
-    /// Top-k по строке логитов среза: глобальные lexical id (off+i, <unpadded),
-    /// сырые значения до softcap.
-    fn topk_pairs(row: &[f32], off: usize, unpadded: usize, k: usize) -> Vec<(u32, f32)> {
-        let avail = row.len().min(unpadded.saturating_sub(off));
-        if avail == 0 || k == 0 {
-            return Vec::new();
-        }
-        let kk = k.min(avail);
-        let mut best: Vec<(u32, f32)> = Vec::with_capacity(kk);
-        for i in 0..kk {
-            best.push(((off + i) as u32, row[i]));
-        }
-        let mut min_pos = 0usize;
-        let mut min_val = best[0].1;
-        for (j, p) in best.iter().enumerate().skip(1) {
-            if p.1 < min_val {
-                min_val = p.1;
-                min_pos = j;
-            }
-        }
-        for i in kk..avail {
-            let v = row[i];
-            if v > min_val {
-                best[min_pos] = ((off + i) as u32, v);
-                min_pos = 0;
-                min_val = best[0].1;
-                for (j, p) in best.iter().enumerate().skip(1) {
-                    if p.1 < min_val {
-                        min_val = p.1;
-                        min_pos = j;
-                    }
-                }
-            }
-        }
-        best
-    }
-
     fn merge_top_pairs(mut all: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {
         all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         all.truncate(k);
         all.sort_unstable_by_key(|p| p.0);
         all
+    }
+
+    /// Top-k по ПОСЛЕДНЕЙ строке `logits [t, rows]` на устройстве
+    /// (`topk_rows_limited`). На хост возвращаются только k пар
+    /// (глобальный lexical id = off + локальный, сырое значение до softcap).
+    /// CPU-эталон реализует тот же op в `CpuBackend`; отдельного host-пути нет.
+    fn head_topk_row(
+        &self,
+        logits: &Tensor,
+        rows: usize,
+        limit: usize,
+        t: usize,
+        off: usize,
+        k: usize,
+    ) -> Result<Vec<(u32, f32)>, BackendError> {
+        let b = self.b;
+        let kk = k.min(limit);
+        if kk == 0 || t == 0 {
+            return Ok(Vec::new());
+        }
+        let ids = b.zeros(vec![1, kk])?;
+        let vals = b.zeros(vec![1, kk])?;
+        if t <= 1 {
+            b.topk_rows_limited(logits, limit, kk, &ids, &vals)?;
+        } else {
+            let row = b.zeros(vec![1, rows])?;
+            b.embedding(&[(t - 1) as u32], logits, &row)?;
+            b.topk_rows_limited(&row, limit, kk, &ids, &vals)?;
+        }
+        let iv = b.to_cpu_f32(&ids)?;
+        let vv = b.to_cpu_f32(&vals)?;
+        let mut out = Vec::with_capacity(kk);
+        for s in 0..kk {
+            let id = iv[s];
+            if !id.is_finite() || id < 0.0 || id as usize >= limit {
+                return Err(BackendError::Shape(format!(
+                    "head_topk_row: id {id} вне [0,{limit})"
+                )));
+            }
+            out.push(((off + id as usize) as u32, vv[s]));
+        }
+        Ok(out)
     }
 
     /// Локальный срез lm_head на узле-соседе: normed [t,e] на хосте → top-k
@@ -498,27 +503,16 @@ impl<'a> InklingDevice<'a> {
         b.gemm_nt(&nt, &self.w.out, &logits)?;
         let enq_ms = t1.elapsed().as_secs_f64() * 1e3;
         let t2 = std::time::Instant::now();
-        let lv = b.to_cpu_f32(&logits)?;
-        let down_ms = t2.elapsed().as_secs_f64() * 1e3;
-        if lv.len() != t * rows {
-            return Err(BackendError::Shape(format!(
-                "head_slice_topk_host: логитов {} != t·rows {}",
-                lv.len(),
-                t * rows
-            )));
-        }
-        let base = (t - 1) * rows;
         let unpadded = (self.cfg.vocab_size_unpadded as usize).min(self.w.head_rows_total);
+        let avail = unpadded
+            .saturating_sub(self.w.head_row_off)
+            .min(rows);
         let t3 = std::time::Instant::now();
-        let pairs = Self::topk_pairs(
-            &lv[base..base + rows],
-            self.w.head_row_off,
-            unpadded,
-            64,
-        );
+        let pairs = self.head_topk_row(&logits, rows, avail, t, self.w.head_row_off, 64)?;
+        let down_ms = t2.elapsed().as_secs_f64() * 1e3;
         if dbg {
             eprintln!(
-                "[head_slice] off={} rows={rows} up={up_ms:.2} enq={enq_ms:.2} down={down_ms:.2} topk={:.2} total={:.2}",
+                "[head_slice] off={} rows={rows} avail={avail} up={up_ms:.2} enq={enq_ms:.2} down={down_ms:.2} topk={:.2} total={:.2}",
                 self.w.head_row_off,
                 t3.elapsed().as_secs_f64() * 1e3,
                 t0.elapsed().as_secs_f64() * 1e3
@@ -566,26 +560,32 @@ impl<'a> InklingDevice<'a> {
                     "head_topk_last: EP-соседи не вернули вклады головы".into(),
                 ));
             };
-            let lv = b.to_cpu_f32(&local_logits)?;
-            let base = (t - 1) * rows;
-            pairs.extend(Self::topk_pairs(
-                &lv[base..base + rows],
+            let avail = unpadded
+                .saturating_sub(self.w.head_row_off)
+                .min(rows);
+            pairs.extend(self.head_topk_row(
+                &local_logits,
+                rows,
+                avail,
+                t,
                 self.w.head_row_off,
-                unpadded,
                 64,
-            ));
+            )?);
             pairs.extend(remote);
         } else {
             let logits = b.zeros(vec![t, rows])?;
             b.gemm_nt(&normed, &self.w.out, &logits)?;
-            let lv = b.to_cpu_f32(&logits)?;
-            let base = (t - 1) * rows;
-            pairs.extend(Self::topk_pairs(
-                &lv[base..base + rows],
+            let avail = unpadded
+                .saturating_sub(self.w.head_row_off)
+                .min(rows);
+            pairs.extend(self.head_topk_row(
+                &logits,
+                rows,
+                avail,
+                t,
                 self.w.head_row_off,
-                unpadded,
                 64,
-            ));
+            )?);
         }
         pairs.retain(|p| (p.0 as usize) < unpadded);
         let mut pairs = Self::merge_top_pairs(pairs, 64);
@@ -3158,6 +3158,40 @@ mod tests {
                 worst < 1e-5,
                 "t={t}: Σ взвешенных партиалов ≠ MoE: Δ = {worst}"
             );
+        }
+    }
+
+    #[test]
+    fn head_topk_row_limited_matches_manual() {
+        let (cfg, w) = fixture();
+        let b = CpuBackend;
+        let dw = upload_from_host(&b, &cfg, &w).unwrap();
+        let dev = InklingDevice::new(&b, cfg.clone(), dw).unwrap();
+        let (t, rows, limit, off, k) = (2usize, 32usize, 24usize, 100usize, 8usize);
+        let mut v = vec![0f32; t * rows];
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = (((i * 29 + 7) % 37) as f32) * 0.25 - 3.0;
+        }
+        v[(t - 1) * rows + 27] = 100.0; // за limit — не должен попасть
+        let logits = b.from_cpu_f32(&v, vec![t, rows]).unwrap();
+        let got = dev
+            .head_topk_row(&logits, rows, limit, t, off, k)
+            .unwrap();
+        let row = &v[(t - 1) * rows..t * rows];
+        let mut want: Vec<(u32, f32)> = (0..limit)
+            .map(|i| ((off + i) as u32, row[i]))
+            .collect();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        want.truncate(k);
+        want.sort_by_key(|p| p.0);
+        let mut got_sorted = got.clone();
+        got_sorted.sort_by_key(|p| p.0);
+        assert_eq!(
+            got_sorted.iter().map(|p| p.0).collect::<Vec<_>>(),
+            want.iter().map(|p| p.0).collect::<Vec<_>>()
+        );
+        for (g, w) in got_sorted.iter().zip(&want) {
+            assert_eq!(g.1.to_bits(), w.1.to_bits());
         }
     }
 

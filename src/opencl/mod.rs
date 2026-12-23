@@ -28,6 +28,7 @@ pub mod iq3s;
 pub mod moe_dev;
 pub mod ops;
 pub mod route_head;
+mod topk;
 pub mod tensor;
 
 #[cfg(test)]

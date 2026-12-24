@@ -39,6 +39,23 @@ pub(crate) const SRC: &str = r#"
 #ifndef ROWS_IQ4
 #define ROWS_IQ4 1
 #endif
+#ifndef H2F_FAST
+#define H2F_FAST 0
+#endif
+#ifndef H2F_EXP2
+#define H2F_EXP2 0
+#endif
+#ifndef IQ3_DB_FACTOR
+#define IQ3_DB_FACTOR 0
+#endif
+#ifndef IQ3_GRID_CONST
+#define IQ3_GRID_CONST 0
+#endif
+#if IQ3_GRID_CONST
+#define IQ3_GRID_ARG __constant ulong*
+#else
+#define IQ3_GRID_ARG __global const ulong*
+#endif
 
 // kvalues_iq4nl из ggml — в __constant (на Adreno таблица-буфер в глобальной
 // памяти в 3,5 раза медленнее: бенч 14.12 — 1,193 против 0,344 мс/МБ).
@@ -52,18 +69,32 @@ inline float f16f_e(uint hb)
     const uint sign = (hb & 0x8000u) << 16;
     const uint ex = (hb >> 10) & 0x1Fu;
     const uint mant = hb & 0x3FFu;
+#if H2F_EXP2
+    if (ex == 0u) {
+        const float v = (mant == 0u) ? 0.0f : (float)mant * 5.9604644775390625e-8f;
+        return (sign != 0u) ? -v : v;
+    }
+    if (ex == 31u) return as_float(sign | 0x7F800000u | (mant << 13));
+    const float v = (1.0f + (float)mant / 1024.0f) * exp2((float)((int)ex - 15));
+    return (sign != 0u) ? -v : v;
+#else
     if (ex == 0u) {
         // субнормаль f16 = mant·2^-24 (быстрый трюк mant<<13 давал ~0)
         const float v = (float)mant * 5.9604644775390625e-8f;
         return (sign != 0u) ? -v : v;
     }
+#if H2F_FAST
+    return as_float(sign | ((ex + 112u) << 23) | (mant << 13));
+#else
     if (ex == 31u) return as_float(sign | 0x7F800000u | (mant << 13));
     return as_float(sign | ((ex + 112u) << 23) | (mant << 13));
+#endif
+#endif
 }
 
 // IQ3_S: 110 Б на 256 весов; группа из 8 идёт подряд в одной половине блока.
 __kernel __attribute__((reqd_work_group_size(NT, 1, 1)))
-void iq3s_experts_gemm_dev(__global const ulong* IQ3S_GRID,
+void iq3s_experts_gemm_dev(IQ3_GRID_ARG IQ3S_GRID,
                            __global const uchar* W,
                            __global const int* E2S,
                            __global const int* PLAN,
@@ -356,8 +387,8 @@ void f32_experts_gemm_dev(__global const uchar* W,
 
 // ---- Декод (t == 1): одна work-item на (группа, строка), 8 аккумуляторов,
 // без барьеров и локальной редукции. Форма бенча 14.12 (iq3_row8a):
-// 0,594-0,686 мс/МБ на всех GPU; включается INKLING_MOE_ROW=1.
-__kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
+// 0,594-0,686 мс/МБ на всех GPU; включается профилем (`Ocl::hw.moe_row`).
+__kernel void iq3s_experts_row_dev(IQ3_GRID_ARG IQ3S_GRID,
                                    __global const uchar* W,
                                    __global const int* E2S,
                                    __global const int* PLAN,
@@ -392,6 +423,30 @@ __kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
             for (int hf = 0; hf < 2; ++hf) {
                 const float db = d * (hf ? sc1 : sc0);
                 const uint hqv = (uint)qh[2 * g64 + hf];
+#if IQ3_DB_FACTOR
+                // Сохранённый вариант: db одинаков для 32 весов группы —
+                // выносим его после l; знак — XOR старшего бита float.
+                float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+                float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint i0 = (uint)qs[g64 * 16 + hf * 8 + 2 * l];
+                    const uint i1 = (uint)qs[g64 * 16 + hf * 8 + 2 * l + 1];
+                    const ulong g0 = IQ3S_GRID[i0 | ((hqv << (8 - 2 * l)) & 256u)];
+                    const ulong g1 = IQ3S_GRID[i1 | ((hqv << (7 - 2 * l)) & 256u)];
+                    const uint s = (uint)sg[g64 * 8 + hf * 4 + l];
+                    const int base = pb + g64 * 64 + hf * 32 + l * 8;
+                    t0 += as_float(as_uint((float)((g0      ) & 0xFFu)) ^ (((uint)(s    ) & 1u) << 31)) * xp[base + 0];
+                    t1 += as_float(as_uint((float)((g0 >>  8) & 0xFFu)) ^ (((uint)(s >> 1) & 1u) << 31)) * xp[base + 1];
+                    t2 += as_float(as_uint((float)((g0 >> 16) & 0xFFu)) ^ (((uint)(s >> 2) & 1u) << 31)) * xp[base + 2];
+                    t3 += as_float(as_uint((float)((g0 >> 24) & 0xFFu)) ^ (((uint)(s >> 3) & 1u) << 31)) * xp[base + 3];
+                    t4 += as_float(as_uint((float)((g1      ) & 0xFFu)) ^ (((uint)(s >> 4) & 1u) << 31)) * xp[base + 4];
+                    t5 += as_float(as_uint((float)((g1 >>  8) & 0xFFu)) ^ (((uint)(s >> 5) & 1u) << 31)) * xp[base + 5];
+                    t6 += as_float(as_uint((float)((g1 >> 16) & 0xFFu)) ^ (((uint)(s >> 6) & 1u) << 31)) * xp[base + 6];
+                    t7 += as_float(as_uint((float)((g1 >> 24) & 0xFFu)) ^ (((uint)(s >> 7) & 1u) << 31)) * xp[base + 7];
+                }
+                a0 += db * t0; a1 += db * t1; a2 += db * t2; a3 += db * t3;
+                a4 += db * t4; a5 += db * t5; a6 += db * t6; a7 += db * t7;
+#else
                 for (int l = 0; l < 4; ++l) {
                     const uint i0 = (uint)qs[g64 * 16 + hf * 8 + 2 * l];
                     const uint i1 = (uint)qs[g64 * 16 + hf * 8 + 2 * l + 1];
@@ -408,6 +463,7 @@ __kernel void iq3s_experts_row_dev(__global const ulong* IQ3S_GRID,
                     a6 += db * (float)((g1 >> 16) & 0xFFu) * (((s >> 6) & 1u) ? -1.0f : 1.0f) * xp[base + 6];
                     a7 += db * (float)((g1 >> 24) & 0xFFu) * (((s >> 7) & 1u) ? -1.0f : 1.0f) * xp[base + 7];
                 }
+#endif
             }
         }
     }
@@ -630,46 +686,39 @@ pub fn experts_gemm_dev(
     if fmt == 3 && !k.is_multiple_of(256) {
         return Err(format!("IQ3_S: K={k} не кратно 256"));
     }
-    let mut nt = 32usize;
-    let mut rows = 1usize;
-    let mut rows_iq4: Option<usize> = None;
-    for tok in opts.split_whitespace() {
-        if let Some(v) = tok.strip_prefix("-DNT=") {
-            nt = v.parse().map_err(|_| format!("плохой -DNT: {v}"))?;
-        } else if let Some(v) = tok.strip_prefix("-DROWS_IQ4=") {
-            rows_iq4 = Some(v.parse().map_err(|_| format!("плохой -DROWS_IQ4: {v}"))?);
-        } else if let Some(v) = tok.strip_prefix("-DROWS=") {
-            rows = v.parse().map_err(|_| format!("плохой -DROWS: {v}"))?;
-        }
-    }
-    // MAXTOK задаём ЗДЕСЬ из плана: шаг GTOK/GPAIR в плане и размеры массивов
-    // ядра обязаны совпадать всегда (иначе индекс уходит за буфер).
-    // ROWS_BASE — числом: тело IQ4-ядра подменяет ROWS на ROWS_IQ4 и обязано
-    // восстановить базовый шаг именно числом (макрос-«сохранение» самоссылается).
-    let mut all_opts = format!("-DMAXTOK={}", plan.max_tok);
-    if !opts.is_empty() {
-        all_opts.push(' ');
-        all_opts.push_str(opts);
-    }
+    // Геометрия по умолчанию — из профиля железа; opts/ov могут её
+    // переопределить (диагностика/A-B), как и раньше.
+    let hw = o.hw;
+    let mut nt = hw.moe_nt;
+    let mut rows = hw.moe_rows;
+    let mut rows_iq4 = hw.moe_rows_iq4;
     let ov = super::opts_override();
-    if !ov.is_empty() {
-        if !all_opts.is_empty() {
-            all_opts.push(' ');
-        }
-        all_opts.push_str(&ov);
-        // опции замера меняют и размер work-group — запуск обязан их учесть
-        for tok in ov.split_whitespace() {
+    for toks in [opts, ov.as_str()] {
+        for tok in toks.split_whitespace() {
             if let Some(v) = tok.strip_prefix("-DNT=") {
                 nt = v.parse().map_err(|_| format!("плохой -DNT: {v}"))?;
             } else if let Some(v) = tok.strip_prefix("-DROWS_IQ4=") {
-                rows_iq4 = Some(v.parse().map_err(|_| format!("плохой -DROWS_IQ4: {v}"))?);
+                rows_iq4 = v.parse().map_err(|_| format!("плохой -DROWS_IQ4: {v}"))?;
             } else if let Some(v) = tok.strip_prefix("-DROWS=") {
                 rows = v.parse().map_err(|_| format!("плохой -DROWS: {v}"))?;
             }
         }
     }
-    // По умолчанию down-ядро идёт с тем же шагом строк, что и gate_up.
-    let rows_iq4 = rows_iq4.unwrap_or(rows);
+    let (h2f_fast, h2f_exp2) = hw.h2f_mode.macros();
+    let mut all_opts = format!(
+        "-DMAXTOK={} -DNT={nt} -DROWS={rows} -DROWS_IQ4={rows_iq4} -DH2F_FAST={h2f_fast} -DH2F_EXP2={h2f_exp2} -DIQ3_DB_FACTOR={} -DIQ3_GRID_CONST={}",
+        plan.max_tok,
+        u8::from(hw.iq3_db_factor),
+        u8::from(hw.iq3_grid_const),
+    );
+    if !opts.is_empty() {
+        all_opts.push(' ');
+        all_opts.push_str(opts);
+    }
+    if !ov.is_empty() {
+        all_opts.push(' ');
+        all_opts.push_str(&ov);
+    }
     // ROWS_BASE — числом (см. комментарий у макроса): тело IQ4-ядра подменяет
     // ROWS на ROWS_IQ4 и восстанавливает базовый шаг только числовой константой.
     all_opts.push_str(&format!(" -DROWS_BASE={rows} -DROWS_IQ4={rows_iq4}"));
@@ -726,10 +775,8 @@ pub fn experts_gemm_dev(
     let groups = plan.gexp.len();
     // Декод (все группы с одним токеном): плоская форма «work-item на
     // (группа, строка)» без барьеров — бенч 14.12: 0,59-0,69 мс/МБ против
-    // 1,1-1,25 у группового на Adreno. Включается INKLING_MOE_ROW=1.
-    let row_mode = std::env::var("INKLING_MOE_ROW")
-        .map(|v| v != "0")
-        .unwrap_or(false);
+    // 1,1-1,25 у группового на Adreno. Включается профилем (`Ocl::hw.moe_row`).
+    let row_mode = hw.moe_row;
     let all_t1 = !plan.gn.is_empty() && plan.gn.iter().all(|&n| n <= 1);
     let res = if row_mode && all_t1 && (fmt == 2 || fmt == 3) && n_rows > 0 {
         let rname = if fmt == 3 {
@@ -741,7 +788,7 @@ pub fn experts_gemm_dev(
         let ng = groups as i32;
         args.push((std::mem::size_of::<i32>(), &ng as *const _ as *const _));
         o.set_args(rkern, &args)?;
-        let local = 64usize;
+        let local = hw.moe_row_local;
         let total = groups * n_rows;
         let global = total.div_ceil(local) * local;
         o.run(rkern, global, local)
@@ -806,9 +853,12 @@ pub fn iq4nl_experts_final_dev(
             w.len, x.len, ww.len, wc.len, s.len, ns.len, y.len
         ));
     }
+    let (h2f_fast, h2f_exp2) = o.hw.h2f_mode.macros();
     let mut all_opts = format!(
-        "-DMAXTOK={} -DNT=64 -DROWS_BASE=1 -DROWS_IQ4=1",
-        plan.max_tok
+        "-DMAXTOK={} -DNT=64 -DROWS_BASE=1 -DROWS_IQ4=1 -DH2F_FAST={h2f_fast} -DH2F_EXP2={h2f_exp2} -DIQ3_DB_FACTOR={} -DIQ3_GRID_CONST={}",
+        plan.max_tok,
+        u8::from(o.hw.iq3_db_factor),
+        u8::from(o.hw.iq3_grid_const),
     );
     let ov = super::opts_override();
     if !ov.is_empty() {
@@ -853,7 +903,7 @@ pub fn iq4nl_experts_final_dev(
         (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
-    let local = 64usize;
+    let local = o.hw.moe_row_local;
     let global = out_rows.div_ceil(local) * local;
     let res = o.run(kern, global, local);
     let (_rk, _rp, rm) = o.release_fns();
@@ -896,7 +946,11 @@ pub fn iq4nl_experts_sum_dev(
             w.len, x.len, ww.len, y.len
         ));
     }
-    let all_opts = format!("-DMAXTOK={} -DNT=64 -DROWS_BASE=1 -DROWS_IQ4=1", plan.max_tok);
+    let (h2f_fast, h2f_exp2) = o.hw.h2f_mode.macros();
+    let all_opts = format!(
+        "-DMAXTOK={} -DNT=64 -DROWS_BASE=1 -DROWS_IQ4=1 -DH2F_FAST={h2f_fast} -DH2F_EXP2={h2f_exp2}",
+        plan.max_tok
+    );
     let prog = o.program_opts(SRC, &all_opts)?;
     let kern = o.kernel(prog, "iq4nl_experts_sum_dev")?;
     let mut plan_arr = Vec::with_capacity(ng * (2 + 2 * plan.max_tok));
@@ -926,7 +980,7 @@ pub fn iq4nl_experts_sum_dev(
         (std::mem::size_of::<i32>(), &ngi as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
-    let local = 64usize;
+    let local = o.hw.moe_row_local;
     let global = out_rows.div_ceil(local) * local;
     let res = o.run(kern, global, local);
     let (_rk, _rp, rm) = o.release_fns();
@@ -1311,5 +1365,84 @@ mod tests {
         }
         eprintln!("iq4nl_experts_final: max|Δ|={max:.3e}");
         assert!(max < 1e-4, "iq4nl_experts_final: {max}");
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::opencl::hw_profile::H2fMode;
+    use crate::weights_map::dequant_iq3_s;
+
+    #[test]
+    fn opencl_iq3_row_profile_variants_match_reference() {
+        let mut o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (e_total, out_rows, k) = (8usize, 4usize, 256usize);
+        let ids: Vec<i32> = (0..8).collect();
+        let plan = super::super::iq3s::ExpertsPlan::from_ids(&ids, 1, 8, 8);
+        let x: Vec<f32> = (0..k).map(|i| ((i * 29 % 97) as f32) * 0.01 - 0.5).collect();
+        let xb = o.upload_f32(&x).unwrap();
+        let nbytes = e_total * out_rows * 110;
+        let mut data = vec![0u8; nbytes];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for blk in data.chunks_exact_mut(110) {
+            blk[0] = 0x00;
+            blk[1] = 0x24;
+            for b in blk[2..].iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *b = (s >> 24) as u8;
+            }
+        }
+        let wb = o.upload_bytes(&data).unwrap();
+        let mut want = vec![0f32; 8 * out_rows];
+        for p in 0..8usize {
+            let e = ids[p] as usize;
+            for r in 0..out_rows {
+                let row_raw = &data[(e * out_rows + r) * 110..(e * out_rows + r + 1) * 110];
+                want[p * out_rows + r] = dequant_iq3_s(row_raw)
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| a * b)
+                    .sum();
+            }
+        }
+        o.hw.moe_row = true;
+        o.hw.moe_row_local = 32;
+        o.hw.moe_rows = 2;
+        for (db_factor, grid_const, mode) in [
+            (false, false, H2fMode::Honest),
+            (true, false, H2fMode::Honest),
+            (false, true, H2fMode::Honest),
+            (true, true, H2fMode::Honest),
+            (false, false, H2fMode::Fast),
+            (false, false, H2fMode::Exp2),
+        ] {
+            o.hw.iq3_db_factor = db_factor;
+            o.hw.iq3_grid_const = grid_const;
+            o.hw.h2f_mode = mode;
+            let yb = o.alloc(8 * out_rows, 4).unwrap();
+            experts_gemm_dev(
+                &o, &wb, None, &xb, &yb, &plan, out_rows, k, 3, 110, 0, out_rows, "",
+            )
+            .unwrap();
+            let got = o.download_f32(&yb).unwrap();
+            let max = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max < 1e-3,
+                "db_factor={db_factor} grid_const={grid_const} mode={mode:?}: max|Δ|={max}"
+            );
+        }
     }
 }

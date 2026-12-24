@@ -23,6 +23,7 @@ pub mod eltwise;
 pub mod embed_quant;
 pub mod experts_cache;
 pub mod gemm_dev;
+pub mod hw_profile;
 pub mod inkling_ops;
 pub mod iq3s;
 pub mod moe_dev;
@@ -53,9 +54,9 @@ pub fn set_opts_override(v: Option<&str>) {
 }
 
 pub fn opts_override() -> String {
-    // 06.12: помимо «всей строки» INFER_OCL_OPTS — отдельные env для настройки
-    // MoE-ядра (ROWS/NT). Через деплой проброс строки с пробелами не выживает
-    // (env KEY=VAL собирается без кавычек), а отдельные переменные — да.
+    // Пользовательские/диагностические опции компилятора поверх профиля:
+    // INFER_OCL_OPTS или программный set_opts_override (замеры/A-B).
+    // Штатные per-GPU ROWS/NT/GEMM/MoE-ручки теперь живут в `hw_profile`.
     let slot = OPTS_OVERRIDE.get_or_init(|| {
         // 15.12: базовые опции — без них кернелы в движке были медленнее
         // бенчевых (там всегда был -cl-fast-relaxed-math): +4% декода и +11%
@@ -70,20 +71,6 @@ pub fn opts_override() -> String {
             if !extra.is_empty() {
                 s.push(' ');
                 s.push_str(extra);
-            }
-        }
-        for (env, flag) in [
-            ("INKLING_MOE_ROWS", "-DROWS="),
-            ("INKLING_MOE_ROWS_IQ4", "-DROWS_IQ4="),
-            ("INKLING_MOE_NT", "-DNT="),
-        ] {
-            if let Ok(v) = std::env::var(env) {
-                let v = v.trim();
-                if !v.is_empty() {
-                    s.push(' ');
-                    s.push_str(flag);
-                    s.push_str(v);
-                }
             }
         }
         std::sync::Mutex::new(s)
@@ -251,6 +238,9 @@ pub struct Ocl {
     /// Постоянный буфер сетки IQ3S_GRID: не перезаливаем таблицу на каждый
     /// вызов экспертного ядра (раньше 4 КБ + clCreateBuffer × каждое гемв).
     iq3s_grid: std::sync::Mutex<Option<std::sync::Arc<tensor::OclTensor>>>,
+    /// Профиль оптимизаций под это GPU (выбран при создании контекста,
+    /// с учётом `INKLING_HW_PROFILE` и точечных env-override'ов).
+    pub hw: hw_profile::HwProfile,
 }
 
 fn ck(rc: i32, what: &str) -> Result<(), String> {
@@ -459,7 +449,7 @@ impl Ocl {
                 f.clReleaseMemObject,
                 256 * 1024 * 1024,
             ));
-            Ok(Self {
+            let mut o = Self {
                 lib,
                 f,
                 platform_name: String::new(),
@@ -472,7 +462,12 @@ impl Ocl {
                 pending_uploads: std::sync::Mutex::new(Vec::new()),
                 iq3s_grid: std::sync::Mutex::new(None),
                 pool,
-            })
+                hw: hw_profile::resolve("", None),
+            };
+            let dev_name = o.device_info(0x102B); // CL_DEVICE_NAME
+            o.device_name = dev_name.clone();
+            o.hw = hw_profile::resolve_env(&dev_name);
+            Ok(o)
         }
     }
 

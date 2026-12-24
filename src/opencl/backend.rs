@@ -666,9 +666,7 @@ impl Backend for OclBackend {
                 y.shape()
             )));
         }
-        let row_mode = std::env::var("INKLING_GEMM_ROW")
-            .map(|v| v != "0")
-            .unwrap_or(false);
+        let row_mode = self.ocl.hw.gemm_row;
         if row_mode && t == 1 && b.is_ocl_packed() {
             let p = b.as_ocl_packed();
             if p.fmt == 1 {
@@ -2234,9 +2232,7 @@ impl Backend for OclBackend {
         k: usize,
         e: usize,
     ) -> Result<(Tensor, Tensor), BackendError> {
-        let row_mode = std::env::var("INKLING_MOE_ROW")
-            .map(|v| v != "0")
-            .unwrap_or(false);
+        let row_mode = self.ocl.hw.moe_row;
         if row_mode
             && t == 1
             && fmt == 2
@@ -2322,9 +2318,7 @@ impl Backend for OclBackend {
         row_bytes: usize,
         w: &Tensor,
     ) -> Result<Tensor, BackendError> {
-        let enabled = std::env::var("INKLING_MOE_ROW")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let enabled = self.ocl.hw.moe_down_sum;
         if enabled
             && fmt == 2
             && n_pairs > 0

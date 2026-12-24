@@ -12,48 +12,30 @@ use super::Ocl;
 use super::tensor::OclTensor;
 use std::ffi::c_void;
 
-/// Размер work-group из опций замера (`-DNT=`), по умолчанию 64.
-/// 08.12: отдельная ручка `INKLING_GEMM_NT` — у проекций (Q8_0 gemv) и у
-/// experts-gemm оптимум по NT разный, общий `-DNT` их связывал.
-/// Размер work-group проекционных gemv: своя ручка `INKLING_GEMM_NT`
-/// (общий `-DNT` в opts относится к MoE-ядру и здесь отфильтровывается).
-fn nt() -> usize {
-    if let Ok(v) = std::env::var("INKLING_GEMM_NT")
-        && let Ok(n) = v.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    64
-}
-
-fn grows() -> usize {
-    std::env::var("INKLING_GEMM_ROWS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(1)
-}
-
 fn prog(o: &Ocl) -> Result<super::ClProgram, String> {
     // -DNT сюда не пускаем из общей строки: у MoE и проекций оптимум разный,
     // а несовпадение NT с reqd_work_group_size даёт error -54 (проверено).
-    let n = nt();
-    let g = grows();
-    // h2f для нормальных d: на Adreno exp2 — главный тормоз (бенч 11.12:
-    // ×2,1 от бит-хака), на Mali наоборот (0,076 против 0,125 мс/МБ).
-    let fast = u8::from(o.device_name.contains("Adreno"));
+    // Значения NT/GROWS/H2F берёт профиль железа (`Ocl::hw`), с точечными
+    // env-override'ами (см. hw_profile).
+    let n = o.hw.gemm_nt;
+    let g = o.hw.gemm_rows;
+    let (fast, exp2) = o.hw.h2f_mode.macros();
     let mut ov = super::opts_override()
         .split_whitespace()
         .filter(|t| {
-            !t.starts_with("-DNT=") && !t.starts_with("-DGROWS=") && !t.starts_with("-DH2F_FAST=")
+            !t.starts_with("-DNT=")
+                && !t.starts_with("-DGROWS=")
+                && !t.starts_with("-DH2F_FAST=")
+                && !t.starts_with("-DH2F_EXP2=")
         })
         .collect::<Vec<_>>()
         .join(" ");
     if !ov.is_empty() {
         ov.push(' ');
     }
-    ov.push_str(&format!("-DNT={n} -DGROWS={g} -DH2F_FAST={fast}"));
+    ov.push_str(&format!(
+        "-DNT={n} -DGROWS={g} -DH2F_FAST={fast} -DH2F_EXP2={exp2}"
+    ));
     o.program_opts(SRC, &ov)
 }
 
@@ -163,11 +145,25 @@ void q8_0_gemm_nt(__global const uchar* B, __global const float* X, __global flo
 #ifndef H2F_FAST
 #define H2F_FAST 0
 #endif
+#ifndef H2F_EXP2
+#define H2F_EXP2 0
+#endif
 inline float q8_h2f(ushort h) {
     uint hb = (uint)h;
     uint sign = (hb & 0x8000u) << 16;
     uint ex = (hb >> 10) & 0x1Fu;
     uint mant = hb & 0x3FFu;
+#if H2F_EXP2
+    // exp2-путь из stream_bench: точен для субнормалей/Inf/NaN, но на
+    // Adreno медленнее бит-хака; сохранён профилем для других GPU.
+    if (ex == 0u) {
+        const float v = (mant == 0u) ? 0.0f : (float)mant * 5.9604644775390625e-8f;
+        return (sign != 0u) ? -v : v;
+    }
+    if (ex == 31u) return as_float(sign | 0x7F800000u | (mant << 13));
+    const float v = (1.0f + (float)mant / 1024.0f) * exp2((float)((int)ex - 15));
+    return (sign != 0u) ? -v : v;
+#else
     if (ex == 0u) {
         // субнормаль f16 = mant·2^-24: в боевом файле такие d есть
         // (93 блока в attn_output/conv_proj); mant<<13 читал их как ~0.
@@ -179,6 +175,7 @@ inline float q8_h2f(ushort h) {
 #else
     if (ex == 31u) return as_float(sign | 0x7F800000u | (mant << 13));
     return as_float(sign | ((ex + 112u) << 23) | (mant << 13));
+#endif
 #endif
 }
 __kernel void q8_0_gemm_nt_row(__global const uchar* B, __global const float* X,
@@ -206,6 +203,64 @@ __kernel void q8_0_gemm_nt_row(__global const uchar* B, __global const float* X,
         a7 += d * dot(convert_float4(vload4(0, q + 28)), vload4(0, xb + 28));
     }
     Y[m] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+}
+
+// Сохранённый экспериментальный вариант: две соседние строки на work-item,
+// общий X-вектор (меньше глобальных load'ов X). На RMC оказался медленнее
+// однорядного из-за регистрового давления — включается профилем/флагом
+// `INKLING_GEMM_ROW2=1` (например, на новых GPU).
+__kernel void q8_0_gemm_nt_row2(__global const uchar* B, __global const float* X,
+                                __global float* Y, const int n_rows, const int k,
+                                const int row_off)
+{
+    const int m = (int)get_global_id(0);
+    const int r0 = m * 2;
+    if (r0 >= n_rows) return;
+    const int r1 = (r0 + 1 < n_rows) ? (r0 + 1) : r0;
+    const int nb = k >> 5;
+    const __global uchar* rp0 = B + (size_t)(row_off + r0) * (size_t)nb * 34u;
+    const __global uchar* rp1 = B + (size_t)(row_off + r1) * (size_t)nb * 34u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    for (int blk_i = 0; blk_i < nb; ++blk_i) {
+        const __global uchar* blk0 = rp0 + blk_i * 34;
+        const __global uchar* blk1 = rp1 + blk_i * 34;
+        const float d0 = q8_h2f((ushort)(blk0[0] | (blk0[1] << 8)));
+        const float d1 = q8_h2f((ushort)(blk1[0] | (blk1[1] << 8)));
+        const __global char* q0 = (const __global char*)(blk0 + 2);
+        const __global char* q1 = (const __global char*)(blk1 + 2);
+        const __global float* xb = X + (blk_i << 5);
+        const float4 x0 = vload4(0, xb);
+        a0 += d0 * dot(convert_float4(vload4(0, q0)), x0);
+        b0 += d1 * dot(convert_float4(vload4(0, q1)), x0);
+        const float4 x1 = vload4(0, xb + 4);
+        a1 += d0 * dot(convert_float4(vload4(0, q0 + 4)), x1);
+        b1 += d1 * dot(convert_float4(vload4(0, q1 + 4)), x1);
+        const float4 x2 = vload4(0, xb + 8);
+        a2 += d0 * dot(convert_float4(vload4(0, q0 + 8)), x2);
+        b2 += d1 * dot(convert_float4(vload4(0, q1 + 8)), x2);
+        const float4 x3 = vload4(0, xb + 12);
+        a3 += d0 * dot(convert_float4(vload4(0, q0 + 12)), x3);
+        b3 += d1 * dot(convert_float4(vload4(0, q1 + 12)), x3);
+        const float4 x4 = vload4(0, xb + 16);
+        a4 += d0 * dot(convert_float4(vload4(0, q0 + 16)), x4);
+        b4 += d1 * dot(convert_float4(vload4(0, q1 + 16)), x4);
+        const float4 x5 = vload4(0, xb + 20);
+        a5 += d0 * dot(convert_float4(vload4(0, q0 + 20)), x5);
+        b5 += d1 * dot(convert_float4(vload4(0, q1 + 20)), x5);
+        const float4 x6 = vload4(0, xb + 24);
+        a6 += d0 * dot(convert_float4(vload4(0, q0 + 24)), x6);
+        b6 += d1 * dot(convert_float4(vload4(0, q1 + 24)), x6);
+        const float4 x7 = vload4(0, xb + 28);
+        a7 += d0 * dot(convert_float4(vload4(0, q0 + 28)), x7);
+        b7 += d1 * dot(convert_float4(vload4(0, q1 + 28)), x7);
+    }
+    Y[r0] = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    if (r0 + 1 < n_rows) {
+        Y[r0 + 1] = ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
+    }
 }
 
 
@@ -333,13 +388,17 @@ pub fn q8_0_gemm_nt(
     }
     let prog = prog(o)?;
     // Декод (t == 1): форма «item на строку» — бенч 11.12 (G77 0,076 /
-    // G78 0,087 / Adreno 0,108 мс/МБ). Включается INKLING_GEMM_ROW=1 до
-    // подтверждения на кластере; батч (t > 1) остаётся на групповом ядре.
-    let row_mode = std::env::var("INKLING_GEMM_ROW")
-        .map(|v| v != "0")
-        .unwrap_or(false);
+    // G78 0,087 / Adreno 0,108 мс/МБ). Включается профилем железа
+    // (`Ocl::hw.gemm_row`); батч (t > 1) остаётся на групповом ядре.
+    let row_mode = o.hw.gemm_row;
     if row_mode && t == 1 {
-        let kern = o.kernel(prog, "q8_0_gemm_nt_row")?;
+        let row2 = o.hw.gemm_row2;
+        let kname = if row2 {
+            "q8_0_gemm_nt_row2"
+        } else {
+            "q8_0_gemm_nt_row"
+        };
+        let kern = o.kernel(prog, kname)?;
         let (nr, kk, ro) = (n_rows as i32, k as i32, row_off as i32);
         let sz = std::mem::size_of::<super::ClMem>();
         let args: [(usize, *const c_void); 6] = [
@@ -351,8 +410,9 @@ pub fn q8_0_gemm_nt(
             (std::mem::size_of::<i32>(), &ro as *const _ as *const _),
         ];
         o.set_args(kern, &args)?;
-        let local = 64usize;
-        let global = n_rows.div_ceil(local) * local;
+        let local = o.hw.gemm_row_local;
+        let units = if row2 { n_rows.div_ceil(2) } else { n_rows };
+        let global = units.div_ceil(local) * local;
         return o.run(kern, global, local);
     }
     let kern = o.kernel(prog, "q8_0_gemm_nt")?;
@@ -368,8 +428,8 @@ pub fn q8_0_gemm_nt(
         (std::mem::size_of::<i32>(), &ro as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
-    let nt = nt();
-    let g = grows();
+    let nt = o.hw.gemm_nt;
+    let g = o.hw.gemm_rows;
     o.run(kern, n_rows.div_ceil(g) * nt, nt)
 }
 
@@ -404,7 +464,7 @@ pub fn q8_0_gemm_nt_sigmul(
         (std::mem::size_of::<i32>(), &kk as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
-    let local = 64usize;
+    let local = o.hw.gemm_row_local;
     let global = n_rows.div_ceil(local) * local;
     o.run(kern, global, local)
 }
@@ -459,7 +519,7 @@ pub fn q8_0_gemm_nt_conv_add(
         (std::mem::size_of::<i32>(), &has_res as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
-    let local = 64usize;
+    let local = o.hw.gemm_row_local;
     let global = n_rows.div_ceil(local) * local;
     o.run(kern, global, local)
 }
@@ -490,6 +550,64 @@ pub fn f32_gemm_nt(
         (std::mem::size_of::<i32>(), &ti as *const _ as *const _),
     ];
     o.set_args(kern, &args)?;
-    let nt = nt();
+    let nt = o.hw.gemm_nt;
     o.run(kern, n_rows * nt, nt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::hw_profile::H2fMode;
+    use crate::weights_map::dequant_q8_0;
+
+    #[test]
+    fn opencl_q8_row_profile_variants_match_reference() {
+        let mut o = match Ocl::new() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("OpenCL недоступен ({e}) — тест пропущен");
+                return;
+            }
+        };
+        let (total_rows, row_off, n_rows, k) = (9usize, 2usize, 5usize, 64usize);
+        let nb = k / 32;
+        let mut w = vec![0u8; total_rows * nb * 34];
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for blk in w.chunks_exact_mut(34) {
+            blk[0] = 0x00;
+            blk[1] = 0x24;
+            for b in blk[2..].iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *b = (s >> 24) as u8;
+            }
+        }
+        let x: Vec<f32> = (0..k).map(|i| ((i * 37 % 101) as f32) * 0.01 - 0.5).collect();
+        let xb = o.upload_f32(&x).unwrap();
+        let wb = o.upload_bytes(&w).unwrap();
+        let mut want = vec![0f32; n_rows];
+        for m in 0..n_rows {
+            let row_raw = &w[(row_off + m) * nb * 34..(row_off + m + 1) * nb * 34];
+            want[m] = dequant_q8_0(row_raw).iter().zip(&x).map(|(a, b)| a * b).sum();
+        }
+        o.hw.gemm_row = true;
+        o.hw.gemm_row_local = 32;
+        for (mode, row2) in [
+            (H2fMode::Honest, false),
+            (H2fMode::Fast, false),
+            (H2fMode::Exp2, false),
+            (H2fMode::Honest, true),
+            (H2fMode::Fast, true),
+            (H2fMode::Exp2, true),
+        ] {
+            o.hw.h2f_mode = mode;
+            o.hw.gemm_row2 = row2;
+            let yb = o.alloc(n_rows, 4).unwrap();
+            q8_0_gemm_nt(&o, &wb, &xb, &yb, n_rows, k, 1, row_off).unwrap();
+            let got = o.download_f32(&yb).unwrap();
+            let max = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(max < 1e-4, "h2f={mode:?} row2={row2}: max|Δ|={max}");
+        }
+    }
 }
